@@ -28,7 +28,7 @@ const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
 // 64 bytes; the SPKI below is the serving certificate's SubjectPublicKeyInfo
 // captured from the same TLS session that fetched the bundle.
 async function tdxBundle(): Promise<{ nonce: string; evidence: TdxEvidence }> {
-  return JSON.parse(await readFile(join(FIX, "tdx-bundle.json"), "utf8"));
+  return JSON.parse(await readFile(join(FIX, "c8s-verify-v1", "tdx-bundle.json"), "utf8"));
 }
 
 // SubjectPublicKeyInfo (DER, hex) of the TLS leaf served when the bundle was

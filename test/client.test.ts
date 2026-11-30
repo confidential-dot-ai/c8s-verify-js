@@ -347,7 +347,9 @@ function measuringClient(opts: C8sClientOptions): C8sClient {
 /** A node that measures one policy, answering attest-pq for the request's nonce and key. */
 const measuringNode: typeof fetch = async (_input, init) => {
   const { nonce, xwing_ek } = JSON.parse(init?.body as string);
-  const { evidence } = JSON.parse(await readFile(join(FIXTURES, "tdx-bundle.json"), "utf8"));
+  const { evidence } = JSON.parse(
+    await readFile(join(FIXTURES, "c8s-verify-v1", "tdx-bundle.json"), "utf8"),
+  );
   const built = await buildBundle(base64UrlToBytes(nonce), {
     evidence,
     platform: "tdx",

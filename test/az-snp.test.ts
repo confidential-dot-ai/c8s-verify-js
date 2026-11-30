@@ -198,7 +198,9 @@ test("verifyEvidence(platform:az-snp) rejects tampered evidence (HW signature fa
 // production 48-byte freshness anchor SHA-384(x25519 ‖ mlkem768 ‖ nonce), so this
 // exercises a production-sized quote freshness anchor end to end.
 test("verifyEvidence(platform:az-snp) verifies a captured LB freshness anchor", async () => {
-  const bundle = JSON.parse(await readFile(join(FIX, "az-snp-bundle.json"), "utf8"));
+  const bundle = JSON.parse(
+    await readFile(join(FIX, "c8s-verify-v1", "az-snp-bundle.json"), "utf8"),
+  );
   const expected = new Uint8Array(
     await subtle().digest(
       "SHA-384",

@@ -50,6 +50,16 @@ test("verifies a TA-mode attest-pq bundle with ta_cert_pem", async () => {
   assert.equal(r.cert.subjectCN, "lb.demo.c8s.local");
   assert.equal(r.cert.issuerCN, "c8s-demo-mesh-ca");
   assert.equal(r.frontDoorMode, "ta");
+  assert.ok(r.warnings.every((warning) => !warning.includes("front_door_mode")));
+});
+
+test("reports an unfamiliar signed front-door mode unchanged with a warning", async () => {
+  const nonce = generateNonce();
+  const mode = "future-mode";
+  const { bundle, meshCaPem } = await buildBundle(nonce, { frontDoorMode: mode });
+  const result = await verifyAttestation(bundle, nonce, policy(meshCaPem));
+  assert.equal(result.frontDoorMode, mode);
+  assert.ok(result.warnings.some((warning) => warning.includes("unrecognized front_door_mode")));
 });
 
 test("rejects a bundle that omits front_door_mode", async () => {
@@ -344,6 +354,21 @@ test("rejects a bundle missing its certificate chain", async () => {
     code: "identity_binding",
     message: "attestation response omitted ta_cert_pem",
   });
+});
+
+test("rejects a pre-v0.109.0 attest-pq bundle with only cds_cert_pem", async () => {
+  const nonce = generateNonce();
+  const { bundle, meshCaPem } = await buildBundle(nonce, { frontDoorMode: "cds" });
+  const { ta_cert_pem, ...rest } = bundle;
+  const oldBundle = { ...rest, cds_cert_pem: ta_cert_pem };
+  await assert.rejects(
+    () => verifyAttestation(oldBundle as unknown as AttestationBundle, nonce, policy(meshCaPem)),
+    {
+      name: "C8sVerifyError",
+      code: "identity_binding",
+      message: "attestation response omitted ta_cert_pem",
+    },
+  );
 });
 
 test("requires a mesh CA pinned out of band", async () => {
@@ -779,7 +804,9 @@ const TDX_IMAGE = {
 };
 
 async function tdxEvidence() {
-  const { evidence } = JSON.parse(await readFile(join(FIX, "tdx-bundle.json"), "utf8"));
+  const { evidence } = JSON.parse(
+    await readFile(join(FIX, "c8s-verify-v1", "tdx-bundle.json"), "utf8"),
+  );
   return evidence;
 }
 

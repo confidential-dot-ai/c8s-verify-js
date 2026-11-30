@@ -16,8 +16,12 @@ The mock returns recorded, hardware-signed SEV-SNP evidence from the Genoa
 fixture. Its fixed report data cannot bind a fresh key exchange, so the demo
 uses `requireFreshness: false`. Its `ta_cert_pem` contains the test router leaf
 (`demo/fixtures/ta-leaf.crt`) followed by the test CA (`mesh-ca.crt`).
-The mock signs the session transcript with `ta-leaf.key`. Unit tests use
-`mesh-ca.key` to mint leaves with specific workload and sandbox extensions.
+The client verifies the signature made with `ta-leaf.key` and uses the
+transcript hash as the HKDF salt for the channel keys. Expect a freshness
+warning and `identityBound: false` even when the encrypted echo succeeds.
+The recorded hardware report provides no evidence for this session's keys.
+Unit tests use `mesh-ca.key` to mint leaves with specific workload and sandbox
+extensions.
 To recreate the demo certificates and keys together, run `npm run gen-fixtures`.
 
 ## Live Go router
@@ -77,6 +81,7 @@ response against the test backend's expected status and body.
 
 | Symptom | Cause / fix |
 | --- | --- |
+| `identity_binding` with `attestation response omitted ta_cert_pem` | Check the router version. A v0.108.0 router sends the chain in `cds_cert_pem`. Use a router with the [v0.109.0 wire format](PROTOCOL.md#router-version-compatibility). |
 | `attestation endpoint returned HTTP 503` | The router has no fresh route manifest (`routes_unavailable` or `routes_stale`); check that the router can reach its TA (node-provided address or `--ta-url`) and has applied the signed route manifest. |
 | `identity_binding` with `details.field` `route_digest`, or a failed proof-of-possession signature | Go and JS on different transcript layouts: both must bind the route digest. |
 | `route_denied` | The router applied a manifest outside your `routeDigests` pin set, or other than the one it publishes even after a re-fetch; during a rollout, connect again. |

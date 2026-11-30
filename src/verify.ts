@@ -299,7 +299,7 @@ export interface AttestationBundle {
   evidence: Evidence;
   /** PEM chain containing the router's mesh leaf followed by its issuing CA. */
   ta_cert_pem: string;
-  /** Credential model terminating the front door ("ta" | "webpki" | "acme"), committed by the transcript. */
+  /** Nonempty public TLS credential mode, included verbatim in the identity transcript. */
   front_door_mode: string;
   /** Echo of the client's X-Wing encapsulation key (base64url, 1216 bytes). */
   xwing_ek: string;
@@ -1156,6 +1156,9 @@ async function prepareIdentity(
   }
   if (typeof bundle.front_door_mode !== "string" || bundle.front_door_mode === "") {
     fail("identity_binding", "attestation response omitted front_door_mode");
+  }
+  if (!["ta", "webpki", "acme"].includes(bundle.front_door_mode)) {
+    warnings.push("unrecognized front_door_mode: the public TLS credential type is unknown");
   }
   const routeDigest = decodeRouteDigest(bundle);
 

@@ -136,7 +136,20 @@ after per-handshake verification. Browsers cannot see peer certificates, so
 whose `version` is not exactly `c8s/attest-pq/v1` is rejected even when its
 evidence is otherwise valid.
 
-Response is `application/json`:
+#### Router version compatibility
+
+C8s v0.109.0 changed the mesh certificate field from `cds_cert_pem` to
+`ta_cert_pem` and the TA-issued TLS mode from `cds` to `ta`. Both
+v0.108.0 and v0.109.0 use the `c8s/attest-pq/v1` binding identifier.
+Given an otherwise valid v0.108.0 response, `verifyAttestation` rejects with
+a `C8sVerifyError` whose code is `identity_binding` and whose message is
+`attestation response omitted ta_cert_pem`. The v0.109.0 Go verifier reports
+`parse ta_cert_pem: no CERTIFICATE blocks found`.
+
+The [historical test captures](test/fixtures/c8s-verify-v1/) use the older
+`c8s-verify/v1` envelope. Tests read them as recorded hardware evidence.
+
+#### Response (`application/json`)
 
 ```jsonc
 {
@@ -170,6 +183,9 @@ certificate. In `acme` mode HTTPS uses a separate in-guest ACME key. In
 client verifies the mesh leaf from `ta_cert_pem` and uses the exact
 `front_door_mode` string from the response to verify the session transcript.
 The encrypted tunnel relies on this proof even when a proxy terminates HTTPS.
+The client requires a nonempty mode. If verification succeeds with an
+unrecognized mode, it returns the signed value unchanged in `frontDoorMode`
+and adds a warning that the public TLS credential type is unknown.
 
 All `b64url` fields are **unpadded** base64url (RFC 4648 §5 without `=`); the
 `signature` is DER — a `SEQUENCE` spanning the whole value, holding exactly two
@@ -777,8 +793,12 @@ Any failure aborts before the over-encryption channel is established. The policy
 rejects an empty measurement allowlist, the absence of both anchors (a mesh-CA
 pin and pinned allowlist bytes), or any version other than `c8s/attest-pq/v1` —
 including `c8s/attest-lb/v1` and the retired `c8s-verify/v1`. Freshness
-enforcement defaults to true; the recorded-evidence demo explicitly disables it
-and reports that downgrade as a warning.
+enforcement defaults to true. The recorded-evidence demo sets
+`requireFreshness: false`. The client verifies the mesh leaf’s signature over
+the new transcript hash and uses that hash as the HKDF salt. The recorded
+hardware report predates the exchange, so the result carries a freshness
+warning and `identityBound: false`. The encrypted echo demonstrates that the
+two endpoints derived matching keys.
 
 ## Interoperability vectors
 
