@@ -41,8 +41,8 @@ export function loadFixtures(): Promise<Fixtures> {
       readFile(join(FIX, "snp-evidence-genoa.json"), "utf8"),
       readFile(join(FIX, "mesh-ca.crt"), "utf8"),
       readFile(join(FIX, "mesh-ca.key"), "utf8"),
-      readFile(join(FIX, "cds-leaf.crt"), "utf8"),
-      readFile(join(FIX, "cds-leaf.key"), "utf8"),
+      readFile(join(FIX, "ta-leaf.crt"), "utf8"),
+      readFile(join(FIX, "ta-leaf.key"), "utf8"),
     ]);
     const evidence = JSON.parse(evidenceJson);
     return {
@@ -92,7 +92,7 @@ export async function buildBundle(
     evidence?: Evidence;
     platform?: string;
     clientKeyPair?: XWingKeyPair;
-    // frontDoorMode is the mode the response advertises (default "cds");
+    // frontDoorMode is the mode the response advertises (default "ta");
     // transcriptFrontDoorMode overrides what the proof/evidence commit, so a
     // test can serve a bundle whose advertised and committed modes disagree.
     frontDoorMode?: string;
@@ -117,7 +117,7 @@ export async function buildBundle(
     evidence.attestation_report = bytesToBase64(rep);
   }
 
-  const frontDoorMode = opts.frontDoorMode ?? "cds";
+  const frontDoorMode = opts.frontDoorMode ?? "ta";
   const minted = await mintIdentityProof(
     opts.transcriptFrontDoorMode ?? frontDoorMode,
     clientKeyPair.ek,
@@ -136,7 +136,7 @@ export async function buildBundle(
     generation: "genoa",
     nonce: bytesToBase64Url(nonce),
     evidence,
-    cds_cert_pem: leafPem.trim() + "\n" + meshCaPem.trim() + "\n",
+    ta_cert_pem: leafPem.trim() + "\n" + meshCaPem.trim() + "\n",
     xwing_ek: bytesToBase64Url(clientKeyPair.ek),
     xwing_ct: bytesToBase64Url(ct),
     session_id: bytesToBase64Url(sessionId),

@@ -2,7 +2,7 @@
 // (bundle version c8s/attest-pq/v1, see ../PROTOCOL.md) so the browser library
 // can run the full flow offline.
 //
-// TEST/DEMO ONLY. It mirrors c8s's own test/mock-cds: it serves REAL recorded
+// TEST/DEMO ONLY. It mirrors c8s's own test/mock-ta: it serves REAL recorded
 // SNP hardware evidence (verified for real by the WASM verifier) but does not run
 // inside a TEE, so it cannot bind a live key exchange into a fresh hardware report.
 // Everything else — the X-Wing key exchange, the mesh identity proof, and the
@@ -41,10 +41,10 @@ const PORT = Number(process.env.PORT ?? 8799);
 const evidence = JSON.parse(await readFile(join(FIX, "snp-evidence-genoa.json"), "utf8"));
 const snpEvidence = evidence.evidence ?? evidence; // tolerate wrapped or bare
 const meshCaPem = await readFile(join(FIX, "mesh-ca.crt"), "utf8");
-const leafPem = await readFile(join(FIX, "cds-leaf.crt"), "utf8");
-const leafKeyPem = await readFile(join(FIX, "cds-leaf.key"), "utf8");
+const leafPem = await readFile(join(FIX, "ta-leaf.crt"), "utf8");
+const leafKeyPem = await readFile(join(FIX, "ta-leaf.key"), "utf8");
 // Bundle the leaf followed by the mesh CA so the client can chain leaf -> CA.
-const cdsCertPem = leafPem.trim() + "\n" + meshCaPem.trim() + "\n";
+const taCertPem = leafPem.trim() + "\n" + meshCaPem.trim() + "\n";
 const leafDer = decodePEM(leafPem, "CERTIFICATE")[0];
 const caDer = decodePEM(meshCaPem, "CERTIFICATE")[0];
 
@@ -168,10 +168,8 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
       // always false against the mock.
       const { ct, sharedSecret } = await xwingEncapsulate(xwingEk);
       const sessionId = crypto.getRandomValues(new Uint8Array(16));
-      // The mock LB fronts a cds deployment (TEST.md's real-sidecar demo
-      // states webpki instead; attest-pq is served either way).
       const minted = await mintIdentityProof(
-        "cds",
+        "ta",
         xwingEk,
         ct,
         sessionId,
@@ -190,7 +188,7 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         generation: "genoa",
         nonce: body.nonce,
         evidence: snpEvidence,
-        cds_cert_pem: cdsCertPem,
+        ta_cert_pem: taCertPem,
         xwing_ek: body.xwing_ek,
         xwing_ct: bytesToBase64Url(ct),
         session_id: sessionIdB64,

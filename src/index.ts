@@ -1,7 +1,7 @@
 // c8s-verify: public API.
 //
-// Verify that a remote API is served by a genuine, TEE-attested, CDS-issued C8s
-// Load Balancer, then talk to it over a post-quantum over-encrypted channel that
+// Verify a C8s router's TEE attestation and TA-issued mesh identity, then
+// send requests over a post-quantum over-encrypted channel that
 // terminates inside the LB's enclave — so a malicious TLS-terminating proxy in
 // front of the LB cannot read or forge application traffic.
 //

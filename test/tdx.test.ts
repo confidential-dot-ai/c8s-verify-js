@@ -22,13 +22,13 @@ import type { TdxEvidence } from "../src/hcl.js";
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
 
 // A LIVE-captured bare-metal Intel TDX attestation bundle from a c8s cluster's
-// cds-attest sidecar (`GET /.well-known/c8s/attestation?nonce=…&pq=false`):
+// attestation sidecar (`GET /.well-known/c8s/attestation?nonce=…&pq=false`):
 // platform "tdx", tls-cert binding, evidence = { quote, cc_eventlog }. The TD
 // quote's report_data binds SHA-384(serving_leaf_SPKI ‖ nonce), zero-padded to
 // 64 bytes; the SPKI below is the serving certificate's SubjectPublicKeyInfo
 // captured from the same TLS session that fetched the bundle.
 async function tdxBundle(): Promise<{ nonce: string; evidence: TdxEvidence }> {
-  return JSON.parse(await readFile(join(FIX, "tdx-bundle.json"), "utf8"));
+  return JSON.parse(await readFile(join(FIX, "c8s-verify-v1", "tdx-bundle.json"), "utf8"));
 }
 
 // SubjectPublicKeyInfo (DER, hex) of the TLS leaf served when the bundle was
