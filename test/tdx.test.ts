@@ -22,7 +22,7 @@ import type { TdxEvidence } from "../src/hcl.js";
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
 
 // A LIVE-captured bare-metal Intel TDX attestation bundle from a c8s cluster's
-// cds-attest sidecar (`GET /.well-known/c8s/attestation?nonce=…&pq=false`):
+// attestation sidecar (`GET /.well-known/c8s/attestation?nonce=…&pq=false`):
 // platform "tdx", tls-cert binding, evidence = { quote, cc_eventlog }. The TD
 // quote's report_data binds SHA-384(serving_leaf_SPKI ‖ nonce), zero-padded to
 // 64 bytes; the SPKI below is the serving certificate's SubjectPublicKeyInfo

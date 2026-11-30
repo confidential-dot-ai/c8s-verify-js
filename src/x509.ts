@@ -1,5 +1,5 @@
 // Minimal X.509 certificate parsing + chain verification, sufficient for the c8s
-// trust model: parse the served CDS/mesh-CA cert, check its validity window, and
+// trust model: parse the served mesh leaf and CA, check their validity windows, and
 // verify that a leaf certificate's signature was produced by the CA's key
 // (ECDSA P-256/P-384 with SHA-256/384). Pure WebCrypto + the tiny DER reader.
 
@@ -27,12 +27,9 @@ const KEY_USAGE_CERT_SIGN = 0x04;
 
 /**
  * Clock-skew allowance granted to NotBefore, mirroring c8s's
- * `certutil.LeafValiditySkew`. CDS mints mesh leaves with `NotBefore: now` and
- * no backdating, and re-reads them per request so a rotation is picked up
- * mid-flight — so a browser whose clock trails the issuing TEE by a moment
- * would otherwise reject a perfectly fresh leaf. NotAfter gets NO allowance:
- * an expired certificate is expired, and these bundles carry no nonce of their
- * own, so the validity window is the only bound on replaying one.
+ * `certutil.LeafValiditySkew`. The TA mints a leaf with `NotBefore: now`.
+ * A browser whose clock trails the issuer's can receive the new leaf before
+ * its local clock reaches NotBefore.
  */
 export const LEAF_VALIDITY_SKEW_MS = 5 * 60 * 1000;
 

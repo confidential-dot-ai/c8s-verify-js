@@ -23,8 +23,8 @@ challenge-response endpoint:
   POSTs the nonce and its encapsulation key to the LB.
 - The LB's TEE encapsulates and returns fresh evidence committing the complete
   key exchange — the client's key, its own ciphertext, the session id, and the
-  nonce — plus its own mesh identity (each LB holds its own CDS-issued leaf)
-  and proof that it holds that leaf's private key.
+  nonce — plus its mesh leaf issued by the Trust Authority (TA) and proof
+  that it holds the leaf's private key.
 - After verifying the evidence, measurement, pinned CA, and identity proof, the
   client decapsulates and derives the channel keys. The session is live from
   that one round trip; there is no separate handshake.
@@ -47,7 +47,7 @@ anchors: the **mesh CA certificate** (`meshCaPem`), or the **canonical allowlist
 document bytes** (`allowlist`) enforced against the mesh leaf's matched-workload
 stamp. It is reasonable to ask why measurement pins alone are not enough.
 
-The reason is identity. The CDS and LB images are open source and reproducible—
+The reason is identity. The TA and LB images are open source and reproducible—
 that is what makes them auditable, but it also means a valid measurement only proves
 *"a genuine instance of the audited code, on real silicon"*, not *"my cluster"*. An
 attacker can stand up their own genuine LB enclave (same image, valid measurement, real
@@ -60,8 +60,8 @@ The two anchors answer that differently, and the result reports which one you go
 (`attestation.trustClass`):
 
 - **`meshCaPem` → `"specific-cluster"`.** The mesh CA key is generated inside
-  the CDS TEE and unique per cluster; pinning its certificate identifies *your*
-  cluster. It must be re-pinned after a reinstall or a no-handoff CDS restart.
+  the TA's TEE and unique per cluster. Pinning its certificate identifies *your*
+  cluster. Update the pin if a reinstall or a single-TA restart generates a new CA.
 - **`allowlist` → `"deployment-class"`.** No CA file is distributed: the mesh CA
   is derived from the identity transcript's hardware-bound commitment, and the
   chain-verified leaf's matched-workload stamp must commit SHA-256 of exactly
@@ -80,7 +80,7 @@ same reason the mesh CA key is, but with two advantages:
 | | mesh CA pin | RTMR[3] pin |
 |---|---|---|
 | cluster-unique | yes | yes |
-| survives a reinstall | **no** — regenerated inside the CDS TEE | **yes** |
+| survives a reinstall | **no** — regenerated inside the TA's TEE | **yes** |
 | survives an image rebuild | no | yes |
 | publishable in advance | awkward: it must first be observed | yes — derived offline from a public key |
 
@@ -322,7 +322,7 @@ rather than a c8s-verify challenge-response bundle, use `verifyEvidence`
 (`platform`: `"snp"` | `"az-snp"` | `"az-tdx"` | `"tdx"`).
 It runs the same hardware verification + measurement/platform checks, and — when
 you pass `expectedReportData` — the `report_data` binding, but requires no bundle,
-nonce, session key, or CDS certificate (do any cluster-identity / mesh-CA chaining
+nonce, session key, or TA-issued certificate (do any cluster-identity / mesh-CA chaining
 yourself). The raw WASM entrypoints (`verifySnp`, `verifyAzSnp`, `verifyAzTdx`,
 `verifyTdx`) are also exported for full control.
 
@@ -392,7 +392,7 @@ is not supported yet: pin the documents you reviewed.
 
 ## Verifying the workload (matched-workload stamp)
 
-CDS stamps a mesh leaf with the single allowlist entry whose (digest, argv)
+The TA stamps a mesh leaf with the single allowlist entry whose (digest, argv)
 policy the pod's attested container inventory uniquely matched at issuance
 (X.509 extension `1.3.6.1.4.1.66378.1.5`). The stamp carries the matched name,
 the allowlist store version, and SHA-256 of the canonical allowlist document
@@ -424,7 +424,7 @@ stamp parses (absent → `workload_not_attested`, malformed →
 pinned (`workload_denied`), and the stamped name resolves as a key in the
 pinned document's `workloads` map (`workload_unresolved`).
 
-An unstamped leaf is a normal lifecycle state — CDS issues membership-only
+An unstamped leaf is a normal lifecycle state — the TA issues membership-only
 leaves until a pod's first post-completion renewal resolves the match — so
 `workload_not_attested` is distinct from `workload_invalid`: a verifier must
 not read damage as absence, and a pinned client fails closed on both.
@@ -441,8 +441,8 @@ A self-contained mock LB lets you run the whole flow offline:
 ```sh
 npm install
 npm run build:wasm     # generate the WASM verifier from vendor/attestation-rs (once)
-npm run gen-fixtures   # openssl mesh CA + leaf, copies recorded SNP evidence
-npm run demo           # compiles TypeScript, then serves the mock LB + demo on http://localhost:8799
+npm run build:demo     # compile the browser demo
+npm run demo           # serve the mock LB and demo on http://localhost:8799
 ```
 
 Open the URL and click **Run verification**. The page walks each step (green/red),
@@ -470,14 +470,9 @@ browser-check` compiles a browser bundle first (`npm run build:demo`).
 
 - **Implemented (client):** the TypeScript library (`src/`), the WASM verifier wiring, the
   PQ over-encryption channel, the mock LB, the browser demo, and the test suite.
-- **Implemented (server):** the matching c8s endpoints ship as the `c8s cds-attest`
-  sidecar, fronted by the existing tls-lb nginx (chart flag `tlsLb.attest.enabled`):
-  it serves `/.well-known/c8s/attest-pq` (attestation + X-Wing key exchange in
-  one POST) plus the over-encrypted tunnel, and
-  returns the exact identity chain in each bundle; a bundle is fetched once per
-  session, so the chain does not ride every application request. Go↔JS interop
-  is verified end to end (`c8s/pkg/overenc`, `c8s/internal/cmds/cdsattest`).
-- **Pending (tracked separately):** the live `--attestation-api-url` binding on a
-  real TEE node, routing over-encrypted *application* traffic through nginx to the
-  sidecar (today the standalone sidecar handles it directly), and the `TEErminator`
-  Flow B/C HTTP clients (Flow A + session caching are done).
+- **Implemented (server):** the Go router's `c8s ta-attest` sidecar serves
+  `/.well-known/c8s/attest-pq` and the encrypted tunnel behind nginx. Each
+  attestation response carries the router's mesh leaf and issuing CA in
+  `ta_cert_pem`. This client requires the wire format introduced in
+  [C8s v0.109.0](https://github.com/confidential-dot-ai/confidential-kubernetes/releases/tag/v0.109.0).
+  See [TEST.md](TEST.md) to exercise the JavaScript demo or a deployed router.

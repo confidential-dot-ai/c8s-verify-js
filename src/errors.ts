@@ -64,7 +64,7 @@ export type C8sErrorCode =
   // document that hashes right yet omits the entry — never acceptable.
   | "workload_unresolved"
   // The stamped allowlist digest is not SHA-256 of the pinned canonical
-  // bytes: CDS decided the match under a different policy document than the
+  // bytes: the TA decided the match under a different policy document than the
   // one the caller holds.
   | "allowlist_denied"
   // The response binds a route digest outside the pinned routeDigests set,

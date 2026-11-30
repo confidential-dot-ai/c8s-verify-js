@@ -31,7 +31,7 @@ function captureFetch(urls: string[]): typeof fetch {
 }
 
 const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
-const readAllowlist = () => readFile(join(FIXTURES, "cds-allowlist.json"));
+const readAllowlist = () => readFile(join(FIXTURES, "ta-allowlist.json"));
 
 test("fetchAttestation POSTs attest-pq with only nonce and xwing_ek — no negotiation", async () => {
   const urls: string[] = [];

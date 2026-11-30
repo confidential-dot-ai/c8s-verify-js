@@ -14,12 +14,12 @@ vectors](#interoperability-vectors) exactly.
 
 ## Terminology
 
-| Term | Meaning | c8s component (PLAN.md alias) |
-|---|---|---|
-| **CDS** | Certificate Distribution Service: verifies TEE evidence, issues EARs, signs leaf certs with an in-process mesh CA | `cert-issuer` / `assam` |
-| **mesh CA** | the CA whose key lives only inside the CDS TEE; signs all cluster leaf certs | mesh CA |
-| **LB** | the user-facing Load Balancer pod, holding a CDS-issued (TEE-attested) leaf cert | `tls-lb` |
-| **measurement / launch digest** | hex SHA-384 of the LB CVM launch state; the user pins an allowlist out of band | — |
+| Term | Meaning |
+|---|---|
+| **Trust Authority (TA)** | Verifies TEE evidence and signs mesh leaf certificates. |
+| **mesh CA** | The certificate authority whose key the TA holds inside its TEE. |
+| **LB** | The user-facing C8s router. It presents a TA-issued mesh leaf in its attestation response. |
+| **measurement / launch digest** | Hex SHA-384 of the router node's CVM launch state. The client pins the expected value out of band. |
 
 ## Trust model
 
@@ -60,13 +60,13 @@ the backend pods the LB talks to.
 The mesh CA does not have to be pinned out of band. The identity proof commits
 `mesh_ca_sha256`, and that commitment is folded into the hardware-bound identity
 transcript and signed by the mesh leaf. With no pin, the client selects from the
-served chain (`cds_cert_pem` blocks after the leaf) the certificate whose SHA-256
+served chain (`ta_cert_pem` blocks after the leaf) the certificate whose SHA-256
 equals the commitment, and anchors the chain check to exactly that one. Selection
 alone trusts nothing; the transcript verification that follows is what
 authenticates the choice.
 
 The chain check itself asks more than "does this signature verify". The
-responder writes every byte of `cds_cert_pem`, so the selected anchor must also
+responder writes every byte of `ta_cert_pem`, so the selected anchor must also
 *be* a certificate that could have issued the leaf: it must carry
 `basicConstraints` with `cA=TRUE`, must permit `keyCertSign` if it carries a
 `keyUsage` extension at all, must have a subject name byte-identical to the
@@ -76,8 +76,8 @@ certificate emitted twice would satisfy the chain check and its
 matched-workload stamp would be attacker-chosen.
 
 Certificate validity uses the server's window (`certutil.CheckValidity`):
-`notBefore` is granted a 5-minute clock-skew allowance, `notAfter` none. CDS
-mints leaves at `now` with no backdating and re-reads them per request, so a
+`notBefore` is granted a 5-minute clock-skew allowance, `notAfter` none. The TA
+mints leaves at `now` and the router reads them per request, so a
 verifier whose clock trails the issuing TEE would otherwise reject a leaf that
 had just rotated; an expired certificate, by contrast, is simply expired.
 
@@ -92,10 +92,9 @@ The two resulting verdicts are explicitly distinct:
   committed CA must be one the caller pinned out of band. Optional hardening,
   no longer a requirement.
 
-A verdict from a derived CA MUST never be reported as "my cluster". Deriving the
-CA also removes an operational failure mode: a no-handoff CDS restart rotates the
-CA, which used to break every external client's pin; a derived CA is simply picked
-up at the next session (specific-cluster clients reject until re-pinned, by design).
+A verdict from a derived CA MUST never be reported as "my cluster". After a
+single-TA restart rotates the mesh CA, a deployment-class client can derive the
+new CA on its next session. A specific-cluster client needs the new CA pin.
 
 ## Endpoints (LB, plain HTTPS)
 
@@ -149,8 +148,8 @@ Response is `application/json`:
     "attestation_report": "<base64 of the 1184-byte SNP report>",
     "cert_chain": { "vcek": "<base64 DER VCEK>" }
   },
-  "cds_cert_pem": "-----BEGIN CERTIFICATE-----\n...", // exact mesh leaf + issuing CA
-  "front_door_mode": "cds" | "webpki" | "acme",      // credential model terminating public TLS, committed by the transcript
+  "ta_cert_pem": "-----BEGIN CERTIFICATE-----\n...", // exact mesh leaf + issuing CA
+  "front_door_mode": "ta",                           // public TLS credential mode, committed by the transcript
   "xwing_ek": "<echoed b64url 1216-byte client encapsulation key>",
   "xwing_ct": "<b64url 1120-byte X-Wing ciphertext>",
   "session_id": "<b64url 16-byte session identifier>",
@@ -165,6 +164,13 @@ Response is `application/json`:
 }
 ```
 
+In `ta` mode the router presents its TA-issued mesh leaf as its public HTTPS
+certificate. In `acme` mode HTTPS uses a separate in-guest ACME key. In
+`webpki` mode it uses a host-visible TLS Secret. In all three modes the
+client verifies the mesh leaf from `ta_cert_pem` and uses the exact
+`front_door_mode` string from the response to verify the session transcript.
+The encrypted tunnel relies on this proof even when a proxy terminates HTTPS.
+
 All `b64url` fields are **unpadded** base64url (RFC 4648 §5 without `=`); the
 `signature` is DER — a `SEQUENCE` spanning the whole value, holding exactly two
 positive `INTEGER`s without redundant sign padding.
@@ -174,7 +180,7 @@ shows bare `snp`; the vTPM (`az-snp`, `az-tdx`) and bare `tdx` shapes are
 specified in their sections below. Everything outside `evidence` (and the
 binding recomputation) is platform-independent.
 
-The `version`, `cds_cert_pem`, `front_door_mode`, `xwing_ek`, `xwing_ct`,
+The `version`, `ta_cert_pem`, `front_door_mode`, `xwing_ek`, `xwing_ct`,
 `session_id`, `route_digest`, and `identity_proof` fields are mandatory. A
 client MUST refuse a `route_digest` that is not exactly 64 lowercase hex
 characters. A live client MUST check that `nonce`
@@ -424,7 +430,7 @@ has no runtime measurement registers by design.
 ## Sandbox-ID extension (`1.3.6.1.4.1.66378.1.4`)
 
 The mesh leaf MAY carry a non-critical extension naming the CRI pod sandbox
-it was issued to: a DER IA5String matching `^[A-Za-z0-9._-]{1,128}$`. CDS
+it was issued to: a DER IA5String matching `^[A-Za-z0-9._-]{1,128}$`. The TA
 places it in the signed area, so only a chain to a pinned mesh CA vouches for
 it; a client pinning the sandbox ID MUST pin the CA. For such a client, a
 malformed extension fails (`sandbox_denied`), never reads as absent.
@@ -726,13 +732,11 @@ per-request re-attestation. Two independent limits retire it:
 A tunnel request on an unknown or expired session returns HTTP 401
 `channel_error`, upon which the client establishes a fresh session.
 
-**Termination + forwarding.** The LB (the `c8s cds-attest` sidecar) opens the record,
-reconstructs the HTTP request, and forwards it **as plaintext** to the backend — over
-the cluster's raTLS mesh, exactly like any other c8s workload (or with explicit mTLS:
-CDS-issued client cert + mesh-CA verification, mirroring the tls-lb nginx proxy). It
-seals the backend's response back to the client. The over-encryption therefore
-terminates inside the LB enclave; the LB↔backend hop rides raTLS; the client gets
-end-to-end confidentiality to the enclave regardless of the outer TLS terminator.
+**Termination and forwarding.** The router's `c8s ta-attest` sidecar opens the
+record inside the TEE. It forwards the HTTP request according to the applied
+route manifest and seals the backend response back to the client. The browser's
+encrypted channel ends at the router. The manifest determines how the router
+authenticates its backend.
 
 ## Failure handling
 

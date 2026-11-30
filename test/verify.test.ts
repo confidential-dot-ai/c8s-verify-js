@@ -39,7 +39,7 @@ function policy(meshCaPem: string, overrides: Partial<VerifyPolicy> = {}): Verif
   return { measurements: DEMO_MEASUREMENTS, requireFreshness: false, meshCaPem, ...overrides };
 }
 
-test("verifies a well-formed bundle (recorded evidence)", async () => {
+test("verifies a TA-mode attest-pq bundle with ta_cert_pem", async () => {
   const nonce = generateNonce();
   const { bundle, meshCaPem } = await buildBundle(nonce);
   const r = await verifyAttestation(bundle, nonce, policy(meshCaPem));
@@ -49,7 +49,7 @@ test("verifies a well-formed bundle (recorded evidence)", async () => {
   assert.equal(r.measurement, DEMO_MEASUREMENTS[0]);
   assert.equal(r.cert.subjectCN, "lb.demo.c8s.local");
   assert.equal(r.cert.issuerCN, "c8s-demo-mesh-ca");
-  assert.equal(r.frontDoorMode, "cds");
+  assert.equal(r.frontDoorMode, "ta");
 });
 
 test("rejects a bundle that omits front_door_mode", async () => {
@@ -69,7 +69,7 @@ test("rejects a bundle whose advertised front_door_mode differs from the committ
   const nonce = generateNonce();
   const { bundle, meshCaPem } = await buildBundle(nonce, {
     frontDoorMode: "acme",
-    transcriptFrontDoorMode: "cds",
+    transcriptFrontDoorMode: "ta",
   });
   await assert.rejects(
     () => verifyAttestation(bundle, nonce, policy(meshCaPem)),
@@ -339,11 +339,11 @@ test("rejects a bundle missing its identity proof", async () => {
 test("rejects a bundle missing its certificate chain", async () => {
   const nonce = generateNonce();
   const { bundle, meshCaPem } = await buildBundle(nonce);
-  const malformed = { ...bundle, cds_cert_pem: undefined } as unknown as AttestationBundle;
-  await assert.rejects(
-    () => verifyAttestation(malformed, nonce, policy(meshCaPem)),
-    (e: unknown) => e instanceof C8sVerifyError && e.code === "identity_binding",
-  );
+  delete (bundle as Partial<AttestationBundle>).ta_cert_pem;
+  await assert.rejects(() => verifyAttestation(bundle, nonce, policy(meshCaPem)), {
+    code: "identity_binding",
+    message: "attestation response omitted ta_cert_pem",
+  });
 });
 
 test("requires a mesh CA pinned out of band", async () => {
@@ -551,7 +551,7 @@ test("a single-certificate meshCaPem produces no anchor warning", async () => {
 
 /** The fixture allowlist's exact canonical bytes. */
 const readAllowlistBytes = async () =>
-  new Uint8Array(await readFile(join(FIX, "cds-allowlist.json")));
+  new Uint8Array(await readFile(join(FIX, "ta-allowlist.json")));
 
 /** A leaf minted on the fixture mesh CA, stamped with the given extnValue. */
 async function stampedLeaf(extnValue: Uint8Array) {
@@ -646,7 +646,7 @@ test("derivation fails closed when the served chain carries no matching CA", asy
   const { bundle } = await buildBundle(nonce, { leaf });
   // Serve the leaf alone: the proof commits the real CA, but nothing served
   // matches it, so there is no anchor to derive.
-  bundle.cds_cert_pem = leaf.leafPem;
+  bundle.ta_cert_pem = leaf.leafPem;
   await assert.rejects(
     async () =>
       verifyAttestation(bundle, nonce, {

@@ -152,9 +152,9 @@ export interface VerifyPolicy {
    * is unique to a deployment. Pinning it is what makes the verdict "this
    * operator's cluster" rather than "some genuine cluster".
    *
-   * Complements `meshCaPem`, which is also cluster-unique but is regenerated
-   * inside the CDS TEE on every install; the operator key survives reinstalls
-   * and image rebuilds, so it can be published in advance.
+   * Complements `meshCaPem`, which pins the mesh CA held by the Trust Authority
+   * (TA). The operator key can outlive a mesh CA rotation or image rebuild,
+   * so its pin can be published in advance.
    *
    * Pin the bare operator-key seed. A node that measures its allowlist
    * policies extends RTMR[3] once per policy after the seed and reports the
@@ -207,7 +207,7 @@ export interface VerifyPolicy {
   /**
    * Expected CRI pod sandbox ID on the mesh leaf, as `c8s verify
    * --sandbox-id` takes it (`sandbox_denied` otherwise). Requires
-   * `meshCaPem`: CDS's signature on the leaf is what vouches for the ID.
+   * `meshCaPem`: the TA's signature on the leaf is what vouches for the ID.
    */
   sandboxId?: string;
   /**
@@ -297,8 +297,9 @@ export interface AttestationBundle {
   generation: string;
   nonce: string;
   evidence: Evidence;
-  cds_cert_pem: string;
-  /** Credential model terminating the front door ("cds" | "webpki" | "acme"), committed by the transcript. */
+  /** PEM chain containing the router's mesh leaf followed by its issuing CA. */
+  ta_cert_pem: string;
+  /** Credential model terminating the front door ("ta" | "webpki" | "acme"), committed by the transcript. */
   front_door_mode: string;
   /** Echo of the client's X-Wing encapsulation key (base64url, 1216 bytes). */
   xwing_ek: string;
@@ -1052,7 +1053,7 @@ export function validatePins(policy: VerifyPolicy): ResolvedPins {
   if (policy.sandboxId !== undefined && policy.meshCaPem === undefined) {
     fail(
       "invalid_request",
-      "sandboxId requires meshCaPem: CDS's signature on the leaf is what vouches for the ID, " +
+      "sandboxId requires meshCaPem: the TA's signature on the leaf is what vouches for the ID, " +
         "and only a pinned CA authenticates that signature",
     );
   }
@@ -1150,15 +1151,15 @@ async function prepareIdentity(
   if (!isMeshIdentityProof(bundle.identity_proof)) {
     fail("identity_binding", "attestation response omitted or malformed identity_proof");
   }
-  if (typeof bundle.cds_cert_pem !== "string" || bundle.cds_cert_pem.trim() === "") {
-    fail("identity_binding", "attestation response omitted cds_cert_pem");
+  if (typeof bundle.ta_cert_pem !== "string" || bundle.ta_cert_pem.trim() === "") {
+    fail("identity_binding", "attestation response omitted ta_cert_pem");
   }
   if (typeof bundle.front_door_mode !== "string" || bundle.front_door_mode === "") {
     fail("identity_binding", "attestation response omitted front_door_mode");
   }
   const routeDigest = decodeRouteDigest(bundle);
 
-  const leafBlocks = decodePEM(bundle.cds_cert_pem, "CERTIFICATE");
+  const leafBlocks = decodePEM(bundle.ta_cert_pem, "CERTIFICATE");
   if (leafBlocks.length === 0) {
     fail("invalid_cert", "identity verification requires a served leaf certificate");
   }
@@ -1446,7 +1447,7 @@ function verifyFreshness(
 
 /**
  * Enforce the workload policy against the CHAIN-VERIFIED mesh leaf. The stamp
- * is placed by CDS in the CA-signed area, so the chain — not the hardware
+ * is placed by the TA in the CA-signed area, so the chain — not the hardware
  * evidence — is what vouches for it; verifyAttestation calls this only after
  * every identity check has passed. Order: parse → digest check (when the
  * allowlist is pinned) → name-pin check → name resolution.
@@ -1479,7 +1480,7 @@ async function verifyWorkloadPolicy(
       fail(
         "allowlist_denied",
         `the stamp's allowlist digest ${stampDigestHex} does not match the pinned canonical ` +
-          `bytes (${pinnedDigestHex}): CDS decided this match under a different policy ` +
+          `bytes (${pinnedDigestHex}): the TA decided this match under a different policy ` +
           "document than the one pinned (hash the exact canonical bytes, never a " +
           "re-serialized copy)",
         { details: { stamped: stampDigestHex, pinned: pinnedDigestHex } },
@@ -1820,7 +1821,7 @@ export interface EvidenceResult {
  *
  * Unlike {@link verifyAttestation}, this takes the raw `attestation-rs`
  * `SnpEvidence` directly and needs no `attest-pq` bundle, client nonce,
- * session key, or CDS certificate. Use it when you fetch evidence over your own
+ * session key, or TA-issued certificate. Use it when you fetch evidence over your own
  * transport and compute the `report_data` binding yourself (e.g. a discovery
  * document binding `SHA-384(cert_spki ‖ challenge)`). Cluster identity
  * (mesh-CA chaining) must then be checked separately. Fails closed with a typed
