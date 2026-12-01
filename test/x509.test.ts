@@ -161,11 +161,8 @@ test("a leaf minted by a well-formed CA still verifies", async () => {
 // Validity window: certutil.LeafValiditySkew on NotBefore, nothing on NotAfter
 // ---------------------------------------------------------------------------
 //
-// CDS mints mesh leaves with NotBefore = now and no backdating, and re-reads
-// them per request so a get-cert rotation is picked up mid-flight. A browser
-// whose clock trails the issuing TEE therefore sees a NotBefore in its own
-// future for a leaf the server considers perfectly valid. The allowance is
-// pinned from both sides, the way the server's TestCheckValidity pins it.
+// The router can serve a freshly issued leaf before the browser clock reaches
+// its NotBefore. The CA and leaf must each satisfy the skew bound.
 
 const MINUTE = 60_000;
 

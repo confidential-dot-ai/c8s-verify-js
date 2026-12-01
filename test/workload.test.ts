@@ -152,7 +152,7 @@ test("a duplicate .1.5 extension fails closed at certificate parse", async () =>
 // Allowlist document handling
 // ---------------------------------------------------------------------------
 
-const readAllowlist = () => readFile(join(FIX, "cds-allowlist.json"));
+const readAllowlist = () => readFile(join(FIX, "ta-allowlist.json"));
 
 // The fixture is Allowlist.Canonical() output from c8s pkg/allowlist, which
 // has no digests map since c8s#551.

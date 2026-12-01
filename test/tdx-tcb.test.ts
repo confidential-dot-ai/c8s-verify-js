@@ -31,7 +31,8 @@ const TDX_IMAGE = {
 };
 
 async function evidence(): Promise<Evidence> {
-  return JSON.parse(await readFile(join(FIX, "tdx-bundle.json"), "utf8")).evidence as Evidence;
+  return JSON.parse(await readFile(join(FIX, "c8s-verify-v1", "tdx-bundle.json"), "utf8"))
+    .evidence as Evidence;
 }
 
 async function collateral(): Promise<TdxCollateral> {

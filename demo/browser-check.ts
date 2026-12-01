@@ -92,7 +92,7 @@ try {
   expect(ok.wasm === "ok", "SNP evidence verified in WASM");
   expect(ok.measure === "ok", "measurement in allowlist");
   expect(ok.binding === "warn", "freshness shown as warning (recorded fixture)");
-  expect(ok.cert === "ok", "CDS cert chains to pinned mesh CA");
+  expect(ok.cert === "ok", "router certificate chains to pinned mesh CA");
   expect(ok.channel === "ok", "X-Wing channel derivation completed");
   expect(ok.echo === "ok", "over-encrypted echo round-tripped");
 

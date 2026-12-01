@@ -1,6 +1,6 @@
 // The matched-workload stamp and the allowlist document it pins.
 //
-// CDS stamps a mesh leaf with the single allowlist entry whose (digest, argv)
+// The Trust Authority stamps a mesh leaf with the single allowlist entry whose (digest, argv)
 // policy the pod's attested container inventory uniquely matched at issuance.
 // Like the sandbox ID, the mesh CA signature — never the hardware evidence —
 // is what vouches for the stamp, so it is enforceable only where a CA chain
@@ -9,7 +9,7 @@
 //
 // The stamp's allowlist digest pins WHICH policy document the match was
 // decided under, so a relying party holding the same canonical bytes can
-// detect skew between the policy it pinned and the one CDS enforced.
+// detect skew between the policy it pinned and the one the TA enforced.
 //
 // Parser parity: c8s pkg/ratls/matchedworkload.go. Golden vectors are shared
 // across the Go, JS, and TEErminator parsers so they cannot drift.
@@ -212,7 +212,7 @@ export function parseAllowlist(bytes: Uint8Array | string): AllowlistDocument {
 /**
  * Resolve a stamped workload name in a pinned allowlist document — a key
  * lookup in `workloads`, failing closed when absent. An unresolved name means
- * CDS matched against a policy revision this document does not carry, which
+ * The TA matched against a policy revision this document does not carry, which
  * the digest check normally catches first; reaching this failure indicates a
  * document that hashes right but omits the entry, and must never pass.
  */

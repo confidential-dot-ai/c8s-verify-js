@@ -209,12 +209,12 @@ export function parseInitDataHash(pin: unknown): Uint8Array | undefined {
   return out;
 }
 
-/** OID of the pod sandbox-ID extension CDS stamps on a mesh leaf. */
+/** OID of the pod sandbox-ID extension the TA stamps on a mesh leaf. */
 export const OID_SANDBOX_ID = "1.3.6.1.4.1.66378.1.4";
 
 const SANDBOX_ID = /^[A-Za-z0-9._-]{1,128}$/;
 
-/** Check a `sandboxId` pin against the CRI sandbox-ID grammar CDS enforces. */
+/** Check a `sandboxId` pin against the CRI sandbox-ID grammar the TA enforces. */
 export function validateSandboxId(id: unknown): void {
   if (id === undefined) return;
   if (typeof id !== "string" || !SANDBOX_ID.test(id)) {

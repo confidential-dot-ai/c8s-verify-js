@@ -30,7 +30,7 @@ const STEPS: [string, string][] = [
   ["wasm", "Verify SEV-SNP hardware evidence (WASM)"],
   ["measure", "Check launch measurement against allowlist"],
   ["binding", "Bind the full key exchange + nonce (freshness)"],
-  ["cert", "Verify CDS certificate chains to mesh CA"],
+  ["cert", "Verify the router certificate chains to the mesh CA"],
   ["channel", "Decapsulate (X-Wing) and derive the channel"],
   ["echo", "Send an over-encrypted request"],
 ];
