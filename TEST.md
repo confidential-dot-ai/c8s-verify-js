@@ -24,6 +24,18 @@ Unit tests use `mesh-ca.key` to mint leaves with specific workload and sandbox
 extensions.
 To recreate the demo certificates and keys together, run `npm run gen-fixtures`.
 
+## Policy-pinned client
+
+No released router serves the policy log yet, so the policy-pinned client is
+tested offline. `test/policylog.test.ts` runs the shared
+[policy log vectors](test-vectors/policy_log_vectors.json), copied byte for
+byte from c8s `pkg/policylog/testdata`. `test/cluster.test.ts` drives
+`C8sClient` with `policyPin` against a mocked router: it serves a log signed
+with a generated policy key and the demo mesh CA as its genesis CA, and
+attest-pq bundles with stamped leaves. It also serves the vector pages to
+check paging and the `wrong_ca` refusal. When you refresh the vectors, copy
+the file again and compare it with `cmp`.
+
 ## Live Go router
 
 This example uses a deployed C8s router on a bare-metal SEV-SNP node.

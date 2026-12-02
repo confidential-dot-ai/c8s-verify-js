@@ -337,6 +337,78 @@ const r = await verifyEvidence(evidence /* { attestation_report, cert_chain:{ vc
 console.log(r.measurement, r.reportDataMatch, r.claims);
 ```
 
+## Verifying a cluster from its policy pin
+
+A cluster created with policy keys publishes a policy log: every document a
+client relies on, signed by those keys. Pass its policy pin, and `connect`
+derives everything else from the log: the mesh CA, the node images, the
+RTMR[3] origin, the allowlist and the routes. No released C8s router serves
+the log yet.
+
+```js
+import { C8sClient, policyPin } from "c8s-verify";
+
+// "<cluster>:<64 hex>", or compute it from the policy keys you trust.
+const pin = await policyPin("prod-eu", policyKeysPem);
+
+const client = new C8sClient({
+  baseUrl: "https://lb.example.com",
+  policyPin: pin,
+  logFloor: await loadFloor(),             // optional: the floor you stored
+  onLogFloor: (floor) => saveFloor(floor), // persist the raised floor
+});
+const session = await client.connect();
+const { position, proof, manifest } = session.attestation.policyLog;
+```
+
+`connect` fetches `/.well-known/c8s/log`, verifies it from the genesis, then
+verifies the attest-pq evidence against it. The mesh CA must be the genesis
+CA key, and the router leaf must be valid for at most a minute. The leaf's
+head stamp must name a verified entry. The evidence must match a node image
+the policy keys signed, and RTMR[3] must replay the node's adopted policy
+entries to a position no older than the stamped head. The leaf's allowlist
+and the route digest must be in force there. [PROTOCOL.md](PROTOCOL.md#policy-pin-and-policy-log)
+lists every check and its error code.
+
+Passing any other trust input beside `policyPin` (`measurements`,
+`tdxImage`, `meshCaPem`, `allowlist`, `expectedRtmr3`,
+`operatorPublicKeyPem`, `rtmrs`, `pinPolicies`, `allowPartial`,
+`initDataHash`, `routeDigests`, `routeOperatorKeys`, `routeFloor`) throws
+`invalid_request`. The collateral options, `workloadName`, `sandboxId` and
+`requireFreshness` still apply.
+
+| Option | Meaning |
+|---|---|
+| `policyPin` | `<cluster>:<digest>`, the one trust input |
+| `logFloor` | `{ seq, hash }`: refuse a position below it, or a log without it (`below_floor`) |
+| `onLogFloor` | called with the raised floor after each connection; `client.logFloor` returns it too |
+| `allowUnprovenPosition` | accept SEV-SNP, which has no runtime register: the position is the one the Trust Authority stamped (`policyLog.proof` is `"trust-authority"`); without it, `position_unproven` |
+| `maxLogPageBytes`, `maxLogBytes`, `maxLogEntries` | caps on the log, 4 MiB, 64 MiB and 4096 by default |
+
+`session.attestation.policyLog` holds the cluster name, the verified head,
+the leaf's head stamp, the node's position, its proof (`"register"` or
+`"trust-authority"`), the cluster manifest the position signed, and the
+matched node image. `session.policyLog` is the verified log itself, for an
+audit of every signed document:
+
+```js
+const log = session.policyLog;
+for (const entry of log.policy) {
+  const docs = log.documents(entry.seq);
+  // docs.allowlist and docs.routes are the exact bytes, docs.nodes the nodes
+  // document, docs.acceptedBuilds the accepted Trust Authority builds.
+}
+```
+
+To inspect a log without connecting, verify its pages yourself:
+
+```js
+import { verifyPolicyLog } from "c8s-verify";
+
+const log = await verifyPolicyLog(pin, pages); // Uint8Array pages, in order
+console.log(log.head, log.policy.map((e) => e.manifest));
+```
+
 ## Judging the node's policy history
 
 The replayed history says which allowlist documents the node enforced since
@@ -470,6 +542,9 @@ browser-check` compiles a browser bundle first (`npm run build:demo`).
 
 - **Implemented (client):** the TypeScript library (`src/`), the WASM verifier wiring, the
   PQ over-encryption channel, the mock LB, the browser demo, and the test suite.
+- **Client only:** [policy-pin verification](#verifying-a-cluster-from-its-policy-pin).
+  No released router serves `/.well-known/c8s/log` or stamps its leaves with
+  a log head yet.
 - **Implemented (server):** the Go router's `c8s ta-attest` sidecar serves
   `/.well-known/c8s/attest-pq` and the encrypted tunnel behind nginx. Each
   attestation response carries the router's mesh leaf and issuing CA in

@@ -754,6 +754,183 @@ route manifest and seals the backend response back to the client. The browser's
 encrypted channel ends at the router. The manifest determines how the router
 authenticates its backend.
 
+## Policy pin and policy log
+
+A client MAY trust a cluster by one value, its **policy pin**, instead of the
+pins the previous sections take out of band. The cluster then publishes its
+policy log: every document a client relies on, signed by the cluster's policy
+keys. The client derives the mesh CA, the node images, the RTMR[3] origin, the
+allowlist and the routes from that log. No released C8s router serves the log
+yet; this section specifies what the client implements and tests against
+[`test-vectors/policy_log_vectors.json`](test-vectors/policy_log_vectors.json).
+
+A client given a policy pin MUST refuse every other trust input
+(`measurements`, `tdxImage`, `meshCaPem`, `allowlist`, `expectedRtmr3`,
+`operatorPublicKeyPem`, `rtmrs`, `pinPolicies`, `initDataHash`,
+`routeDigests`, `routeOperatorKeys`, `routeFloor`) and MUST NOT fall back to
+them.
+
+### Policy pin
+
+The pin is `<cluster>:<digest>`: the cluster name (an RFC 1123 label), a
+colon, and the policy key set digest of the genesis policy keys in lowercase
+hex:
+
+```
+digest = SHA-256("c8s-policy-key-set-v1" ‖ 0x00 ‖ F1 ‖ … ‖ Fn)
+```
+
+Each `Fi` is SHA-256 of one key's SubjectPublicKeyInfo DER (uncompressed
+point), sorted bytewise with duplicates removed. Policy keys are ECDSA P-256.
+`policyPin(cluster, pem)` computes the pin from a PEM bundle of the keys.
+
+### `GET /.well-known/c8s/log?from=N`
+
+No authentication, `Cache-Control: no-store`, 404 when the cluster has no
+policy log. The response is one page:
+
+```json
+{"v":1,"cluster":"<name>","head":{"seq":11,"hash":"<64 hex>"},"entries":[{"body":"<base64>","sig":"<base64>"}]}
+```
+
+`entries` are in order from seq `N`, at least one when the log holds an entry
+at or after `N`, at most 32. `head` is a hint: the client's verified head is
+the last entry it verified. The client pages from `from=0` until a page is
+empty or its last entry's seq equals its `head.seq`. It caps each page
+(`maxLogPageBytes`, 4 MiB), the whole log (`maxLogBytes`, 64 MiB) and the
+entry count (`maxLogEntries`, 4096); over a cap is `log_invalid`.
+
+Pages and entry bodies are strict JSON: one UTF-8 value, no duplicate members,
+no member outside those listed here, names compared exactly (a name that
+differs only by case is unknown), no unpaired surrogate escapes, nothing after
+the value. Base64 is standard, padded and canonical. `v` is the token `1`.
+
+### Entries
+
+`body` is the base64 of the exact entry bytes, at most 2 MiB:
+
+| Member | Value |
+|---|---|
+| `v` | `1` |
+| `cluster` | the pinned cluster name |
+| `seq` | the entry's index, a decimal integer |
+| `prev` | the hash of entry `seq − 1`, 64 zeros for the genesis |
+| `type` | `genesis` (entry 0 only), a policy type (`policy`, `routes`, `accepted`, `nodes`, `policy-keys`) or an operator type (`operator-keys`, `member`, `secret`) |
+| `manifest` | the cluster manifest; on policy entries only, where it is required |
+| `payload` | the type's payload |
+
+The entry hash is `SHA-256("c8s-cds-chain-entry-v1" ‖ 0x00 ‖ body)`. `sig` is
+the base64 of a DER ECDSA signature over
+`SHA-256("c8s-cds-chain-sign-v1" ‖ 0x00 ‖ body)`.
+
+The genesis payload has `endpoints`, `members`, `operator_keys`, `ca_key` (one
+PEM PUBLIC KEY, the mesh CA key) and `accepted` (the accepted Trust Authority
+builds, a non-empty array of `{measurements, version}` strings), and MAY have
+`evidence`. A cluster with a policy log has `policy_keys`, a PEM bundle of the
+policy keys. The client checks operator entries and the genesis for linkage
+only. It verifies each policy entry's signature under the policy keys in force
+before it, and only those. Each policy type sets one document:
+
+| Type | Payload | Document in force after it |
+|---|---|---|
+| `policy` | `{"allowlist": <object>}` | the allowlist: the exact bytes of the `allowlist` value in the body, never re-encoded |
+| `routes` | `{"manifest": <base64>, "token"?: …}` | the route manifest: the decoded bytes |
+| `nodes` | `{"nodes": <string>}` | the nodes document: the string's UTF-8 bytes |
+| `accepted` | `{"accepted": [{measurements, version}, …]}` | the accepted builds |
+| `policy-keys` | `{"keys": <PEM bundle>}` | the policy key set |
+
+The `manifest` of a policy entry names the documents in force after it, and
+the client MUST reject an entry whose manifest differs from the one it folds:
+
+| Member | Value |
+|---|---|
+| `allowlist` | `sha256:<hex>` of the allowlist bytes, `""` before the first `policy` entry |
+| `routes` | `sha256:<hex>` of the route manifest, `""` before the first `routes` entry |
+| `nodes` | `sha256:<hex>` of the nodes document, `""` before the first `nodes` entry |
+| `accepted` | `<seq>:<hash>` of the entry that set the accepted builds; an `accepted` entry names its own seq with 64 zeros |
+| `policy_keys` | `sha256:<hex>` of the policy key set digest |
+
+A log with no policy entry is `log_invalid`: the client relies on the genesis
+only through a policy entry that follows it.
+
+### Event line and register origin
+
+A measured TDX node extends RTMR[3] once per policy entry it adopts, with the
+entry's event line, the same way it extends a measured policy:
+
+```
+event line = "sha256:" ‖ hex(SHA-256("c8s-log-event/v1" ‖ 0x00 ‖ entry hash))
+RTMR[3]   ← SHA-384(RTMR[3] ‖ SHA-384(event line))
+```
+
+The node reports the lines as `measured_policies`. Before its first runtime
+extension, RTMR[3] holds the register origin of its image,
+`SHA-384(0x00*48 ‖ SHA-384(launch file))`.
+
+### Head stamp (`1.3.6.1.4.1.66378.1.12`)
+
+The Trust Authority stamps each router leaf with its log head when it issued
+the leaf: a non-critical extension, at most once, whose value is
+`SEQUENCE { seq INTEGER, hash OCTET STRING (32) }` in minimal DER. A missing,
+critical or malformed stamp is `stamp_unknown`.
+
+### Node images
+
+An image of a `nodes` document is eligible when it carries `launch_file`, and
+neither `launch_file_field` nor `approver_key`; a TDX image also needs `mrtd`
+and no `rtmr[3]`, a SEV-SNP image `measurement`. TDX evidence matches an image
+when MRTD, RTMR[1] and RTMR[2] equal the image's `mrtd`, `rtmr[1]` and
+`rtmr[2]`. SEV-SNP evidence matches when its measurement equals the image's
+`measurement` and HOST_DATA equals SHA-256 of the image's launch file. Each
+value is a string or an array of accepted strings.
+
+### Client checks
+
+The client checks in this order and fails closed with the code shown. L(h) is
+the newest policy entry at or before entry h.
+
+1. **Log.** Page and verify the log as above. A 404, any other status, or a
+   failed request is `log_unavailable`. A genesis without `policy_keys` is
+   `no_policy_role`, one whose key set digest is not the pin's `wrong_pin`.
+   Anything else is `log_invalid`.
+2. **Evidence.** Verify the attest-pq bundle as the previous sections define,
+   on the platform the bundle declares (`tdx` or `snp`), with the mesh CA
+   taken from the served chain. Any failure is `evidence_invalid`, with the
+   check's own code in `details.code`.
+3. **Mesh CA.** The CA's public key MUST equal the genesis `ca_key`
+   (`wrong_ca`).
+4. **Leaf.** `notAfter − notBefore` is at most 1 min and `notBefore` at most
+   5 min after the client's clock (`leaf_invalid`). The head stamp `s` names
+   an entry of the verified log at or after its first policy entry. On a miss
+   the client fetches the log once more, then fails (`stamp_unknown`).
+5. **Node image.** The evidence matches an eligible image of the `nodes`
+   document in force at `s` (`node_image_denied`, also when none is in
+   force).
+6. **Position.** On TDX, the shortest prefix of `measured_policies` that
+   replays from the matched image's register origin to RTMR[3] is the proven
+   journal; no replay is `node_image_denied`, an empty journal
+   `journal_empty`. Every proven line MUST be the event line of a policy entry,
+   in strictly increasing seq (`journal_unmapped`). The position P is the
+   entry of the last line. The image MUST also be in the `nodes` document in
+   force at P (`node_image_denied`). SEV-SNP has no runtime register: the
+   client fails with `position_unproven` unless the caller passed
+   `allowUnprovenPosition`, and then takes P = L(s): the Trust Authority, not
+   a register, vouches for it (`policyLog.proof` is `"trust-authority"`).
+7. **Freshness.** P MUST be at or after L(s). On failure the client runs the
+   handshake once more, then fails (`node_stale`).
+8. **State.** The leaf's matched-workload stamp digest MUST equal
+   `manifest.allowlist` of L(s); a leaf without that stamp fails too. The
+   transcript's `route_digest` MUST equal `manifest.routes` of a policy entry
+   from P to the verified head, inclusive (`state_mismatch`).
+9. **Floor.** With `logFloor` `{seq, hash}`, the log MUST hold `hash` at
+   `seq` and P MUST be at or after `seq` (`below_floor`). On success the floor
+   becomes P; read it from `client.logFloor` or `onLogFloor` and persist it.
+
+The result's `policyLog` carries the cluster, the verified head, the stamp,
+P, its proof, the manifest P signed, and the matched image's name.
+`session.policyLog` is the verified log: `documents(seq)` returns the
+documents in force at any seq for an audit.
+
 ## Failure handling
 
 The client MUST fail closed. Typed errors (mirroring c8s error codes) include:
@@ -788,6 +965,12 @@ on SNP, MRCONFIGID on TDX, vTPM PCR[8] on the Azure platforms) and
 `sandbox_denied` (the leaf names another sandbox, none, or a malformed one).
 `_denied` means a check ran and failed; `_not_attested` means the leaf never
 carried the stamp, which is a lifecycle state rather than an attack.
+A policy-pinned client fails with the codes of the
+[client checks](#client-checks): `log_unavailable`, `log_invalid`,
+`no_policy_role`, `wrong_pin`, `evidence_invalid`, `wrong_ca`,
+`leaf_invalid`, `stamp_unknown`, `node_image_denied`, `journal_empty`,
+`journal_unmapped`, `node_stale`, `state_mismatch`, `below_floor` and
+`position_unproven`.
 
 Any failure aborts before the over-encryption channel is established. The policy
 rejects an empty measurement allowlist, the absence of both anchors (a mesh-CA
@@ -819,6 +1002,13 @@ check here; `TestChannelGoldenVectors` runs it in Go.
 hold published envelopes, manifests, path normalizations and route selections
 with the verdict of the c8s `pkg/routes` code; `test/routes.test.ts` requires
 the same verdict for each.
+
+[`test-vectors/policy_log_vectors.json`](test-vectors/policy_log_vectors.json)
+(format `c8s-policy-log-vectors/v1`) is copied byte for byte from c8s
+`pkg/policylog/testdata/`. It holds a valid log as pages with every entry,
+manifest and document in force, journals, an RTMR[3] replay, leaf, freshness,
+state, floor and node image cases, and 23 invalid logs with their codes;
+`test/policylog.test.ts` requires the same result for each.
 
 The identity-transcript golden value for all-repeated-byte inputs is pinned
 by `test/identity.test.ts` and Go's `TestIdentityTranscriptHashBindsEveryField`.
