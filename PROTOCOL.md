@@ -173,7 +173,7 @@ The [historical test captures](test/fixtures/c8s-verify-v1/) use the older
     "mesh_ca_sha256": "<b64url SHA-256 of issuing CA DER>",
     "signature": "<b64url ASN.1 DER ECDSA signature>"
   },
-  "measured_policies": ["sha256:<64 hex>"]            // optional, TDX: allowlist policies extended into RTMR[3], in order
+  "measured_policies": ["sha256:<64 hex>"]            // optional, TDX: lines extended into RTMR[3], in order
 }
 ```
 
@@ -214,7 +214,11 @@ an RTMR[3] pin accepts the quoted register when it equals the pin, or when the
 shortest prefix of the list folded onto the pin equals it. Each entry MUST
 match `^sha256:[0-9a-f]{64}$` and the list MUST hold at most 256 entries, or
 verification fails with `rtmr3_denied`, the same code as a list that does not
-replay. A client without an RTMR[3] pin ignores the field.
+replay. A client without an RTMR[3] pin ignores the field. In a cluster with
+a policy log the lines are event lines of policy entries instead, replayed
+from the image's register origin (see
+[event line and register origin](#event-line-and-register-origin)); a
+malformed list there fails with `journal_unmapped`.
 
 The replayed prefix is the node's policy history: the allowlist documents it
 enforced since boot, in order, up to the quote. The replay proves which
@@ -768,7 +772,8 @@ A client given a policy pin MUST refuse every other trust input
 (`measurements`, `tdxImage`, `meshCaPem`, `allowlist`, `expectedRtmr3`,
 `operatorPublicKeyPem`, `rtmrs`, `pinPolicies`, `initDataHash`,
 `routeDigests`, `routeOperatorKeys`, `routeFloor`) and MUST NOT fall back to
-them.
+them. It MUST require fresh evidence: a quote not bound to the connection
+proves no current position.
 
 ### Policy pin
 

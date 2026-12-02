@@ -89,6 +89,8 @@ interface Node {
   validity?: [number, number];
   /** Extra lines the node reports after its journal. */
   extraLines?: string[];
+  /** Stamp the leaf twice. */
+  twoStamps?: boolean;
 }
 
 /** Counts of the requests a mocked router served. */
@@ -116,6 +118,9 @@ function router(log: LogWriter, node: (attempt: number) => Node, served: Served)
       notAfter: new Date(now + to * 1000),
       extensions: [
         extension(OID_112_DER, encodeHeadStamp(n.stamp.seq, hexToBytes(n.stamp.hash))),
+        ...(n.twoStamps
+          ? [extension(OID_112_DER, encodeHeadStamp(n.stamp.seq, hexToBytes(n.stamp.hash)))]
+          : []),
         extension(OID_15_DER, encodeMatchedWorkload("web", "3", sha256(allowlist))),
       ],
     });
@@ -251,6 +256,7 @@ test("a policy pin refuses every other trust input", () => {
     { platform: "az-tdx" },
     { logFloor: { seq: -1, hash: "00".repeat(32) } },
     { maxLogEntries: 0 },
+    { requireFreshness: false },
   ];
   for (const opts of legacy) {
     assert.throws(
@@ -274,6 +280,58 @@ test("a policy pin refuses every other trust input", () => {
       }),
     fails("invalid_request"),
   );
+});
+
+test("the log caps fail with log_invalid", async () => {
+  const { log, policy, routes, nodes } = await cluster();
+  const caps: Partial<C8sClientOptions>[] = [
+    { maxLogEntries: 3 },
+    { maxLogPageBytes: 100 },
+    { maxLogBytes: log.page(0).length + 10 },
+  ];
+  for (const opts of caps) {
+    const c = client({
+      baseUrl: "http://lb.test",
+      policyPin: log.pin,
+      fetch: router(log, () => ({ journal: [policy, routes, nodes], stamp: log.head }), {
+        log: 0,
+        attest: 0,
+      }),
+      ...opts,
+    });
+    await assert.rejects(c.connect(), fails("log_invalid"), JSON.stringify(opts));
+  }
+});
+
+test("an attest-pq endpoint that fails is evidence_invalid", async () => {
+  const { log, policy } = await cluster();
+  const mocked = router(log, () => ({ journal: [policy], stamp: log.head }), { log: 0, attest: 0 });
+  for (const answer of [
+    () => Promise.resolve(new Response("unavailable", { status: 503 })),
+    () => Promise.reject(new TypeError("network down")),
+  ]) {
+    const c = client({
+      baseUrl: "http://lb.test",
+      policyPin: log.pin,
+      fetch: (input, init) =>
+        urlOf(input).endsWith("/attest-pq") ? answer() : mocked(input, init),
+    });
+    await assert.rejects(c.connect(), fails("evidence_invalid"));
+  }
+});
+
+test("a long-lived client re-syncs without counting empty pages against its caps", async () => {
+  const { log, policy, routes, nodes } = await cluster();
+  const c = client({
+    baseUrl: "http://lb.test",
+    policyPin: log.pin,
+    maxLogBytes: 3 * log.page(0).length,
+    fetch: router(log, () => ({ journal: [policy, routes, nodes], stamp: log.head }), {
+      log: 0,
+      attest: 0,
+    }),
+  });
+  for (let i = 0; i < 5; i++) await c.connect();
 });
 
 test("a cluster without a log fails with log_unavailable, without a handshake", async () => {
@@ -401,6 +459,8 @@ test("each check fails closed with its code", async () => {
   const ok: Node = { journal: [policy, routes, nodes], stamp: log.head };
   const cases: [string, Partial<Node>, string, Partial<C8sClientOptions>?][] = [
     ["leaf valid for more than a minute", { validity: [-10, 51] }, "leaf_invalid"],
+    ["leaf valid from more than 5 min ahead", { validity: [301, 361] }, "leaf_invalid"],
+    ["leaf stamped twice", { twoStamps: true }, "stamp_unknown"],
     ["stamp before the first policy entry", { stamp: genesis }, "stamp_unknown"],
     ["MRTD of no image", { mrtd: "ff".repeat(48) }, "node_image_denied"],
     ["lines reported past the register", { extraLines: [eventLine(tail.hash)] }, ""],

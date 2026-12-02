@@ -315,9 +315,11 @@ export interface AttestationBundle {
   route_digest: string;
   identity_proof: MeshIdentityProof;
   /**
-   * The node's journal of allowlist-policy digests measured into RTMR[3]
-   * after the seed, in order. Outside the transcript: read only under an
-   * `expectedRtmr3` pin, and trusted only as far as it replays.
+   * The node's journal of the lines measured into RTMR[3] after the seed, in
+   * order: allowlist-policy digests, or the event lines of policy log entries
+   * in a cluster with a policy log. Outside the transcript: read only under
+   * an `expectedRtmr3` pin or a `policyPin`, and trusted only as far as it
+   * replays.
    */
   measured_policies?: string[];
 }
@@ -421,13 +423,15 @@ export interface AttestationResult {
   claims: WasmClaims;
   /**
    * The mesh leaf's verified matched-workload stamp. Present only when a
-   * workload policy (`workloadName` and/or `allowlist`) was pinned and every
-   * check passed; without a pin the stamp is not read at all.
+   * workload policy (`workloadName` and/or `allowlist`) was pinned, or the
+   * client verified the cluster from its `policyPin`, and every check
+   * passed; otherwise the stamp is not read at all.
    */
   workload?: WorkloadInfo;
   /**
-   * What the verdict identifies. `"specific-cluster"` iff `meshCaPem` was
-   * pinned: the chain anchors to a CA the caller chose out of band.
+   * What the verdict identifies. `"specific-cluster"` when `meshCaPem` was
+   * pinned, or when a `policyPin` named the cluster: the chain anchors to a
+   * CA the caller chose out of band, or the genesis CA of the pinned log.
    * `"deployment-class"` means the CA was derived from the transcript
    * commitment — the verdict says "a genuine instance of this measured
    * deployment", never "my cluster"; a genuine clone cluster booted from the
@@ -443,9 +447,10 @@ export interface AttestationResult {
    */
   rtmrsPinned?: string[];
   /**
-   * The measured allowlist policies that replay from the `expectedRtmr3` pin
-   * to the quoted RTMR[3], in measurement order. Present only when at least
-   * one did; absent means RTMR[3] equals the pin (or no pin was set).
+   * The measured lines that replay from the `expectedRtmr3` pin, or from the
+   * node image's register origin under a `policyPin`, to the quoted RTMR[3],
+   * in measurement order. Present only when at least one did; absent means
+   * RTMR[3] equals the pin (or no pin was set).
    */
   measuredPolicies?: string[];
   /**

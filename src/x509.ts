@@ -243,6 +243,7 @@ function parseExtensions(
       throw new C8sVerifyError(
         "invalid_cert",
         `certificate carries extension ${oid} more than once`,
+        { details: { duplicateExtension: oid } },
       );
     }
     out.set(oid, valueNode.content);
@@ -402,12 +403,12 @@ export async function verifySignedBy(
       throw new C8sVerifyError(
         "invalid_cert",
         `${label} certificate is not yet valid: NotBefore is beyond the ${LEAF_VALIDITY_SKEW_MS / 60000}-minute clock-skew allowance`,
-        { details: { notBefore: c.notBefore.toISOString() } },
+        { details: { certificate: label, notBefore: c.notBefore.toISOString() } },
       );
     }
     if (at.getTime() > c.notAfter.getTime()) {
       throw new C8sVerifyError("invalid_cert", `${label} certificate has expired`, {
-        details: { notAfter: c.notAfter.toISOString() },
+        details: { certificate: label, notAfter: c.notAfter.toISOString() },
       });
     }
   }

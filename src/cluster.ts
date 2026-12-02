@@ -6,7 +6,14 @@
 import { bytesToHex } from "./base64.js";
 import { C8sVerifyError, fail } from "./errors.js";
 import { verifyMeshIdentityProof } from "./identity.js";
-import { checkLeaf, headStamp, type LogRef, type NodeImage, type PolicyLog } from "./policylog.js";
+import {
+  OID_HEAD_STAMP,
+  checkLeaf,
+  headStamp,
+  type LogRef,
+  type NodeImage,
+  type PolicyLog,
+} from "./policylog.js";
 import { replayMeasuredPolicies, validateMeasuredPolicies } from "./rtmr3.js";
 import { parseStrictJson, type JsonValue } from "./strict-json.js";
 import {
@@ -213,11 +220,23 @@ export async function verifyClusterAttestation(
 }
 
 /** Run the evidence checks, reporting any failure as `evidence_invalid` with its own code in `details.code`. */
-async function asEvidence<T>(check: () => Promise<T>): Promise<T> {
+export async function asEvidence<T>(check: () => Promise<T>): Promise<T> {
   try {
     return await check();
   } catch (e) {
-    if (!(e instanceof C8sVerifyError)) throw e;
+    if (!(e instanceof C8sVerifyError)) {
+      throw new C8sVerifyError("evidence_invalid", `attestation failed: ${String(e)}`, {
+        cause: e,
+      });
+    }
+    // The chain check bounds the leaf's notBefore by the same allowance, and
+    // refuses a repeated extension: report those as the leaf checks would.
+    if (e.code === "invalid_cert" && e.details.certificate === "leaf" && "notBefore" in e.details) {
+      throw new C8sVerifyError("leaf_invalid", e.message, { cause: e });
+    }
+    if (e.details.duplicateExtension === OID_HEAD_STAMP) {
+      throw new C8sVerifyError("stamp_unknown", e.message, { cause: e });
+    }
     throw new C8sVerifyError("evidence_invalid", e.message, {
       cause: e,
       details: { ...e.details, code: e.code },
@@ -320,13 +339,9 @@ function imageFields(image: NodeImage): Map<string, JsonValue> {
   return v.kind === "object" ? v.members : new Map<string, JsonValue>();
 }
 
-/** The lowercase values a measurement field accepts: one string, or an array of them. */
+/** The lowercase value a measurement field pins, if it is a string. */
 function accepted(value: JsonValue | undefined): string[] {
-  if (value?.kind === "string") return [value.value.toLowerCase()];
-  if (value?.kind === "array") {
-    return value.items.flatMap((v) => (v.kind === "string" ? [v.value.toLowerCase()] : []));
-  }
-  return [];
+  return value?.kind === "string" ? [value.value.toLowerCase()] : [];
 }
 
 const includes = (values: string[] | undefined, v: string | undefined) =>

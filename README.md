@@ -374,8 +374,9 @@ Passing any other trust input beside `policyPin` (`measurements`,
 `tdxImage`, `meshCaPem`, `allowlist`, `expectedRtmr3`,
 `operatorPublicKeyPem`, `rtmrs`, `pinPolicies`, `allowPartial`,
 `initDataHash`, `routeDigests`, `routeOperatorKeys`, `routeFloor`) throws
-`invalid_request`. The collateral options, `workloadName`, `sandboxId` and
-`requireFreshness` still apply.
+`invalid_request`, and so does `requireFreshness: false`: evidence not bound
+to the connection proves no current position. The collateral options,
+`workloadName` and `sandboxId` still apply.
 
 | Option | Meaning |
 |---|---|

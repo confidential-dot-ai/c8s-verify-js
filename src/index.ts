@@ -35,7 +35,7 @@ import { C8sVerifyError, fail } from "./errors.js";
 import type { TdxImage } from "./manifest.js";
 import type { RtmrPins } from "./pins.js";
 import type { TdxCollateral, TdxTcbStatus } from "./tdx-tcb.js";
-import { verifyClusterAttestation } from "./cluster.js";
+import { asEvidence, verifyClusterAttestation } from "./cluster.js";
 import {
   PolicyLogVerifier,
   parsePolicyPin,
@@ -300,7 +300,7 @@ export interface C8sClientOptions {
    * other trust input (`measurements`, `tdxImage`, `meshCaPem`, `allowlist`,
    * `expectedRtmr3`, `operatorPublicKeyPem`, `rtmrs`, `pinPolicies`,
    * `allowPartial`, `initDataHash`, `routeDigests`, `routeOperatorKeys`,
-   * `routeFloor`).
+   * `routeFloor`) and `requireFreshness: false`.
    */
   policyPin?: string;
   /**
@@ -515,11 +515,12 @@ export class C8sClient {
     this.logState = undefined;
     for (;;) {
       const page = await this.fetchLogPage(state.verifier.next, pinned.maxLogPageBytes);
-      state.bytes += page.length;
+      const { head, entries } = await state.verifier.addPage(page);
+      // Only pages that add entries count: an empty one ends each sync.
+      if (entries > 0) state.bytes += page.length;
       if (state.bytes > pinned.maxLogBytes) {
         fail("log_invalid", `the policy log exceeds ${pinned.maxLogBytes} bytes`);
       }
-      const { head, entries } = await state.verifier.addPage(page);
       if (state.verifier.next > pinned.maxLogEntries) {
         fail("log_invalid", `the policy log exceeds ${pinned.maxLogEntries} entries`);
       }
@@ -743,7 +744,7 @@ export class C8sClient {
     for (let attempt = 0; ; attempt++) {
       const nonce = generateNonce();
       const keyPair = await generateXWingKeyPair();
-      const bundle = await this.fetchAttestation(nonce, keyPair);
+      const bundle = await asEvidence(() => this.fetchAttestation(nonce, keyPair));
       let verified;
       try {
         verified = await verifyClusterAttestation(
@@ -817,6 +818,13 @@ function pinnedOptions(opts: C8sClientOptions): PinnedOptions {
           "derives the rest from the cluster's policy log",
       );
     }
+  }
+  if (opts.requireFreshness === false) {
+    fail(
+      "invalid_request",
+      "requireFreshness: false leaves the evidence unbound to this connection, so it proves no " +
+        "current position: a policy pin requires fresh evidence",
+    );
   }
   if (opts.platform !== undefined && opts.platform !== "tdx" && opts.platform !== "snp") {
     fail("invalid_request", 'with policyPin, platform is "tdx" or "snp" when set');
