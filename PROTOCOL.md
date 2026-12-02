@@ -1007,7 +1007,7 @@ the same verdict for each.
 (format `c8s-policy-log-vectors/v1`) is copied byte for byte from c8s
 `pkg/policylog/testdata/`. It holds a valid log as pages with every entry,
 manifest and document in force, journals, an RTMR[3] replay, leaf, freshness,
-state, floor and node image cases, and 23 invalid logs with their codes;
+state, floor and node image cases, and invalid logs with their codes;
 `test/policylog.test.ts` requires the same result for each.
 
 The identity-transcript golden value for all-repeated-byte inputs is pinned
