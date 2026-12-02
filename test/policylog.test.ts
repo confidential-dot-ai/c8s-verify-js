@@ -12,6 +12,7 @@ import {
   POLICY_LOG_ERROR_CODES,
   PolicyLogVerifier,
   checkLeaf,
+  headStamp,
   logEventLine,
   parsePolicyPin,
   policyPin,
@@ -24,7 +25,18 @@ import { C8sVerifyError } from "../src/errors.js";
 import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes } from "../src/base64.js";
 import { extendRegister } from "../src/rtmr3.js";
 import { decodePEM } from "../src/pem.js";
-import { ecdsaDerToRaw } from "../src/x509.js";
+import { ecdsaDerToRaw, parseCertificate } from "../src/x509.js";
+import {
+  INT,
+  OCT,
+  OID_112_DER,
+  SEQ,
+  encodeHeadStamp,
+  extension,
+  mintLeaf,
+  tlv,
+} from "./mint-cert.js";
+import { loadFixtures } from "./helpers.js";
 
 const VECTORS = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -361,5 +373,35 @@ test("a pin outside <cluster>:<digest> is a usage error", () => {
     "lane:" + "A".repeat(64),
   ]) {
     assert.throws(() => parsePolicyPin(pin), { code: "invalid_request" }, pin);
+  }
+});
+
+test("headStamp reads the leaf's non-critical head stamp, strictly", async () => {
+  const { caDer, caKeyPem } = await loadFixtures();
+  const hash = new Uint8Array(32).fill(0xab);
+  const leaf = (...extensions: number[][]) =>
+    parseCertificate(mintLeaf(caDer, caKeyPem, { extensions }).leafDer);
+  const stamp = (v: Uint8Array | number[]) => extension(OID_112_DER, v);
+
+  assert.deepEqual(headStamp(leaf(stamp(encodeHeadStamp(11, hash)))), {
+    seq: 11,
+    hash: bytesToHex(hash),
+  });
+  assert.deepEqual(headStamp(leaf(stamp(encodeHeadStamp(200, hash)))).seq, 200);
+
+  const cases: [string, number[][]][] = [
+    ["missing", []],
+    ["critical", [SEQ(OID_112_DER, tlv(0x01, [0xff]), OCT(encodeHeadStamp(11, hash)))]],
+    ["short hash", [stamp(SEQ(INT(11), OCT(hash.subarray(1))))]],
+    ["negative seq", [stamp(SEQ(tlv(0x02, [0x80]), OCT(hash)))]],
+    ["non-minimal seq", [stamp(SEQ(tlv(0x02, [0x00, 0x05]), OCT(hash)))]],
+    ["empty seq", [stamp(SEQ(tlv(0x02, []), OCT(hash)))]],
+    ["extra element", [stamp(SEQ(INT(11), OCT(hash), INT(1)))]],
+    ["trailing bytes", [stamp([...encodeHeadStamp(11, hash), 0])]],
+    ["not a SEQUENCE", [stamp(OCT(hash))]],
+    ["seq past 2^53", [stamp(encodeHeadStamp(1n << 60n, hash))]],
+  ];
+  for (const [name, extensions] of cases) {
+    assert.throws(() => headStamp(leaf(...extensions)), { code: "stamp_unknown" }, name);
   }
 });

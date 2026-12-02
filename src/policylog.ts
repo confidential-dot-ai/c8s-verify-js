@@ -14,7 +14,7 @@ import { subtle } from "./crypto-env.js";
 import { fail, type C8sErrorCode } from "./errors.js";
 import { canonicalBase64, pemBundle } from "./routes.js";
 import { parseStrictJson, type JsonValue } from "./strict-json.js";
-import { ecdsaDerToRaw } from "./x509.js";
+import { ecdsaDerToRaw, type Certificate } from "./x509.js";
 
 const POLICY_KEY_SET_DOMAIN = utf8ToBytes("c8s-policy-key-set-v1\0");
 const SIGN_DOMAIN = utf8ToBytes("c8s-cds-chain-sign-v1\0");
@@ -197,6 +197,52 @@ export function checkLeaf(notBefore: Date, notAfter: Date, now: Date): void {
       `the router leaf is valid from ${notBefore.toISOString()}, more than 5 min after ${now.toISOString()}`,
     );
   }
+}
+
+/** The head stamp extension a Trust Authority puts on the leaves it issues. */
+export const OID_HEAD_STAMP = "1.3.6.1.4.1.66378.1.12";
+
+/**
+ * Read a leaf's head stamp: the non-critical extension
+ * `SEQUENCE { seq INTEGER, hash OCTET STRING (32) }` in minimal DER, at most
+ * once. A missing, critical or malformed stamp fails with `stamp_unknown`.
+ */
+export function headStamp(leaf: Certificate): LogRef {
+  const value = leaf.extensions.get(OID_HEAD_STAMP);
+  if (value === undefined) fail("stamp_unknown", "the router leaf carries no head stamp");
+  if (leaf.criticalExtensions.has(OID_HEAD_STAMP)) {
+    fail("stamp_unknown", "the router leaf's head stamp is marked critical");
+  }
+  let stamp: LogRef | undefined;
+  try {
+    const top = readTLV(value, 0);
+    requireMinimalLength(top, "head stamp");
+    const [seq, hash, extra] = readChildren(value, top);
+    for (const node of [seq, hash]) requireMinimalLength(node, "head stamp");
+    const int = seq.content;
+    const minimal =
+      int.length > 0 &&
+      (int[0] & 0x80) === 0 &&
+      !(int.length > 1 && int[0] === 0 && !(int[1] & 0x80));
+    if (
+      top.tag === TAG.SEQUENCE &&
+      top.end === value.length &&
+      extra === undefined &&
+      seq.tag === TAG.INTEGER &&
+      minimal &&
+      hash.tag === TAG.OCTET_STRING &&
+      hash.content.length === 32
+    ) {
+      stamp = { seq: Number(BigInt(`0x${bytesToHex(int)}`)), hash: bytesToHex(hash.content) };
+    }
+  } catch {
+    // Reported below.
+  }
+  if (stamp === undefined) fail("stamp_unknown", "the router leaf's head stamp is malformed");
+  if (!Number.isSafeInteger(stamp.seq)) {
+    fail("stamp_unknown", "the router leaf's head stamp names a seq past any verifiable log");
+  }
+  return stamp;
 }
 
 interface PolicyKeys {

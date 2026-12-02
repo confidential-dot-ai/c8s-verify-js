@@ -71,6 +71,8 @@ export interface Certificate {
    * hashing would compute a different value for the same certificate.
    */
   extensions: Map<string, Uint8Array>;
+  /** The OIDs of the extensions marked critical. */
+  criticalExtensions: Set<string>;
 }
 
 export interface ChainResult {
@@ -149,7 +151,7 @@ export function parseCertificate(der: Uint8Array): Certificate {
 
   return {
     der,
-    extensions: parseExtensions(der, tbsChildren.slice(i)),
+    ...parseExtensions(der, tbsChildren.slice(i)),
     tbs: tbs.bytes,
     serialHex: bytesToHex(serial.content),
     notBefore,
@@ -189,8 +191,12 @@ export function parseCertificate(der: Uint8Array): Certificate {
  *     validating the shape accepted {OID, OCTET STRING, NULL, OCTET STRING}
  *     and picked the decoy — an arity the Go parser rejects outright.
  */
-function parseExtensions(der: Uint8Array, trailing: DERNode[]): Map<string, Uint8Array> {
+function parseExtensions(
+  der: Uint8Array,
+  trailing: DERNode[],
+): { extensions: Map<string, Uint8Array>; criticalExtensions: Set<string> } {
   const out = new Map<string, Uint8Array>();
+  const critical = new Set<string>();
   const blocks = trailing.filter((n) => n.tag === 0xa3);
   if (blocks.length > 1) {
     throw new C8sVerifyError(
@@ -199,7 +205,7 @@ function parseExtensions(der: Uint8Array, trailing: DERNode[]): Map<string, Uint
     );
   }
   const block = blocks[0];
-  if (!block) return out;
+  if (!block) return { extensions: out, criticalExtensions: critical };
 
   const blockChildren = readChildren(der, block);
   if (blockChildren.length !== 1) {
@@ -240,8 +246,9 @@ function parseExtensions(der: Uint8Array, trailing: DERNode[]): Map<string, Uint
       );
     }
     out.set(oid, valueNode.content);
+    if (parts.length === 3 && parts[1].content.some((b) => b !== 0)) critical.add(oid);
   }
-  return out;
+  return { extensions: out, criticalExtensions: critical };
 }
 
 /**

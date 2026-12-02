@@ -28,6 +28,8 @@ const UTF8 = (s: string): number[] => tlv(0x0c, Array.from(new TextEncoder().enc
 
 /** 1.3.6.1.4.1.66378.1.5 — the matched-workload OID, DER-encoded. */
 export const OID_15_DER = [0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x84, 0x86, 0x4a, 0x01, 0x05];
+/** 1.3.6.1.4.1.66378.1.12 — the head stamp OID, DER-encoded. */
+export const OID_112_DER = [0x06, 0x0a, 0x2b, 0x06, 0x01, 0x04, 0x01, 0x84, 0x86, 0x4a, 0x01, 0x0c];
 /** ecdsa-with-SHA384. */
 const OID_ECDSA_SHA384 = [0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
 /** id-at-commonName. */
@@ -72,6 +74,15 @@ export function encodeMatchedWorkload(
   digest: Uint8Array,
 ): Uint8Array {
   return new Uint8Array(SEQ(INT(1), IA5(name), IA5(allowlistVersion), OCT(digest)));
+}
+
+/** Encode a head stamp extnValue: SEQUENCE { seq INTEGER, hash OCTET STRING }. */
+export function encodeHeadStamp(seq: number | bigint, hash: Uint8Array): Uint8Array {
+  let hex = BigInt(seq).toString(16);
+  if (hex.length % 2) hex = "0" + hex;
+  const int = Array.from(hex.match(/../g)!, (b) => parseInt(b, 16));
+  if (int[0] & 0x80) int.unshift(0);
+  return new Uint8Array(SEQ(tlv(0x02, int), OCT(hash)));
 }
 
 /** Wrap an extnValue as the Extension SEQUENCE the [3] block carries. */
