@@ -35,6 +35,14 @@ import { C8sVerifyError, fail } from "./errors.js";
 import type { TdxImage } from "./manifest.js";
 import type { RtmrPins } from "./pins.js";
 import type { TdxCollateral, TdxTcbStatus } from "./tdx-tcb.js";
+import { verifyClusterAttestation } from "./cluster.js";
+import {
+  PolicyLogVerifier,
+  parsePolicyPin,
+  type LogRef,
+  type PolicyLog,
+  type PolicyPin,
+} from "./policylog.js";
 import {
   MAX_ROUTE_PUBLICATION_BYTES,
   checkRouteFloor,
@@ -84,12 +92,60 @@ export type { TdxCollateral, TdxTcbResult, TdxTcbStatus } from "./tdx-tcb.js";
 // Signed route manifests: verify a /.well-known/c8s/routes body yourself.
 export { verifyPublishedRoutes } from "./routes.js";
 export type { PublishedRoutes, RouteFloor } from "./routes.js";
+// The cluster's policy log: verify it from a policy pin yourself, compute a
+// pin from the policy keys, or read a leaf's head stamp.
+export {
+  OID_HEAD_STAMP,
+  PolicyLog,
+  PolicyLogVerifier,
+  headStamp,
+  logEventLine,
+  parsePolicyPin,
+  policyPin,
+  verifyPolicyLog,
+} from "./policylog.js";
+export type {
+  AcceptedBuild,
+  ClusterManifest,
+  LogPage,
+  LogRef,
+  NodeImage,
+  PolicyDocuments,
+  PolicyEntry,
+  PolicyPin,
+} from "./policylog.js";
+export type { LogPosition } from "./verify.js";
 export { decodePEM, decodeOnePEM, encodePEM } from "./pem.js";
 export { generateNonce } from "./nonce.js";
 export { initVerifier, verifySnp, verifyAzSnp, verifyAzTdx, verifyTdx } from "./wasm-loader.js";
 export type { Evidence, SnpEvidence, AzSnpEvidence, AzTdxEvidence, TdxEvidence } from "./hcl.js";
 
 const WELL_KNOWN = "/.well-known/c8s";
+
+/** Default caps on the policy log a client fetches. */
+const MAX_LOG_PAGE_BYTES = 4 << 20;
+const MAX_LOG_BYTES = 64 << 20;
+const MAX_LOG_ENTRIES = 4096;
+
+/**
+ * The trust inputs a policy pin replaces: passing one beside `policyPin` is
+ * a usage error, never a fallback.
+ */
+const LEGACY_TRUST_INPUTS = [
+  "measurements",
+  "tdxImage",
+  "meshCaPem",
+  "allowlist",
+  "expectedRtmr3",
+  "operatorPublicKeyPem",
+  "rtmrs",
+  "pinPolicies",
+  "allowPartial",
+  "initDataHash",
+  "routeDigests",
+  "routeOperatorKeys",
+  "routeFloor",
+] as const;
 
 export interface C8sClientOptions {
   baseUrl: string;
@@ -235,6 +291,41 @@ export interface C8sClientOptions {
    * a replica lags; read `routeFloor` to persist it.
    */
   routeFloor?: RouteFloor;
+  /**
+   * The cluster's policy pin, `<cluster>:<64 hex>`: the cluster name and the
+   * digest of its genesis policy key set (compute it with `policyPin`). The
+   * one trust input of a policy-pinned client: `connect` fetches and verifies
+   * the cluster's policy log and derives the mesh CA, the node images, the
+   * RTMR[3] origin, the allowlist and the routes from it. Excludes every
+   * other trust input (`measurements`, `tdxImage`, `meshCaPem`, `allowlist`,
+   * `expectedRtmr3`, `operatorPublicKeyPem`, `rtmrs`, `pinPolicies`,
+   * `allowPartial`, `initDataHash`, `routeDigests`, `routeOperatorKeys`,
+   * `routeFloor`).
+   */
+  policyPin?: string;
+  /**
+   * The position last accepted, to refuse a node below it or a log that no
+   * longer holds it (`below_floor`). Requires `policyPin`. The client raises
+   * the floor in memory as it accepts newer positions; read `logFloor`, or
+   * pass `onLogFloor`, to persist it.
+   */
+  logFloor?: LogRef;
+  /** Called with the raised floor after each connection a policy pin verified. */
+  onLogFloor?: (floor: LogRef) => void | Promise<void>;
+  /**
+   * Accept a node on a platform without a runtime register (SEV-SNP). Its
+   * position is the one the Trust Authority's head stamp vouches for, not
+   * one its register proves (`policyLog.proof` is `"trust-authority"`).
+   * Without it such a node fails with `position_unproven`. Requires
+   * `policyPin`.
+   */
+  allowUnprovenPosition?: boolean;
+  /** The most bytes one log page may hold; default 4 MiB. Requires `policyPin`. */
+  maxLogPageBytes?: number;
+  /** The most bytes the whole log may hold; default 64 MiB. Requires `policyPin`. */
+  maxLogBytes?: number;
+  /** The most entries the log may hold; default 4096. Requires `policyPin`. */
+  maxLogEntries?: number;
 }
 
 export interface RequestInit {
@@ -275,6 +366,7 @@ interface SessionOptions {
   attestation: AttestationResult;
   /** The operator-signed manifest the evidence binds; requests it does not route are refused. */
   routes?: PublishedRoutes;
+  policyLog?: PolicyLog;
 }
 
 export class C8sClient {
@@ -286,10 +378,46 @@ export class C8sClient {
   private readonly routeKeys?: Promise<CryptoKey[]>;
   private readonly allowPartial: boolean;
   private floor?: RouteFloor;
+  /** The policy pin; set for a policy-pinned client. */
+  readonly policyPin?: PolicyPin;
+  private readonly pinned?: PinnedOptions;
+  private positionFloor?: LogRef;
+  private logState?: { verifier: PolicyLogVerifier; bytes: number };
+  private logQueue: Promise<unknown> = Promise.resolve();
 
   constructor(opts: C8sClientOptions) {
     if (!opts?.baseUrl) {
       throw new C8sVerifyError("invalid_request", "baseUrl is required");
+    }
+    if (opts.policyPin !== undefined) {
+      const pinned = pinnedOptions(opts);
+      this.policyPin = pinned.pin;
+      this.pinned = pinned;
+      this.positionFloor = opts.logFloor && { ...opts.logFloor };
+      this.baseUrl = trimSlashes(opts.baseUrl);
+      originHost(this.baseUrl);
+      this.prefix = opts.wellKnownPrefix ?? WELL_KNOWN;
+      this.allowPartial = false;
+      this.fetch = fetchOf(opts);
+      this.policy = {
+        platform: opts.platform,
+        generation: opts.generation,
+        requireFreshness: opts.requireFreshness,
+        workloadName: opts.workloadName,
+        sandboxId: opts.sandboxId,
+        at: opts.at,
+        minTcb: opts.minTcb,
+        snpCrl: opts.snpCrl,
+        requireCollateral: opts.requireCollateral,
+        tdxCollateral: opts.tdxCollateral,
+        tdxTcbStatuses: opts.tdxTcbStatuses,
+      };
+      return;
+    }
+    for (const name of POLICY_PIN_OPTIONS) {
+      if (opts[name] !== undefined) {
+        fail("invalid_request", `${name} requires policyPin`);
+      }
     }
     // At least one anchor: a pinned mesh CA (specific-cluster), pinned
     // canonical allowlist bytes enforced against the workload stamp
@@ -323,17 +451,11 @@ export class C8sClient {
       this.routeKeys.catch(() => undefined);
       this.floor = opts.routeFloor && { ...opts.routeFloor };
     }
-    let baseUrl = opts.baseUrl;
-    while (baseUrl.endsWith("/")) baseUrl = baseUrl.slice(0, -1);
-    this.baseUrl = baseUrl;
+    this.baseUrl = trimSlashes(opts.baseUrl);
     originHost(this.baseUrl);
     this.prefix = opts.wellKnownPrefix ?? WELL_KNOWN;
     this.allowPartial = opts.allowPartial === true;
-    const f = opts.fetch ?? globalThis.fetch?.bind(globalThis);
-    if (!f) {
-      throw new C8sVerifyError("invalid_request", "no fetch implementation available");
-    }
-    this.fetch = f;
+    this.fetch = fetchOf(opts);
     this.policy = {
       measurements: opts.measurements,
       platform: opts.platform,
@@ -367,6 +489,85 @@ export class C8sClient {
   /** The rollback floor: the newest manifest accepted under `routeOperatorKeys`. */
   get routeFloor(): RouteFloor | undefined {
     return this.floor && { ...this.floor };
+  }
+
+  /** The log floor: the newest position accepted under `policyPin`. */
+  get logFloor(): LogRef | undefined {
+    return this.positionFloor && { ...this.positionFloor };
+  }
+
+  /**
+   * Fetch and verify the cluster's policy log, continuing from the entries
+   * verified before. Fetches run one at a time; a failure discards what was
+   * verified, so the next fetch starts from the genesis.
+   */
+  private syncLog(pinned: PinnedOptions): Promise<PolicyLog> {
+    const run = this.logQueue.then(
+      () => this.fetchLog(pinned),
+      () => this.fetchLog(pinned),
+    );
+    this.logQueue = run.catch(() => undefined);
+    return run;
+  }
+
+  private async fetchLog(pinned: PinnedOptions): Promise<PolicyLog> {
+    const state = this.logState ?? { verifier: new PolicyLogVerifier(pinned.pin), bytes: 0 };
+    this.logState = undefined;
+    for (;;) {
+      const page = await this.fetchLogPage(state.verifier.next, pinned.maxLogPageBytes);
+      state.bytes += page.length;
+      if (state.bytes > pinned.maxLogBytes) {
+        fail("log_invalid", `the policy log exceeds ${pinned.maxLogBytes} bytes`);
+      }
+      const { head, entries } = await state.verifier.addPage(page);
+      if (state.verifier.next > pinned.maxLogEntries) {
+        fail("log_invalid", `the policy log exceeds ${pinned.maxLogEntries} entries`);
+      }
+      // The head is a hint: it only says when to stop asking.
+      if (entries === 0 || head.seq === BigInt(state.verifier.next - 1)) break;
+    }
+    const log = state.verifier.log();
+    this.logState = state;
+    return log;
+  }
+
+  private async fetchLogPage(from: number, max: number): Promise<Uint8Array> {
+    const url = `${this._url(this.prefix)}/log?from=${from}`;
+    let res: Response;
+    let body: Uint8Array | undefined;
+    try {
+      // Every entry is verified, so no transport trust is needed; a cached
+      // page would only hide newer entries.
+      res = await this.fetch(url, { headers: { accept: "application/json" }, cache: "no-store" });
+      body = res.status === 200 ? await readCapped(res, max) : undefined;
+    } catch (e) {
+      fail("log_unavailable", `GET ${url} failed`, { cause: e });
+    }
+    if (res.status !== 200) {
+      try {
+        await res.body?.cancel();
+      } catch {
+        // Releasing the connection is best effort; the status is the error.
+      }
+      fail("log_unavailable", `GET ${url} returned HTTP ${res.status}`, {
+        details: { status: res.status },
+      });
+    }
+    if (body === undefined) fail("log_invalid", `GET ${url} returned more than ${max} bytes`);
+    return body;
+  }
+
+  /**
+   * Raise the log floor to an accepted position. Synchronous, so the check
+   * sees any floor another connect raised while this one awaited.
+   */
+  private raiseLogFloor(position: LogRef): LogRef {
+    const floor = this.positionFloor;
+    if (floor !== undefined && position.seq < floor.seq) {
+      fail("below_floor", `position ${position.seq} is below floor ${floor.seq}:${floor.hash}`);
+    }
+    if (floor === undefined || position.seq > floor.seq) this.positionFloor = { ...position };
+    return { ...this.positionFloor! };
   }
 
   /**
@@ -482,6 +683,7 @@ export class C8sClient {
   }
 
   private async connectOnce(): Promise<Session> {
+    if (this.pinned !== undefined) return this.connectPinned(this.pinned);
     const routeKeys = await this.routeKeys;
     // Requested before the handshake, as c8s verify does: a manifest the
     // router applies between this request and admission shows up as a
@@ -530,6 +732,137 @@ export class C8sClient {
       routes,
     });
   }
+
+  /**
+   * Verify the cluster from its policy pin: sync the log, then run the
+   * handshake and verify it against the log. A node behind the stamped head
+   * gets one more handshake, in case it was adopting the entry.
+   */
+  private async connectPinned(pinned: PinnedOptions): Promise<Session> {
+    let log = await this.syncLog(pinned);
+    for (let attempt = 0; ; attempt++) {
+      const nonce = generateNonce();
+      const keyPair = await generateXWingKeyPair();
+      const bundle = await this.fetchAttestation(nonce, keyPair);
+      let verified;
+      try {
+        verified = await verifyClusterAttestation(
+          verifiersOf(this),
+          bundle,
+          nonce,
+          keyPair.ek,
+          log,
+          {
+            ...this.policy,
+            allowUnprovenPosition: pinned.allowUnprovenPosition,
+            floor: this.positionFloor,
+            refresh: () => this.syncLog(pinned),
+          },
+        );
+      } catch (e) {
+        if (attempt > 0 || !(e instanceof C8sVerifyError) || e.code !== "node_stale") throw e;
+        log = await this.syncLog(pinned);
+        continue;
+      }
+      const { attestation } = verified;
+      const sharedSecret = await xwingDecapsulate(keyPair, attestation.keyExchange.xwingCt);
+      const channel = await deriveChannel(
+        "client",
+        sharedSecret,
+        attestation.keyAgreementContext,
+        attestation.keyExchange.sessionId,
+      );
+      const floor = this.raiseLogFloor(attestation.policyLog!.position);
+      await pinned.onLogFloor?.(floor);
+      return new Session({
+        baseUrl: this.baseUrl,
+        prefix: this.prefix,
+        fetch: this.fetch,
+        channel,
+        sessionId: bundle.session_id,
+        attestation,
+        policyLog: verified.log,
+      });
+    }
+  }
+}
+
+/** The validated options of a policy-pinned client. */
+interface PinnedOptions {
+  pin: PolicyPin;
+  maxLogPageBytes: number;
+  maxLogBytes: number;
+  maxLogEntries: number;
+  allowUnprovenPosition: boolean;
+  onLogFloor?: (floor: LogRef) => void | Promise<void>;
+}
+
+/** The options that only a policy-pinned client takes. */
+const POLICY_PIN_OPTIONS = [
+  "logFloor",
+  "onLogFloor",
+  "allowUnprovenPosition",
+  "maxLogPageBytes",
+  "maxLogBytes",
+  "maxLogEntries",
+] as const;
+
+function pinnedOptions(opts: C8sClientOptions): PinnedOptions {
+  const pin = parsePolicyPin(opts.policyPin!);
+  for (const name of LEGACY_TRUST_INPUTS) {
+    if (opts[name] !== undefined) {
+      fail(
+        "invalid_request",
+        `${name} is a trust input the policy pin replaces: pass policyPin alone, the client ` +
+          "derives the rest from the cluster's policy log",
+      );
+    }
+  }
+  if (opts.platform !== undefined && opts.platform !== "tdx" && opts.platform !== "snp") {
+    fail("invalid_request", 'with policyPin, platform is "tdx" or "snp" when set');
+  }
+  const floor = opts.logFloor;
+  if (
+    floor !== undefined &&
+    !(Number.isSafeInteger(floor?.seq) && floor.seq >= 0 && /^[0-9a-f]{64}$/.test(floor.hash))
+  ) {
+    fail(
+      "invalid_request",
+      "logFloor must be { seq: a non-negative integer, hash: 64 lowercase hex }",
+    );
+  }
+  if (opts.onLogFloor !== undefined && typeof opts.onLogFloor !== "function") {
+    fail("invalid_request", "onLogFloor must be a function");
+  }
+  const cap = (name: "maxLogPageBytes" | "maxLogBytes" | "maxLogEntries", fallback: number) => {
+    const v = opts[name] ?? fallback;
+    if (!Number.isSafeInteger(v) || v <= 0) {
+      fail("invalid_request", `${name} must be a positive integer`);
+    }
+    return v;
+  };
+  return {
+    pin,
+    maxLogPageBytes: cap("maxLogPageBytes", MAX_LOG_PAGE_BYTES),
+    maxLogBytes: cap("maxLogBytes", MAX_LOG_BYTES),
+    maxLogEntries: cap("maxLogEntries", MAX_LOG_ENTRIES),
+    allowUnprovenPosition: opts.allowUnprovenPosition === true,
+    onLogFloor: opts.onLogFloor,
+  };
+}
+
+function trimSlashes(baseUrl: string): string {
+  let out = baseUrl;
+  while (out.endsWith("/")) out = out.slice(0, -1);
+  return out;
+}
+
+function fetchOf(opts: C8sClientOptions): typeof fetch {
+  const f = opts.fetch ?? globalThis.fetch?.bind(globalThis);
+  if (!f) {
+    throw new C8sVerifyError("invalid_request", "no fetch implementation available");
+  }
+  return f;
 }
 
 /**
@@ -545,6 +878,13 @@ export class Session {
   readonly attestation: AttestationResult;
   private readonly _host: string;
   private readonly _routes?: PublishedRoutes;
+  /**
+   * The verified policy log the session was checked against, for auditing
+   * every signed document: `policyLog.documents(seq)` returns the allowlist,
+   * route manifest, nodes document and accepted builds in force at `seq`.
+   * Set only for a policy-pinned client.
+   */
+  readonly policyLog?: PolicyLog;
 
   constructor(o: SessionOptions) {
     this.baseUrl = o.baseUrl;
@@ -555,6 +895,7 @@ export class Session {
     this.sessionId = o.sessionId;
     this.attestation = o.attestation;
     this._routes = o.routes;
+    this.policyLog = o.policyLog;
   }
 
   /**

@@ -40,6 +40,7 @@ import {
   validateMeasuredPolicies,
   type LeafPolicy,
 } from "./rtmr3.js";
+import type { ClusterManifest, LogRef } from "./policylog.js";
 import {
   parseInitDataHash,
   policyPinDigests,
@@ -409,10 +410,11 @@ export interface AttestationResult {
   /**
    * How the route digest was checked: `"pinned"` against `routeDigests`,
    * `"operator-signed"` against the manifest the router publishes, verified
-   * under `routeOperatorKeys` (C8sClient only), or `"unverified"`: reported,
-   * not checked.
+   * under `routeOperatorKeys` (C8sClient only), `"policy-signed"` against the
+   * manifests of the verified policy log (C8sClient with `policyPin`), or
+   * `"unverified"`: reported, not checked.
    */
-  routePolicy: "pinned" | "operator-signed" | "unverified";
+  routePolicy: "pinned" | "operator-signed" | "policy-signed" | "unverified";
   /** The revision of the operator-signed manifest; set with `"operator-signed"`. */
   routeRevision?: number;
   cert: CertInfo;
@@ -458,7 +460,35 @@ export interface AttestationResult {
   notProven?: string[];
   /** The mesh leaf's pod sandbox ID; present only when `sandboxId` was pinned and matched. */
   sandboxId?: string;
+  /**
+   * Where the node stands in the cluster's verified policy log. Present only
+   * when C8sClient verified the cluster from its `policyPin`.
+   */
+  policyLog?: LogPosition;
   warnings: string[];
+}
+
+/** A node's position in the verified policy log of its cluster. */
+export interface LogPosition {
+  /** The cluster name the policy pin names. */
+  cluster: string;
+  /** The last entry the client verified. */
+  head: LogRef;
+  /** The head the Trust Authority stamped into the router leaf. */
+  stamp: LogRef;
+  /** The newest policy entry the node enforces. */
+  position: LogRef;
+  /**
+   * What proves the position: `"register"` when the node's RTMR[3] replays
+   * to it, `"trust-authority"` when the platform has no runtime register and
+   * the caller opted in (`allowUnprovenPosition`): the Trust Authority's
+   * head stamp, not the node, vouches for it.
+   */
+  proof: "register" | "trust-authority";
+  /** The cluster manifest the policy entry at the position signed. */
+  manifest: ClusterManifest;
+  /** The name of the node image the evidence matched. */
+  nodeImage: string;
 }
 
 /** The policy-history judgement; see {@link AttestationResult.verdict}. */
@@ -567,7 +597,7 @@ const SNP_PLATFORM_LIST = [...SNP_PLATFORMS].map((p) => JSON.stringify(p)).join(
  */
 const ROUTED_PLATFORMS = new Set(["snp", "az-snp", "tdx", "az-tdx"]);
 
-function validatePlatform(platform: string): void {
+export function validatePlatform(platform: string): void {
   if (!ROUTED_PLATFORMS.has(platform)) {
     fail(
       "invalid_request",
@@ -577,7 +607,7 @@ function validatePlatform(platform: string): void {
 }
 
 /** A NaN Date would pass every validity window and serialize as null. */
-function validateAt(at: Date | undefined): void {
+export function validateAt(at: Date | undefined): void {
   if (at !== undefined && !(at instanceof Date && Number.isFinite(at.getTime()))) {
     fail("invalid_request", "at must be a valid Date");
   }
@@ -593,7 +623,7 @@ function isSpl(v: unknown): v is number {
  * {@link VerifyPolicy} and {@link VerifyEvidenceOptions}, failing closed on
  * any pin the verifier could not enforce.
  */
-function validateSnpPolicy(
+export function validateSnpPolicy(
   platform: string,
   minTcb: SnpMinTcb | undefined,
   snpCrl: Uint8Array | undefined,
@@ -673,7 +703,7 @@ function minTcbJson(minTcb: SnpMinTcb | undefined): string | undefined {
  * Returns whether collateral was verified; when it was not and the policy
  * tolerates that, the gap is surfaced as a warning instead.
  */
-function enforceCollateralPolicy(
+export function enforceCollateralPolicy(
   result: WasmVerifyResult,
   platform: string,
   supplied: boolean,
@@ -1074,7 +1104,7 @@ export interface KeyExchangeEcho {
   sessionId: Uint8Array;
 }
 
-function decodeKeyExchange(
+export function decodeKeyExchange(
   bundle: AttestationBundle,
   nonce: Uint8Array,
   expectedEk: Uint8Array | undefined,
@@ -1130,7 +1160,7 @@ function isMeshIdentityProof(proof: MeshIdentityProof | undefined): proof is Mes
   );
 }
 
-async function prepareIdentity(
+export async function prepareIdentity(
   bundle: AttestationBundle,
   keyExchange: KeyExchangeEcho,
   nonce: Uint8Array,
@@ -1225,7 +1255,7 @@ async function prepareIdentity(
   };
 }
 
-async function verifyHardwareAttestation(
+export async function verifyHardwareAttestation(
   verifiers: Verifiers,
   bundle: AttestationBundle,
   expected: Uint8Array,
@@ -1402,7 +1432,7 @@ function enforceManualRegisterPins(result: WasmVerifyResult, pins: RegisterPins)
  * Enforce `sandboxId` against the chain-verified mesh leaf. The ID is
  * CA-vouched, so it runs only after the chain check.
  */
-function enforceSandboxId(leaf: Certificate, want: string | undefined): string | undefined {
+export function enforceSandboxId(leaf: Certificate, want: string | undefined): string | undefined {
   if (want === undefined) return undefined;
   const got = sandboxIdFromLeaf(leaf);
   if (got !== want) {
@@ -1428,7 +1458,7 @@ function verifyMeasurement(result: WasmVerifyResult, allowlist: string[]): strin
   return measurement;
 }
 
-function verifyFreshness(
+export function verifyFreshness(
   result: WasmVerifyResult,
   expected: Uint8Array,
   requireFreshness: boolean,
@@ -1693,7 +1723,7 @@ function leafPolicy(leaf: Certificate, vouched: boolean): LeafPolicy {
   return { kind: "stamped", digest: `sha256:${bytesToHex(digest)}`, vouched };
 }
 
-function certInfo(chain: ChainResult): CertInfo {
+export function certInfo(chain: ChainResult): CertInfo {
   return {
     subjectCN: chain.leaf.subjectCN,
     issuerCN: chain.leaf.issuerCN,
