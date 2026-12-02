@@ -770,7 +770,7 @@ yet; this section specifies what the client implements and tests against
 
 A client given a policy pin MUST refuse every other trust input
 (`measurements`, `tdxImage`, `meshCaPem`, `allowlist`, `expectedRtmr3`,
-`operatorPublicKeyPem`, `rtmrs`, `pinPolicies`, `initDataHash`,
+`operatorPublicKeyPem`, `rtmrs`, `pinPolicies`, `allowPartial`, `initDataHash`,
 `routeDigests`, `routeOperatorKeys`, `routeFloor`) and MUST NOT fall back to
 them. It MUST require fresh evidence: a quote not bound to the connection
 proves no current position.
@@ -887,17 +887,18 @@ and no `rtmr[3]`, a SEV-SNP image `measurement`. TDX evidence matches an image
 when MRTD, RTMR[1] and RTMR[2] equal the image's `mrtd`, `rtmr[1]` and
 `rtmr[2]`. SEV-SNP evidence matches when its measurement equals the image's
 `measurement` and HOST_DATA equals SHA-256 of the image's launch file. Each
-value is a string or an array of accepted strings.
+of these values is a hex string; an image that leaves one unpinned matches no
+evidence.
 
 ### Client checks
 
 The client checks in this order and fails closed with the code shown. L(h) is
 the newest policy entry at or before entry h.
 
-1. **Log.** Page and verify the log as above. A 404, any other status, or a
-   failed request is `log_unavailable`. A genesis without `policy_keys` is
-   `no_policy_role`, one whose key set digest is not the pin's `wrong_pin`.
-   Anything else is `log_invalid`.
+1. **Log.** Page and verify the log as above. A 404, any other status, a
+   failed request or a log with no entry is `log_unavailable`. A genesis
+   without `policy_keys` is `no_policy_role`, one whose key set digest is not
+   the pin's `wrong_pin`. Anything else is `log_invalid`.
 2. **Evidence.** Verify the attest-pq bundle as the previous sections define,
    on the platform the bundle declares (`tdx` or `snp`), with the mesh CA
    taken from the served chain. Any failure is `evidence_invalid`, with the

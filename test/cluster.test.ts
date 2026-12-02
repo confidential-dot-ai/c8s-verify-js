@@ -60,7 +60,7 @@ const tdxEvidence: Evidence = JSON.parse(
 ).evidence;
 
 /** A cluster with a log of: genesis, policy, secret, routes, nodes, secret. */
-async function cluster(tee: "tdx" | "sev-snp" = "tdx") {
+async function cluster(tee: "tdx" | "sev-snp" = "tdx", fields: Record<string, unknown> = {}) {
   const { meshCaPem } = await loadFixtures();
   const log = new LogWriter("lane", generatePolicyKey(), publicKeyPem(meshCaPem));
   const policy = log.policy(ALLOWLIST);
@@ -70,7 +70,11 @@ async function cluster(tee: "tdx" | "sev-snp" = "tdx") {
     tee === "tdx"
       ? { name: "worker", mrtd: MRTD, rtmr: [null, RTMR1, RTMR2, null], launch_file: LAUNCH_FILE }
       : { name: "worker", measurement: SNP_MEASUREMENT, launch_file: LAUNCH_FILE };
-  const nodes = log.nodesEntry({ schema_version: "2", tee, measurements: [image] });
+  const nodes = log.nodesEntry({
+    schema_version: "2",
+    tee,
+    measurements: [{ ...image, ...fields }],
+  });
   const tail = log.secret();
   return { log, policy, routes, nodes, tail };
 }
@@ -180,7 +184,7 @@ function client(opts: C8sClientOptions): C8sClient {
       ...opts,
       fetch: async (input, init) => {
         const res = await fetch(input, init);
-        if (urlOf(input).endsWith("/attest-pq")) {
+        if (urlOf(input).endsWith("/attest-pq") && res.ok) {
           const body = await res.clone().json();
           lastClaims = nodeClaims.get(body.nonce)!;
         }
@@ -306,17 +310,21 @@ test("the log caps fail with log_invalid", async () => {
 test("an attest-pq endpoint that fails is evidence_invalid", async () => {
   const { log, policy } = await cluster();
   const mocked = router(log, () => ({ journal: [policy], stamp: log.head }), { log: 0, attest: 0 });
-  for (const answer of [
-    () => Promise.resolve(new Response("unavailable", { status: 503 })),
-    () => Promise.reject(new TypeError("network down")),
-  ]) {
+  for (const [answer, code] of [
+    [() => Promise.resolve(new Response("unavailable", { status: 503 })), "verification_failed"],
+    [() => Promise.reject(new TypeError("network down")), undefined],
+  ] as const) {
     const c = client({
       baseUrl: "http://lb.test",
       policyPin: log.pin,
       fetch: (input, init) =>
         urlOf(input).endsWith("/attest-pq") ? answer() : mocked(input, init),
     });
-    await assert.rejects(c.connect(), fails("evidence_invalid"));
+    await assert.rejects(c.connect(), (e: unknown) => {
+      fails("evidence_invalid")(e);
+      assert.equal((e as C8sVerifyError).details.code, code);
+      return true;
+    });
   }
 });
 
@@ -459,7 +467,8 @@ test("each check fails closed with its code", async () => {
   const ok: Node = { journal: [policy, routes, nodes], stamp: log.head };
   const cases: [string, Partial<Node>, string, Partial<C8sClientOptions>?][] = [
     ["leaf valid for more than a minute", { validity: [-10, 51] }, "leaf_invalid"],
-    ["leaf valid from more than 5 min ahead", { validity: [301, 361] }, "leaf_invalid"],
+    // Well past the allowance: notBefore is truncated to whole seconds.
+    ["leaf valid from more than 5 min ahead", { validity: [330, 390] }, "leaf_invalid"],
     ["leaf stamped twice", { twoStamps: true }, "stamp_unknown"],
     ["stamp before the first policy entry", { stamp: genesis }, "stamp_unknown"],
     ["MRTD of no image", { mrtd: "ff".repeat(48) }, "node_image_denied"],
@@ -500,6 +509,21 @@ test("each check fails closed with its code", async () => {
       continue;
     }
     await assert.rejects(c.connect(), fails(code), name);
+  }
+});
+
+test("a measurement pinned as an array matches no evidence", async () => {
+  for (const fields of [{ mrtd: [MRTD] }, { rtmr: [null, [RTMR1], RTMR2, null] }]) {
+    const { log, policy, routes, nodes } = await cluster("tdx", fields);
+    const c = client({
+      baseUrl: "http://lb.test",
+      policyPin: log.pin,
+      fetch: router(log, () => ({ journal: [policy, routes, nodes], stamp: log.head }), {
+        log: 0,
+        attest: 0,
+      }),
+    });
+    await assert.rejects(c.connect(), fails("node_image_denied"), JSON.stringify(fields));
   }
 });
 

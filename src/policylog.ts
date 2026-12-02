@@ -11,7 +11,7 @@ import { sha256, sha384 } from "@noble/hashes/sha2.js";
 import { decodeOID, readChildren, readTLV, requireMinimalLength, TAG } from "./asn1.js";
 import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "./base64.js";
 import { subtle } from "./crypto-env.js";
-import { fail, type C8sErrorCode } from "./errors.js";
+import { C8sVerifyError, fail, type C8sErrorCode } from "./errors.js";
 import { canonicalBase64, pemBundle } from "./routes.js";
 import { parseStrictJson, type JsonValue } from "./strict-json.js";
 import { ecdsaDerToRaw, type Certificate } from "./x509.js";
@@ -164,6 +164,7 @@ export async function policyPin(cluster: string, policyKeysPem: string): Promise
   try {
     keys = await parsePolicyKeys(policyKeysPem);
   } catch (e) {
+    rethrowUnsupported(e);
     fail("invalid_request", `policy keys: ${(e as Error).message}`, { cause: e });
   }
   return `${cluster}:${keys.digest}`;
@@ -245,6 +246,11 @@ export function headStamp(leaf: Certificate): LogRef {
   return stamp;
 }
 
+/** Rethrow `e` when the environment, not the input, is at fault. */
+function rethrowUnsupported(e: unknown): void {
+  if (e instanceof C8sVerifyError && e.code === "unsupported") throw e;
+}
+
 interface PolicyKeys {
   keys: CryptoKey[];
   digest: string;
@@ -258,9 +264,10 @@ async function parsePolicyKeys(bundle: string): Promise<PolicyKeys> {
     const key = parseEcKey(block.bytes);
     if (key.curve !== "P-256") throw new Error(`policy key ${i} is on ${key.curve}, not P-256`);
     const der = concatBytes(P256_SPKI_PREFIX, key.point);
+    const webCrypto = subtle();
     try {
       keys.push(
-        await subtle().importKey("spki", der, { name: "ECDSA", namedCurve: "P-256" }, false, [
+        await webCrypto.importKey("spki", der, { name: "ECDSA", namedCurve: "P-256" }, false, [
           "verify",
         ]),
       );
@@ -593,6 +600,7 @@ export class PolicyLogVerifier {
     try {
       keys = await parsePolicyKeys(str(fields.get("policy_keys")));
     } catch (e) {
+      rethrowUnsupported(e);
       return invalid(`genesis policy keys: ${(e as Error).message}`);
     }
     if (keys.digest !== this.pin.digest) {
@@ -638,6 +646,7 @@ export class PolicyLogVerifier {
     try {
       [docs, keys] = await apply(this.docs!, type, body.get("payload"), bytes);
     } catch (e) {
+      rethrowUnsupported(e);
       return invalid(`${at}: ${(e as Error).message}`);
     }
     // An accepted entry cannot name its own hash, which covers its manifest:

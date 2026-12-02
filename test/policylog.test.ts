@@ -365,6 +365,21 @@ test("a verifier continues page by page and a failure is final", async () => {
   assert.throws(() => verifier.log(), { code: "log_invalid" });
 });
 
+test("without WebCrypto, policy keys fail as unsupported, not as bad input", async () => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, "crypto")!;
+  Object.defineProperty(globalThis, "crypto", { value: undefined, configurable: true });
+  try {
+    await assert.rejects(policyPin(vectors.cluster, vectors.policy_keys_pem), {
+      code: "unsupported",
+    });
+    await assert.rejects(verifyPolicyLog(vectors.pin, pages(vectors.pages)), {
+      code: "unsupported",
+    });
+  } finally {
+    Object.defineProperty(globalThis, "crypto", saved);
+  }
+});
+
 test("a pin outside <cluster>:<digest> is a usage error", () => {
   for (const pin of [
     "lane",
@@ -382,6 +397,11 @@ test("headStamp reads the leaf's non-critical head stamp, strictly", async () =>
   const leaf = (...extensions: number[][]) =>
     parseCertificate(mintLeaf(caDer, caKeyPem, { extensions }).leafDer);
   const stamp = (v: Uint8Array | number[]) => extension(OID_112_DER, v);
+  // A length in long form where the short form fits: BER, not DER.
+  const longForm = (tag: number, ...content: number[][]) => {
+    const body = content.flat();
+    return [tag, 0x81, body.length, ...body];
+  };
 
   assert.deepEqual(headStamp(leaf(stamp(encodeHeadStamp(11, hash)))), {
     seq: 11,
@@ -396,6 +416,9 @@ test("headStamp reads the leaf's non-critical head stamp, strictly", async () =>
     ["negative seq", [stamp(SEQ(tlv(0x02, [0x80]), OCT(hash)))]],
     ["non-minimal seq", [stamp(SEQ(tlv(0x02, [0x00, 0x05]), OCT(hash)))]],
     ["empty seq", [stamp(SEQ(tlv(0x02, []), OCT(hash)))]],
+    ["long-form SEQUENCE length", [stamp(longForm(0x30, INT(11), OCT(hash)))]],
+    ["long-form seq length", [stamp(SEQ(longForm(0x02, [11]), OCT(hash)))]],
+    ["long-form hash length", [stamp(SEQ(INT(11), longForm(0x04, [...hash])))]],
     ["extra element", [stamp(SEQ(INT(11), OCT(hash), INT(1)))]],
     ["trailing bytes", [stamp([...encodeHeadStamp(11, hash), 0])]],
     ["not a SEQUENCE", [stamp(OCT(hash))]],
