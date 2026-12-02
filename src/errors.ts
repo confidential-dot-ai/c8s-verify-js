@@ -98,6 +98,24 @@ export type C8sErrorCode =
   // sandboxId is set but the chain-verified mesh leaf names another pod
   // sandbox, names none, or carries a malformed sandbox-ID extension.
   | "sandbox_denied"
+  // Policy-pin verification (C8sClient with policyPin, verifyPolicyLog). The
+  // codes and their order are shared with the c8s and TEErminator verifiers;
+  // PROTOCOL.md lists what each one means.
+  | "log_unavailable"
+  | "log_invalid"
+  | "no_policy_role"
+  | "wrong_pin"
+  | "evidence_invalid"
+  | "wrong_ca"
+  | "leaf_invalid"
+  | "stamp_unknown"
+  | "journal_empty"
+  | "journal_unmapped"
+  | "node_image_denied"
+  | "node_stale"
+  | "state_mismatch"
+  | "below_floor"
+  | "position_unproven"
   | "unsupported";
 
 export interface C8sErrorOptions {

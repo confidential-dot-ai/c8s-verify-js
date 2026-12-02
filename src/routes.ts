@@ -671,7 +671,7 @@ function latin1(data: Uint8Array): string {
   return s;
 }
 
-interface PemBlock {
+export interface PemBlock {
   type: string;
   headers: boolean;
   bytes: Uint8Array;
@@ -738,34 +738,51 @@ function pemDecode(data: Uint8Array): [PemBlock, Uint8Array] | undefined {
  * whitespace, and no PEM headers; each block parses as X.509.
  */
 function checkAnchors(bundle: string, at: string): void {
-  let rest = utf8ToBytes(bundle);
-  let count = 0;
+  let blocks: PemBlock[];
+  try {
+    blocks = pemBundle(utf8ToBytes(bundle), "CERTIFICATE");
+  } catch (e) {
+    throw new Invalid(`${at}: ${(e as Error).message}`);
+  }
+  blocks.forEach((block, i) => {
+    try {
+      parseCertificate(block.bytes);
+    } catch {
+      throw new Invalid(`${at}: certificate ${i} does not parse`);
+    }
+  });
+}
+
+/**
+ * The blocks of a PEM bundle that holds one or more `label` blocks without
+ * headers and nothing else but whitespace, as the c8s bundle readers require.
+ * Throws an Error naming the first violation.
+ */
+export function pemBundle(bundle: Uint8Array, label: string): PemBlock[] {
+  const blocks: PemBlock[] = [];
+  let rest = bundle;
   for (;;) {
     let start = 0;
     while (start < rest.length && " \t\r\n".includes(String.fromCharCode(rest[start]))) start++;
     rest = rest.subarray(start);
     if (rest.length === 0) break;
-    if (!startsWith(rest, PEM_BEGIN)) throw new Invalid(`${at}: data outside PEM blocks`);
+    if (!startsWith(rest, PEM_BEGIN)) throw new Error("data outside PEM blocks");
     const decoded = pemDecode(rest);
     // pem.Decode skips a malformed block and returns a later one; refuse that.
     if (
       decoded === undefined ||
       countOf(rest.subarray(0, rest.length - decoded[1].length), PEM_BEGIN) !== 1
     ) {
-      throw new Invalid(`${at}: malformed PEM block`);
+      throw new Error("malformed PEM block");
     }
     const [block, next] = decoded;
-    if (block.type !== "CERTIFICATE") throw new Invalid(`${at}: PEM block is not a CERTIFICATE`);
-    if (block.headers) throw new Invalid(`${at}: PEM block has headers`);
-    try {
-      parseCertificate(block.bytes);
-    } catch {
-      throw new Invalid(`${at}: certificate ${count} does not parse`);
-    }
-    count++;
+    if (block.type !== label) throw new Error(`PEM block is not a ${label}`);
+    if (block.headers) throw new Error("PEM block has headers");
+    blocks.push(block);
     rest = next;
   }
-  if (count === 0) throw new Invalid(`${at}: must hold at least one CERTIFICATE block`);
+  if (blocks.length === 0) throw new Error(`must hold at least one ${label} block`);
+  return blocks;
 }
 
 function countOf(data: Uint8Array, needle: Uint8Array): number {
@@ -780,6 +797,15 @@ function countOf(data: Uint8Array, needle: Uint8Array): number {
 
 const STD_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/**
+ * Decode standard padded base64 in its one canonical form, as Go's strict
+ * decoder does for any value c8s writes: no line breaks, no stray bits.
+ */
+export function canonicalBase64(src: string): Uint8Array | undefined {
+  const decoded = goBase64(src, STD_ALPHABET, true);
+  return decoded !== undefined && bytesToBase64(decoded) === src ? decoded : undefined;
+}
 
 /**
  * Decode as Go's non-strict DecodeString does: CR and LF are skipped and
