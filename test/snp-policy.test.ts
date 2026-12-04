@@ -175,7 +175,7 @@ test("a pinned generation must be the one the VEK chains to", async () => {
 
 test("a generation pin that names no SEV-SNP generation is refused upfront", async () => {
   const evidence = await genoaEvidence();
-  for (const generation of [42, "genao", ""]) {
+  for (const generation of [42, "genao", "Genoa", ""]) {
     await assert.rejects(
       verifyEvidence(evidence, {
         platform: "snp",

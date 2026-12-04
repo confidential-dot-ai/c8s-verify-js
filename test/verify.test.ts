@@ -1118,7 +1118,7 @@ test("a generation pin on a platform that has no generation is refused", async (
       `platform ${platform} must refuse the generation pin`,
     );
   }
-  for (const generation of [42, "genao"]) {
+  for (const generation of [42, "genao", "Genoa"]) {
     await assert.rejects(
       () =>
         verifyAttestation(bundle, nonce, policy(meshCaPem, { generation: generation as string })),

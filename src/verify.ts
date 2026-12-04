@@ -1216,7 +1216,7 @@ const GENERATIONS = ["milan", "genoa", "turin"];
  */
 function validateGeneration(platform: string, generation: unknown): void {
   if (generation === undefined) return;
-  if (typeof generation !== "string" || !GENERATIONS.includes(generation.toLowerCase())) {
+  if (typeof generation !== "string" || !GENERATIONS.includes(generation)) {
     fail("invalid_request", 'generation must be "milan", "genoa" or "turin" when set');
   }
   if (platform !== "snp") {
