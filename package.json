@@ -56,7 +56,8 @@
   },
   "dependencies": {
     "@noble/hashes": "^2.4.0",
-    "mlkem-wasm": "^0.0.7"
+    "mlkem-wasm": "^0.0.7",
+    "yaml": "^2.9.1"
   },
   "engines": {
     "node": ">=20"

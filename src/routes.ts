@@ -344,7 +344,7 @@ function parseManifest(bytes: Uint8Array): Manifest {
   return { revision, hosts: parseHosts(top.get("hosts")) };
 }
 
-function members(
+export function members(
   value: JsonValue | undefined,
   at: string,
   required: string[],
@@ -363,7 +363,7 @@ function members(
   return value.members;
 }
 
-function stringValue(value: JsonValue | undefined, at: string): string {
+export function stringValue(value: JsonValue | undefined, at: string): string {
   if (value?.kind !== "string") throw new Invalid(`${at}: must be a string`);
   return value.value;
 }
@@ -778,7 +778,7 @@ function countOf(data: Uint8Array, needle: Uint8Array): number {
 // Base64 (Go encoding/base64, lenient decoding)
 // ---------------------------------------------------------------------------
 
-const STD_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+export const STD_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 /**
@@ -786,7 +786,7 @@ const URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012345
  * unused trailing bits are ignored. `padded` selects StdEncoding or
  * URLEncoding over their Raw forms.
  */
-function goBase64(src: string, alphabet: string, padded: boolean): Uint8Array | undefined {
+export function goBase64(src: string, alphabet: string, padded: boolean): Uint8Array | undefined {
   const out: number[] = [];
   const isNewline = (c: string) => c === "\n" || c === "\r";
   let si = 0;

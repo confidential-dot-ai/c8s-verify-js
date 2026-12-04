@@ -35,6 +35,7 @@ import { C8sVerifyError, fail } from "./errors.js";
 import type { TdxImage } from "./manifest.js";
 import type { RtmrPins } from "./pins.js";
 import type { TdxCollateral, TdxTcbStatus } from "./tdx-tcb.js";
+import { parseImages, publishedPolicy, type ImagePin, type PublishedCache } from "./published.js";
 import {
   MAX_ROUTE_PUBLICATION_BYTES,
   checkRouteFloor,
@@ -235,7 +236,39 @@ export interface C8sClientOptions {
    * a replica lags; read `routeFloor` to persist it.
    */
   routeFloor?: RouteFloor;
+  /**
+   * The Trust Authority images you accept, as a TDX measurements document
+   * (`c8s verify --ta-images`). Each `connect` then derives the other pins
+   * from what the router publishes: it verifies the Trust Authority's chain
+   * from its genesis (`/.well-known/c8s/log`), requires the evidence at
+   * `/.well-known/c8s/ca-evidence` to bind the genesis mesh CA key, to verify
+   * against an accepted build running one of these images and to be at most
+   * 30 minutes old, then pins that mesh CA, the chain's node image, its
+   * allowlist and route digest, and its allowlists and the Trust Authority's
+   * seed as the node's accepted policy history. Excludes the pins it derives.
+   */
+  taImages?: string | Uint8Array;
+  /**
+   * Your operator's public keys (PEM), required with `taImages`: the chain's
+   * genesis must be signed by one of them. A genuine Trust Authority image runs
+   * for anyone; only your operator's signature makes the chain your cluster's.
+   */
+  operatorKeys?: string;
 }
+
+/** The options taImages derives, refused beside it. */
+const DERIVED = [
+  "meshCaPem",
+  "allowlist",
+  "measurements",
+  "tdxImage",
+  "expectedRtmr3",
+  "operatorPublicKeyPem",
+  "rtmrs",
+  "pinPolicies",
+  "routeDigests",
+  "routeOperatorKeys",
+] as const;
 
 export interface RequestInit {
   method?: string;
@@ -285,11 +318,34 @@ export class C8sClient {
   readonly policy: VerifyPolicy;
   private readonly routeKeys?: Promise<CryptoKey[]>;
   private readonly allowPartial: boolean;
+  private readonly taImages?: ImagePin[];
+  private readonly published: PublishedCache = {};
+  private readonly operatorKeys: string = "";
   private floor?: RouteFloor;
 
   constructor(opts: C8sClientOptions) {
     if (!opts?.baseUrl) {
       throw new C8sVerifyError("invalid_request", "baseUrl is required");
+    }
+    if (opts.taImages !== undefined) {
+      const given = DERIVED.filter((name) => opts[name] !== undefined);
+      if (given.length > 0) {
+        fail(
+          "invalid_request",
+          `${given.join(", ")} cannot be combined with taImages, which derives them from the cluster`,
+        );
+      }
+      this.taImages = parseImages(opts.taImages, "taImages");
+      if (opts.operatorKeys === undefined) {
+        fail(
+          "invalid_request",
+          "taImages requires operatorKeys: any genuine Trust Authority can hold a chain, and only your operator's signature on its genesis makes it your cluster's",
+        );
+      }
+      parseRouteOperatorKeys(opts.operatorKeys);
+      this.operatorKeys = opts.operatorKeys;
+    } else if (opts.operatorKeys !== undefined) {
+      fail("invalid_request", "operatorKeys requires taImages");
     }
     // At least one anchor: a pinned mesh CA (specific-cluster), pinned
     // canonical allowlist bytes enforced against the workload stamp
@@ -298,7 +354,7 @@ export class C8sClient {
     // at construction, not at the first connection.
     const hasPem = typeof opts.meshCaPem === "string" && opts.meshCaPem.trim() !== "";
     const hasAllowlist = opts.allowlist !== undefined && opts.allowlist.length > 0;
-    if (!hasPem && !hasAllowlist) {
+    if (!hasPem && !hasAllowlist && this.taImages === undefined) {
       throw new C8sVerifyError(
         "invalid_request",
         "verification requires an anchor: pass meshCaPem to pin the mesh CA out of band " +
@@ -357,7 +413,7 @@ export class C8sClient {
       tdxTcbStatuses: opts.tdxTcbStatuses,
       routeDigests: opts.routeDigests,
     };
-    validatePins(this.policy);
+    if (this.taImages === undefined) validatePins(this.policy);
   }
 
   private _url(path: string): string {
@@ -490,16 +546,40 @@ export class C8sClient {
     // Awaited after the transcript verifies; a failed handshake must not
     // leave its rejection unhandled.
     void published?.catch(() => undefined);
+    const taImages = this.taImages;
+    const derivePolicy = async (): Promise<VerifyPolicy> =>
+      taImages === undefined
+        ? this.policy
+        : {
+            ...this.policy,
+            platform: this.policy.platform ?? "tdx",
+            ...(await publishedPolicy(
+              verifiersOf(this),
+              this.fetch,
+              this._url(this.prefix),
+              taImages,
+              this.operatorKeys,
+              this.policy,
+              this.published,
+            )),
+          };
+    const policy = await derivePolicy();
     const nonce = generateNonce();
     const keyPair = await generateXWingKeyPair();
     const bundle = await this.fetchAttestation(nonce, keyPair);
-    let attestation = await verifyAttestationWith(
-      verifiersOf(this),
-      bundle,
-      nonce,
-      this.policy,
-      keyPair.ek,
-    );
+    const verify = (p: VerifyPolicy) =>
+      verifyAttestationWith(verifiersOf(this), bundle, nonce, p, keyPair.ek);
+    let attestation: AttestationResult;
+    try {
+      attestation = await verify(policy);
+    } catch (e) {
+      // The router may have applied a routes entry after the chain was read:
+      // read the new entries and check the same evidence once more.
+      if (taImages === undefined || !(e instanceof C8sVerifyError) || e.code !== "route_denied") {
+        throw e;
+      }
+      attestation = await verify(await derivePolicy());
+    }
     if (!this.allowPartial) requireVerified(attestation);
     let routes: PublishedRoutes | undefined;
     if (routeKeys !== undefined && published !== undefined) {

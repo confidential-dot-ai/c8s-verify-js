@@ -1,10 +1,10 @@
-// Strict JSON for signed route documents, matching c8s: exactly one UTF-8
-// value, no duplicate member names, no unpaired surrogate escapes and nothing
-// after the value but whitespace.
+// Strict JSON for signed route and chain documents, matching c8s: exactly one
+// UTF-8 value, no duplicate member names, no unpaired surrogate escapes and
+// nothing after the value but whitespace.
 
-/** A parsed JSON value. Numbers keep their source text. */
+/** A parsed JSON value. Numbers keep their source text, objects theirs. */
 export type JsonValue =
-  | { kind: "object"; members: Map<string, JsonValue> }
+  | { kind: "object"; members: Map<string, JsonValue>; text: string }
   | { kind: "array"; items: JsonValue[] }
   | { kind: "string"; value: string }
   | { kind: "number"; text: string }
@@ -94,6 +94,7 @@ export function parseStrictJson(bytes: Uint8Array): JsonValue {
     skipSpace();
     const c = text[i];
     if (c === "{" || c === "[") {
+      const start = i;
       if (depth >= MAX_DEPTH) throw new Error(`JSON exceeds nesting depth ${MAX_DEPTH}`);
       i++;
       skipSpace();
@@ -121,7 +122,9 @@ export function parseStrictJson(bytes: Uint8Array): JsonValue {
           if (sep !== ",") syntax();
         }
       }
-      return c === "{" ? { kind: "object", members } : { kind: "array", items };
+      return c === "{"
+        ? { kind: "object", members, text: text.slice(start, i) }
+        : { kind: "array", items };
     }
     if (c === '"') return { kind: "string", value: string() };
     for (const [word, v] of [
