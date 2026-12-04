@@ -330,8 +330,8 @@ with each workload digest the guest measured. Pass `extends`, the exact list,
 or `journal`, the guest's own journal, which may run ahead of the quote: a
 prefix of it must then be what RTMR[3] holds. The result lists the proven
 workloads as `rtmr3Extends`; a mismatch fails with `rtmr3_denied`. It is
-TDX-only and excludes the other RTMR[3] pins. RTMR[3] is guest-extendable, so
-pin the image (`tdxImage`) too. `hostDataBinding` pins bare SEV-SNP HOSTDATA
+TDX-only, excludes the other RTMR[3] pins, and requires `tdxImage`: RTMR[3]
+is guest-extendable, so it proves what ran only in a pinned image. `hostDataBinding` pins bare SEV-SNP HOSTDATA
 to SHA-256 of a launch file (`anchor` or `anchorDigest`); a mismatch fails
 with `init_data_denied`. The helpers `parseJournal`, `rtmr3Expected`,
 `hostData`, `launchFileDigest` and `canonicalDigest` compute the same values
@@ -461,7 +461,7 @@ is not supported yet: pin the documents you reviewed.
 | Option | `c8s verify` flag | Checks |
 |---|---|---|
 | `operatorPublicKeyPem` | `--operator-pkey` | RTMR[3] seed derived from the PEM; requires `tdxImage`, excludes `expectedRtmr3` |
-| `rtmr3Binding` | — | RTMR[3] as `runtimemeasure` binds it, above; excludes the other RTMR[3] pins |
+| `rtmr3Binding` | — | RTMR[3] as `runtimemeasure` binds it, above; requires `tdxImage`, excludes the other RTMR[3] pins |
 | `hostDataBinding` | — | SEV-SNP HOSTDATA as `runtimemeasure` binds it; excludes `initDataHash` |
 | `rtmrs: { 1, 2, 3 }` | `--rtmr` | Registers by hand; 1 and 2 exclude `tdxImage`, 3 requires it (1 and 2 do not stand in for it, as in `c8s verify`) |
 | `pinPolicies` | `--pin-policy` | The node's policy history, above; requires `tdxImage` and one of `expectedRtmr3`, `operatorPublicKeyPem` or `rtmrs[3]` |

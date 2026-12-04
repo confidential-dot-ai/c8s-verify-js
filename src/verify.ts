@@ -199,7 +199,8 @@ export interface VerifyPolicy {
    * the guest's `journal`, which may run ahead of the quote. A mismatch fails
    * with `rtmr3_denied`; {@link AttestationResult.rtmr3Extends} lists the
    * workloads proven. TDX platforms only; excludes the other RTMR[3] pins.
-   * RTMR[3] is guest-extendable, so pin the image too (`tdxImage`).
+   * Requires `tdxImage`: RTMR[3] is guest-extendable, so it proves what ran
+   * only in a guest whose image is pinned.
    */
   rtmr3Binding?: Rtmr3Binding;
   /**
@@ -1050,7 +1051,7 @@ export interface ResolvedPins {
 /** Validate the binding pins against the platform and the other pins on their fields. */
 function bindingPins(
   platform: string,
-  o: { rtmr3Binding?: Rtmr3Binding; hostDataBinding?: BindingPin },
+  o: { rtmr3Binding?: Rtmr3Binding; hostDataBinding?: BindingPin; tdxImage?: TdxImage },
   registers: RegisterPins,
   initDataHash: Uint8Array | undefined,
 ): Pick<ResolvedPins, "rtmr3Binding" | "hostDataBinding"> {
@@ -1066,6 +1067,13 @@ function bindingPins(
       fail(
         "invalid_request",
         "rtmr3Binding excludes expectedRtmr3, operatorPublicKeyPem and rtmrs[3]: they pin the same register",
+      );
+    }
+    if (o.tdxImage === undefined) {
+      fail(
+        "invalid_request",
+        "rtmr3Binding requires tdxImage (by-hand rtmrs[1] and rtmrs[2] do not count): a guest " +
+          "running an image the host chose can extend RTMR[3] with any anchor and digests",
       );
     }
     out.rtmr3Binding = resolveBinding("rtmr3Binding", o.rtmr3Binding, 48);

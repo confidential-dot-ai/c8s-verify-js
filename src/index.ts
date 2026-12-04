@@ -165,7 +165,7 @@ export interface C8sClientOptions {
   operatorPublicKeyPem?: string;
   /** TDX registers pinned by index (1, 2, 3). See `VerifyPolicy.rtmrs`. */
   rtmrs?: RtmrPins;
-  /** RTMR[3] as runtimemeasure binds it. See `VerifyPolicy.rtmr3Binding`. */
+  /** RTMR[3] as runtimemeasure binds it; requires `tdxImage`. See `VerifyPolicy.rtmr3Binding`. */
   rtmr3Binding?: Rtmr3Binding;
   /** HOSTDATA as runtimemeasure binds it; `platform: "snp"` only. See `VerifyPolicy.hostDataBinding`. */
   hostDataBinding?: BindingPin;

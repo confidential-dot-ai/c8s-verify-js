@@ -55,6 +55,15 @@ const BASE: VerifyEvidenceOptions = {
   tdxCollateral: recordedTdxCollateral(join(HW_DIR, "collateral", "rs-cache", "attestation")),
   expectedReportData: new Uint8Array(read("nonce.bin")),
 };
+// The vector's guest image, as its quote reports it.
+const IMAGE = {
+  mrtd: "c78e2b8b2f66207f3807d8d999f51e04f5eab8f7aa02614a86ddd81b61f4e79c5d7616664fcb190b8eaae2e26d60b12a",
+  rtmr1:
+    "27eede9c0b797520188d6d1bb0e159a11df01253c6e2e86381604cb8ca81a3ec72cfe0f3951b7ff4a719f9a038ab880a",
+  rtmr2:
+    "e21d86a5d0bc1b06d37aff7de3f152b2be9b8d256100b152b0098c20912da232cb77c74c1f271ef0daf32f6d52d3320c",
+};
+const PINNED: VerifyEvidenceOptions = { ...BASE, tdxImage: IMAGE };
 
 function code(c: string, failure?: string) {
   return (e: unknown) =>
@@ -106,9 +115,13 @@ test("an RTMR[3] binding pin holds for the anchor and the quoted digests", async
     },
   ];
   for (const c of cases) {
-    const r = await verifyEvidence(EVIDENCE, { ...BASE, rtmr3Binding: c.pin });
+    const r = await verifyEvidence(EVIDENCE, { ...PINNED, rtmr3Binding: c.pin });
     assert.deepEqual(r.rtmr3Extends, c.want, c.name);
-    assert.deepEqual(r.rtmrsPinned, [`3:${manifest.expected_rtmr3_hex}`], c.name);
+    assert.deepEqual(
+      r.rtmrsPinned,
+      [`1:${IMAGE.rtmr1}`, `2:${IMAGE.rtmr2}`, `3:${manifest.expected_rtmr3_hex}`],
+      c.name,
+    );
   }
 });
 
@@ -138,7 +151,7 @@ test("an RTMR[3] binding pin the quote does not hold fails with rtmr3_denied", a
   ];
   for (const c of cases) {
     await assert.rejects(
-      verifyEvidence(EVIDENCE, { ...BASE, rtmr3Binding: c.pin }),
+      verifyEvidence(EVIDENCE, { ...PINNED, rtmr3Binding: c.pin }),
       (e: unknown) =>
         code("rtmr3_denied", c.failure)(e) &&
         (c.failure === undefined ||
@@ -153,35 +166,45 @@ test("binding pins the verifier could not enforce are refused upfront", async ()
   const pin = { anchor: ANCHOR, extends: manifest.digests };
   const cases: { name: string; opts: VerifyEvidenceOptions }[] = [
     { name: "rtmr3Binding on SNP", opts: { platform: "snp", rtmr3Binding: pin } },
+    { name: "rtmr3Binding without tdxImage", opts: { ...BASE, rtmr3Binding: pin } },
+    {
+      name: "rtmr3Binding with by-hand rtmrs[1] and rtmrs[2]",
+      opts: {
+        ...BASE,
+        measurements: [IMAGE.mrtd],
+        rtmrs: { 1: IMAGE.rtmr1, 2: IMAGE.rtmr2 },
+        rtmr3Binding: pin,
+      },
+    },
     {
       name: "rtmr3Binding and expectedRtmr3",
-      opts: { ...BASE, rtmr3Binding: pin, expectedRtmr3: manifest.seed_hex },
+      opts: { ...PINNED, rtmr3Binding: pin, expectedRtmr3: manifest.seed_hex },
     },
     {
       name: "anchor and anchorDigest",
-      opts: { ...BASE, rtmr3Binding: { ...pin, anchorDigest: manifest.anchor_sha384_hex } },
+      opts: { ...PINNED, rtmr3Binding: { ...pin, anchorDigest: manifest.anchor_sha384_hex } },
     },
-    { name: "no anchor", opts: { ...BASE, rtmr3Binding: { extends: manifest.digests } } },
-    { name: "empty anchor", opts: { ...BASE, rtmr3Binding: { anchor: "" } } },
+    { name: "no anchor", opts: { ...PINNED, rtmr3Binding: { extends: manifest.digests } } },
+    { name: "empty anchor", opts: { ...PINNED, rtmr3Binding: { anchor: "" } } },
     {
       name: "SHA-256 anchor digest on TDX",
-      opts: { ...BASE, rtmr3Binding: { anchorDigest: "ab".repeat(32) } },
+      opts: { ...PINNED, rtmr3Binding: { anchorDigest: "ab".repeat(32) } },
     },
     {
       name: "non-canonical extend",
       opts: {
-        ...BASE,
+        ...PINNED,
         rtmr3Binding: { anchor: ANCHOR, extends: [manifest.digests[0].toUpperCase()] },
       },
     },
     {
       name: "extends and journal",
-      opts: { ...BASE, rtmr3Binding: { ...pin, journal: manifest.journal_digests } },
+      opts: { ...PINNED, rtmr3Binding: { ...pin, journal: manifest.journal_digests } },
     },
     {
       name: "too many extends",
       opts: {
-        ...BASE,
+        ...PINNED,
         rtmr3Binding: { anchor: ANCHOR, journal: Array(MAX_EXTENDS + 1).fill(manifest.digests[0]) },
       },
     },
@@ -208,6 +231,11 @@ test("binding pins the verifier could not enforce are refused upfront", async ()
   for (const c of cases) {
     await assert.rejects(verifyEvidence(EVIDENCE, c.opts), code("invalid_request"), c.name);
   }
+  await assert.rejects(
+    verifyEvidence(EVIDENCE, { ...BASE, rtmr3Binding: pin }),
+    (e: unknown) =>
+      code("invalid_request")(e) && (e as Error).message.includes("requires tdxImage"),
+  );
 });
 
 test("a HOSTDATA binding pin the report does not commit fails with init_data_denied", async (t) => {

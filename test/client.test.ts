@@ -330,6 +330,14 @@ test("the c8s verify pins are validated at construction", () => {
       opts: { expectedRtmr3: TDX_RTMR3, rtmr3Binding: { anchor: "pem" } },
     },
     { name: "rtmr3Binding without an anchor", opts: { rtmr3Binding: { extends: [MEASURED] } } },
+    {
+      name: "rtmr3Binding without tdxImage",
+      opts: {
+        tdxImage: undefined,
+        measurements: [TDX_IMAGE.mrtd],
+        rtmr3Binding: { anchor: "pem" },
+      },
+    },
     { name: "hostDataBinding off SNP", opts: { hostDataBinding: { anchor: "pem" } } },
     {
       name: "sandboxId without meshCaPem",
