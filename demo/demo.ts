@@ -135,16 +135,29 @@ async function run(): Promise<void> {
       );
     } catch (e) {
       // Attribute the failure to the right step.
-      const err = e as { code?: string; message?: string; details?: { field?: unknown } };
+      const err = e as {
+        code?: string;
+        message?: string;
+        details?: { field?: unknown; failures?: string[] };
+      };
       const code = err.code ?? "verification_failed";
-      if (code === "verification_failed") set("wasm", "bad", `✗ ${err.message}`);
-      else if (code === "measurement_denied") {
+      // The verifier names every rule a rejected verdict broke.
+      const broken = err.details?.failures
+        ? `\nbroken rules: ${err.details.failures.join(", ")}`
+        : "";
+      if (
+        code === "verification_failed" ||
+        code === "tcb_denied" ||
+        code.startsWith("collateral_")
+      ) {
+        set("wasm", "bad", `✗ ${err.message}${broken}`);
+      } else if (code === "measurement_denied") {
         set("wasm", "ok", "signature OK");
-        set("measure", "bad", `✗ ${err.message}`);
+        set("measure", "bad", `✗ ${err.message}${broken}`);
       } else if (code === "report_data_mismatch" || code === "route_denied") {
         set("wasm", "ok");
         set("measure", "ok");
-        set("binding", "bad", `✗ ${err.message}`);
+        set("binding", "bad", `✗ ${err.message}${broken}`);
       } else if (
         code === "nonce_mismatch" ||
         (code === "identity_binding" && err.details?.field === "route_digest")

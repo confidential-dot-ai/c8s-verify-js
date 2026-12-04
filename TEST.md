@@ -13,7 +13,11 @@ to build the WASM verifier and browser assets. The JS mock serves the demo at
 including the [Go interoperability vectors](test/vectors.test.ts).
 
 The mock returns recorded, hardware-signed SEV-SNP evidence from the Genoa
-fixture. Its fixed report data cannot bind a fresh key exchange, so the demo
+fixture. The page checks it against the AMD Genoa CRL recorded in
+`vendor/attestation-rs`, which is current until 2026-11-20; past that date
+the demo fails with `collateral_denied`, and only `npm run browser-check`,
+which pins the page clock, passes. The test suite pins the clock the same way
+for each recorded fixture and its collateral. Its fixed report data cannot bind a fresh key exchange, so the demo
 uses `requireFreshness: false`. Its `ta_cert_pem` contains the test router leaf
 (`demo/fixtures/ta-leaf.crt`) followed by the test CA (`mesh-ca.crt`).
 The client verifies the signature made with `ta-leaf.key` and uses the
@@ -36,7 +40,9 @@ Install the dependencies with `npm ci` and build the verifier as described in
 the [WASM setup](src/wasm/README.md). Obtain the router node's expected SNP
 launch measurement, the cluster's mesh CA certificate, and the expected route
 digest from the operator. The digest is the output of `c8s routes digest` on
-the operator's route manifest.
+the operator's route manifest. Download the current AMD KDS CRL for the
+node's processor generation, for example
+`curl -o crl.der https://kdsintf.amd.com/vcek/v1/Genoa/crl`.
 
 For HTTPS, Node must trust the issuer of the router's serving certificate.
 In `ta` mode, set `NODE_EXTRA_CA_CERTS` to the mesh CA file before starting
@@ -44,7 +50,7 @@ Node. In `acme` or `webpki` mode, use the trust roots for that HTTPS
 certificate. The client's `meshCaPem` pin verifies the attested mesh identity
 in every mode.
 
-Set the URL, request path, and three pins for your deployment.
+Set the URL, request path, three pins and the CRL for your deployment.
 
 ```sh
 export ROUTER_URL=https://router.example.com
@@ -52,6 +58,7 @@ export ROUTE_PATH=/v1/echo
 export SNP_MEASUREMENT='<96 hex digits>'
 export MESH_CA_FILE=/path/to/operator/mesh-ca.pem
 export ROUTE_DIGEST='<64 hex digits>'
+export SNP_CRL_FILE=crl.der
 
 node --import tsx --input-type=module <<'JS'
 import { readFile } from "node:fs/promises";
@@ -63,6 +70,7 @@ const client = new C8sClient({
   measurements: [process.env.SNP_MEASUREMENT],
   meshCaPem: await readFile(process.env.MESH_CA_FILE, "utf8"),
   routeDigests: [process.env.ROUTE_DIGEST],
+  snpCrl: new Uint8Array(await readFile(process.env.SNP_CRL_FILE)),
 });
 const session = await client.connect();
 console.log(session.attestation.measurement, session.attestation.routeDigest);
@@ -89,3 +97,6 @@ response against the test backend's expected status and body.
 | `route_manifest_invalid` | The publication body is not a `{"manifest", "token"}` envelope, or exceeds 4 MiB. |
 | `route_unmatched` | The attested manifest routes no backend for the request's `Host` and path; connect again to attest the current manifest. |
 | `route_manifest_denied` | With `details.reason` `below_floor`: a router replica still serves a revision below `routeFloor` (the client already retried once), or the manifest was rolled back. With `revision_conflict`: the accepted revision now has another digest. A message naming the alg means the token was signed with an algorithm that does not match your key's curve, which c8s accepts; re-sign it with the matching one. Otherwise the token does not verify under your `routeOperatorKeys` on the matching curve, its claims do not cover this manifest, or the manifest fails the `c8s.routes/v1` schema. |
+| `collateral_required` | The verifier needs collateral you did not pass; `details.missing` lists the vendor URLs. Pass `snpCrl` for that AMD generation, or `tdxCollateral` for that FMSPC. |
+| `collateral_denied` | `details.failures` names `crl_ok` (the VEK or PCK is revoked) or a `collateral …` piece past its nextUpdate and grace, or below the verifier's version floor; fetch fresh collateral. |
+| `tcb_denied` on TDX | Intel grades the platform's TCB other than `UpToDate` (`details.status`); list the status in `tdxTcbStatuses` to accept it. |
