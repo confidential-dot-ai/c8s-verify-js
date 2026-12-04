@@ -275,12 +275,13 @@ export interface VerifyPolicy {
   /**
    * DER-encoded AMD KDS VCEK CRL for the deployment's processor generation
    * (`https://kdsintf.amd.com/vcek/v1/<product>/crl`), fetched or stapled by
-   * the caller — the WASM verifier cannot reach AMD KDS itself. SNP platforms
-   * only, and required there: every verdict checks the VEK against it, and
-   * without it verification fails with `collateral_required`. The bytes need
-   * no transport trust: the verifier checks the CRL's signature against the
-   * bundled AMD root. A revoked VEK, or a CRL past its nextUpdate (plus a
-   * 7-day grace), fails with `collateral_denied`.
+   * the caller — the WASM verifier cannot reach AMD KDS itself. SNP
+   * platforms only, and required there: every verdict checks the VEK's chain
+   * against it, and without it verification fails with
+   * `collateral_required`. The bytes need no transport trust: the verifier
+   * checks the CRL's signature against the bundled AMD root. A revoked ASK
+   * or ASVK, or a CRL past its nextUpdate (plus a 7-day grace), fails with
+   * `collateral_denied`.
    */
   snpCrl?: Uint8Array;
   /**
@@ -360,7 +361,7 @@ export interface WasmVerifyResult {
   mrtd_match?: boolean | null;
   /** RTMR[0..3] against their pins. */
   rtmr_match?: (boolean | null)[];
-  /** The endorsement key (SNP VEK, TDX PCK) is not revoked. */
+  /** No CRL revokes the endorsement chain (SNP: the VEK's ASK/ASVK; TDX: the PCK chain). */
   crl_ok?: boolean | null;
   min_tcb_met?: boolean | null;
   tcb_status?: WasmTcbStatus | null;
@@ -766,7 +767,7 @@ function rejectWith(
   if (has("crl_ok") || failures.some((f) => f.startsWith("collateral "))) {
     fail(
       "collateral_denied",
-      `the endorsement key is revoked, or the revocation collateral is out of date (${listed})`,
+      `a certificate in the endorsement chain is revoked, or the revocation collateral is out of date (${listed})`,
       opts(),
     );
   }

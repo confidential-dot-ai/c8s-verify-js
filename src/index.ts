@@ -204,7 +204,7 @@ export interface C8sClientOptions {
   /**
    * DER AMD KDS CRL for the deployment's processor generation, fetched or
    * stapled by the caller. Required on SNP platforms: every verdict checks
-   * the VEK against it. See `VerifyPolicy.snpCrl`.
+   * the VEK's chain against it. See `VerifyPolicy.snpCrl`.
    */
   snpCrl?: Uint8Array;
   /**

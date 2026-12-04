@@ -48,21 +48,37 @@ const taCertPem = leafPem.trim() + "\n" + meshCaPem.trim() + "\n";
 const leafDer = decodePEM(leafPem, "CERTIFICATE")[0];
 const caDer = decodePEM(meshCaPem, "CERTIFICATE")[0];
 
+let liveCrl: { bytes: Uint8Array; fetchedAt: number } | undefined;
+// AMD KDS rate-limits; one fetch an hour is plenty for a CRL.
+const LIVE_CRL_TTL_MS = 60 * 60 * 1000;
+
 /**
  * The AMD Genoa VCEK CRL: AMD KDS's current one, else the recorded one. With
  * DEMO_RECORDED_CRL=1 (browser-check) always the recorded one.
  */
 async function genoaCrl(): Promise<Uint8Array> {
-  if (process.env.DEMO_RECORDED_CRL !== "1") {
-    try {
-      const res = await fetch("https://kdsintf.amd.com/vcek/v1/Genoa/crl", {
-        signal: AbortSignal.timeout(5000),
-      });
-      if (res.ok) return new Uint8Array(await res.arrayBuffer());
-    } catch {
-      // Offline: the recorded CRL is still genuine, if possibly expired.
-    }
+  if (process.env.DEMO_RECORDED_CRL === "1") return readFile(join(REPO, DEMO_RECORDED_CRL));
+  if (liveCrl !== undefined && Date.now() - liveCrl.fetchedAt < LIVE_CRL_TTL_MS) {
+    return liveCrl.bytes;
   }
+  let why: string;
+  try {
+    const res = await fetch("https://kdsintf.amd.com/vcek/v1/Genoa/crl", {
+      signal: AbortSignal.timeout(5000),
+    });
+    if (res.ok) {
+      liveCrl = { bytes: new Uint8Array(await res.arrayBuffer()), fetchedAt: Date.now() };
+      return liveCrl.bytes;
+    }
+    why = `HTTP ${res.status}`;
+  } catch (e) {
+    why = String(e);
+  }
+  if (liveCrl !== undefined) return liveCrl.bytes;
+  console.error(
+    "AMD KDS CRL unavailable (%s): serving the recorded CRL, which may be expired",
+    why,
+  );
   return readFile(join(REPO, DEMO_RECORDED_CRL));
 }
 

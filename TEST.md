@@ -15,7 +15,7 @@ including the [Go interoperability vectors](test/vectors.test.ts).
 The mock returns recorded, hardware-signed SEV-SNP evidence from the Genoa
 fixture. The mock serves AMD KDS's current Genoa CRL for the VEK check, or
 offline the one recorded in `vendor/attestation-rs`, which is current until
-2026-11-20. `npm run browser-check` serves the recorded CRL and pins the page
+2026-11-16. `npm run browser-check` serves the recorded CRL and pins the page
 clock; the test suite pins the clock the same way for each recorded fixture
 and its collateral. Its fixed report data cannot bind a fresh key exchange, so the demo
 uses `requireFreshness: false`. Its `ta_cert_pem` contains the test router leaf
@@ -98,5 +98,5 @@ response against the test backend's expected status and body.
 | `route_unmatched` | The attested manifest routes no backend for the request's `Host` and path; connect again to attest the current manifest. |
 | `route_manifest_denied` | With `details.reason` `below_floor`: a router replica still serves a revision below `routeFloor` (the client already retried once), or the manifest was rolled back. With `revision_conflict`: the accepted revision now has another digest. A message naming the alg means the token was signed with an algorithm that does not match your key's curve, which c8s accepts; re-sign it with the matching one. Otherwise the token does not verify under your `routeOperatorKeys` on the matching curve, its claims do not cover this manifest, or the manifest fails the `c8s.routes/v1` schema. |
 | `collateral_required` | The verifier needs collateral you did not pass; `details.missing` lists the vendor URLs. Pass `snpCrl` for that AMD generation, or `tdxCollateral` for that FMSPC. |
-| `collateral_denied` | `details.failures` names `crl_ok` (the VEK or PCK is revoked) or a `collateral …` piece past its nextUpdate and grace, or below the verifier's version floor; fetch fresh collateral. |
+| `collateral_denied` | `details.failures` names `crl_ok` (a revoked certificate in the VEK or PCK chain) or a `collateral …` piece past its nextUpdate and grace, or below the verifier's version floor; fetch fresh collateral. |
 | `tcb_denied` on TDX | Intel grades the platform's TCB other than `UpToDate` (`details.status`); list the status in `tdxTcbStatuses` to accept it. |

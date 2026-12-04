@@ -307,7 +307,9 @@ each piece against its bundled vendor roots.
   PCK CRL of the CA that issued its PCK certificate (bodies verbatim, issuer
   chain headers URL-decoded to PEM), and the Intel SGX Root CA CRL.
 
-A revoked endorsement key, or collateral past its nextUpdate plus a 7-day
+A revoked certificate in the endorsement chain (on SEV-SNP, the AMD CRL
+lists the VEK's issuing ASK or ASVK; on TDX, Intel's CRLs list the PCK
+certificate or its CA), or collateral past its nextUpdate plus a 7-day
 grace or below the verifier's version floor, fails with `collateral_denied`;
 collateral that is not the vendor's fails with `verification_failed`. The
 verifier judges collateral and vendor certificates at the current clock: `at`
@@ -528,7 +530,7 @@ evidence, so the signature, measurement, certificate chain and post-quantum chan
 are all genuine; only the live `report_data` key-binding is necessarily simulated
 (it requires a real TEE LB to mint a fresh report — see PROTOCOL.md). The mock
 serves AMD KDS's current Genoa CRL for the VEK check, or offline the one
-recorded in `vendor/attestation-rs`, which is current until 2026-11-20: past
+recorded in `vendor/attestation-rs`, which is current until 2026-11-16: past
 that, an offline demo fails with `collateral_denied`. `npm run browser-check`
 serves the recorded CRL and pins the page clock.
 

@@ -139,7 +139,11 @@ test("an RTMR[3] binding pin the quote does not hold fails with rtmr3_denied", a
   for (const c of cases) {
     await assert.rejects(
       verifyEvidence(EVIDENCE, { ...BASE, rtmr3Binding: c.pin }),
-      code("rtmr3_denied", c.failure),
+      (e: unknown) =>
+        code("rtmr3_denied", c.failure)(e) &&
+        (c.failure === undefined ||
+          ((e as C8sVerifyError).details.got === manifest.expected_rtmr3_hex &&
+            !("expected" in (e as C8sVerifyError).details))),
       c.name,
     );
   }

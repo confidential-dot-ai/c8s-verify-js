@@ -30,11 +30,11 @@ export type C8sErrorCode =
   // the policy floor. Distinct from measurement_denied — the image is fine,
   // the platform security level is not.
   | "tcb_denied"
-  // The revocation collateral check ran and rejected: the endorsement key
-  // (SNP VEK, TDX PCK) is revoked, or a piece of collateral is past its
-  // nextUpdate and grace, or below its version floor. Collateral that is not
-  // the vendor's fails as verification_failed. details.failures names the
-  // rules broken.
+  // The revocation collateral check ran and rejected: a certificate in the
+  // endorsement chain (SNP: the VEK's ASK/ASVK; TDX: the PCK chain) is
+  // revoked, or a piece of collateral is past its nextUpdate and grace, or
+  // below its version floor. Collateral that is not the vendor's fails as
+  // verification_failed. details.failures names the rules broken.
   | "collateral_denied"
   // The verifier needs collateral the caller did not supply (snpCrl,
   // tdxCollateral); details.missing lists the vendor URLs.

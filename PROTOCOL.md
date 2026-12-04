@@ -557,7 +557,7 @@ returns the verdict only when every rule held, with `passed: true`:
   "report_data_match": true,      // null when no report_data was asked for
   "mrtd_match": true,             // launch_digest_match on SEV-SNP
   "rtmr_match": [null, true, true, null],
-  "crl_ok": true,                 // the VEK or PCK is not revoked
+  "crl_ok": true,                 // no CRL revokes the VEK's ASK/ASVK, or the PCK chain
   "tcb_status": { "tcb_status": "UpToDate", "fmspc": "<hex>", "advisory_ids": [] },
   "tcb_status_accepted": true,
   "rtmr3_binding_match": null,
@@ -757,7 +757,7 @@ Pins that mirror `c8s verify` add `policy_history_absent`,
 on SNP, MRCONFIGID on TDX, vTPM PCR[8] on the Azure platforms) and
 `sandbox_denied` (the leaf names another sandbox, none, or a malformed one).
 The hardware verifier adds `tcb_denied` (a TCB below `minTcb`, or a TDX TCB
-status outside `tdxTcbStatuses`), `collateral_denied` (a revoked VEK or PCK,
+status outside `tdxTcbStatuses`), `collateral_denied` (a revoked certificate in the VEK or PCK chain,
 or expired or below-floor collateral) and `collateral_required` (collateral
 the verifier needs was not supplied); a rejection by its policy carries
 `details.failures` and `details.result` (see the WASM verifier I/O).

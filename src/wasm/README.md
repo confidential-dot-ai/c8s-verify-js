@@ -25,7 +25,7 @@ rather than shipped as an opaque binary in git history:
 | Source | `vendor/attestation-rs` submodule (`confidential-dot-ai/attestation-rs`), `crates/attestation-wasm` |
 | Pinned commit | `5cd691d77697f6a8ac7fc7ed27dc8df6c680b419` (`parity-integration`, unmerged) |
 | Build | `wasm-pack build --target web` |
-| Entry points | `collateral_needed`, `verify`, `evaluate` |
+| Entry points | `collateral_needed`, `verify`, `evaluate`; the runtime-measurement helpers `canonical_digest`, `rtmr3_expected`, `host_data`, `launch_file_digest`, `parse_journal`, `match_binding_prefix`, `match_launch_file_digest_prefix` (`src/binding.ts`) |
 
 The pin is the `vendor/attestation-rs` submodule gitlink — there is no separate
 pin variable. To move to a newer `attestation-rs`:
