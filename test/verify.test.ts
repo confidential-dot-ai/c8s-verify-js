@@ -594,6 +594,27 @@ async function stampFor(name: string): Promise<Uint8Array> {
   );
 }
 
+/** Mark report_data as bound to the transcript the check expects, when it expects one. */
+function bound(reportData: Uint8Array | undefined, out: string): string {
+  const result = JSON.parse(out);
+  result.report_data_match = reportData === undefined ? null : true;
+  return JSON.stringify(result);
+}
+
+/**
+ * The WASM verifiers, with the SNP and az-tdx reports bound to the check's
+ * transcript: the recorded fixtures predate it, and a derived mesh CA needs
+ * the binding.
+ */
+const transcriptBound: Verifiers = {
+  verifySnp: async (evidence, generation, reportData, minTcb, crl) =>
+    bound(reportData, await verifySnp(evidence, generation, undefined, minTcb, crl)),
+  verifyAzSnp,
+  verifyAzTdx: async (evidence, reportData, initData) =>
+    bound(reportData, await verifyAzTdx(evidence, undefined, initData)),
+  verifyTdx,
+};
+
 test("requires an anchor: neither meshCaPem nor allowlist is a policy error", async () => {
   const nonce = generateNonce();
   const { bundle } = await buildBundle(nonce);
@@ -636,9 +657,8 @@ test("allowlist-only anchor: derives the CA from the served chain, deployment-cl
   const leaf = await stampedLeaf(await stampFor("sglang-dev"));
   const { bundle } = await buildBundle(nonce, { leaf });
   const allowlist = await readAllowlistBytes();
-  const r = await verifyAttestation(bundle, nonce, {
+  const r = await verifyAttestationWith(transcriptBound, bundle, nonce, {
     measurements: DEMO_MEASUREMENTS,
-    requireFreshness: false,
     allowlist,
   });
   assert.equal(r.trustClass, "deployment-class");
@@ -676,7 +696,6 @@ test("derivation fails closed when the served chain carries no matching CA", asy
     async () =>
       verifyAttestation(bundle, nonce, {
         measurements: DEMO_MEASUREMENTS,
-        requireFreshness: false,
         allowlist: await readAllowlistBytes(),
       }),
     (e: unknown) =>
@@ -820,10 +839,9 @@ test("TDX deployment-class verdict rejects an MRTD-only measurement policy", asy
   });
   await assert.rejects(
     async () =>
-      verifyAttestation(bundle, nonce, {
+      verifyAttestationWith(quoting({}), bundle, nonce, {
         measurements: [TDX_MRTD],
         platform: "tdx",
-        requireFreshness: false,
         allowlist: await readAllowlistBytes(),
       }),
     (e: unknown) => e instanceof C8sVerifyError && e.code === "measurement_incomplete",
@@ -838,9 +856,8 @@ test("TDX deployment-class verdict passes with the full image tuple pinned", asy
     evidence: await tdxEvidence(),
     platform: "tdx",
   });
-  const r = await verifyAttestation(bundle, nonce, {
+  const r = await verifyAttestationWith(quoting({}), bundle, nonce, {
     platform: "tdx",
-    requireFreshness: false,
     tdxImage: TDX_IMAGE,
     allowlist: await readAllowlistBytes(),
   });
@@ -899,9 +916,8 @@ test("a wrong RTMR[1] fails the tuple with rtmr_denied even though MRTD matches"
   });
   await assert.rejects(
     async () =>
-      verifyAttestation(bundle, nonce, {
+      verifyAttestationWith(quoting({}), bundle, nonce, {
         platform: "tdx",
-        requireFreshness: false,
         tdxImage: { ...TDX_IMAGE, rtmr1: "ff".repeat(48) },
         allowlist: await readAllowlistBytes(),
       }),
@@ -967,11 +983,10 @@ test("an az-tdx deployment-class verdict is held to the same image-completeness 
   const base = {
     measurements: [azMrtd],
     platform: "az-tdx",
-    requireFreshness: false,
     allowlist: await readAllowlistBytes(),
   };
   await assert.rejects(
-    () => verifyAttestation(bundle, nonce, base),
+    () => verifyAttestationWith(transcriptBound, bundle, nonce, base),
     (e: unknown) => e instanceof C8sVerifyError && e.code === "measurement_incomplete",
   );
 
@@ -984,7 +999,7 @@ test("an az-tdx deployment-class verdict is held to the same image-completeness 
     platform: "az-tdx",
   });
   const zero = "00".repeat(48);
-  const r = await verifyAttestation(bundle2, nonce2, {
+  const r = await verifyAttestationWith(transcriptBound, bundle2, nonce2, {
     ...base,
     measurements: undefined,
     tdxImage: { mrtd: azMrtd, rtmr1: zero, rtmr2: zero },

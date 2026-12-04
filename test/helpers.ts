@@ -82,13 +82,15 @@ export interface BuiltBundle {
  * transcript. `opts.leaf` substitutes a different mesh leaf (e.g. one minted
  * with a matched-workload stamp via mint-cert.ts) for the fixture leaf; the
  * identity proof is minted with its key so the bundle stays internally
- * consistent.
+ * consistent. `opts.ca` likewise substitutes the mesh CA the proof commits and
+ * the chain serves.
  */
 export async function buildBundle(
   nonce: Uint8Array,
   opts: {
     tamperReport?: boolean;
     leaf?: { leafPem: string; leafKeyPem: string };
+    ca?: { pem: string; der: Uint8Array };
     evidence?: Evidence;
     platform?: string;
     clientKeyPair?: XWingKeyPair;
@@ -102,7 +104,9 @@ export async function buildBundle(
   } = {},
 ): Promise<BuiltBundle> {
   const fixtures = await loadFixtures();
-  const { snpEvidence, meshCaPem, caDer } = fixtures;
+  const { snpEvidence } = fixtures;
+  const meshCaPem = opts.ca?.pem ?? fixtures.meshCaPem;
+  const caDer = opts.ca?.der ?? fixtures.caDer;
   const leafPem = opts.leaf?.leafPem ?? fixtures.leafPem;
   const leafKeyPem = opts.leaf?.leafKeyPem ?? fixtures.leafKeyPem;
   const leafDer = opts.leaf ? decodePEM(leafPem, "CERTIFICATE")[0] : fixtures.leafDer;
