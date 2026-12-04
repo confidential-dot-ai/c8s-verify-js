@@ -384,3 +384,25 @@ test("connect refuses a partial verdict unless allowPartial is set", async () =>
     (e: unknown) => e instanceof C8sVerifyError && e.code === "policy_history_unproven",
   );
 });
+
+test("connect fails closed on a policy rejection and carries its failures", async () => {
+  const { meshCaPem } = await loadFixtures();
+  const client = new C8sClient({
+    baseUrl: "http://lb.test",
+    meshCaPem,
+    platform: "tdx",
+    tdxImage: TDX_IMAGE,
+    // The fixture's TCB is UpToDate, and its report_data binds no live session.
+    tdxTcbStatuses: ["OutOfDate"],
+    fetch: measuringNode,
+  });
+  await assert.rejects(
+    client.connect(),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "tcb_denied" &&
+      (e.details.failures as string[]).includes("tcb_status_accepted") &&
+      (e.details.failures as string[]).includes("report_data_match") &&
+      (e.details.result as { passed: boolean }).passed === false,
+  );
+});

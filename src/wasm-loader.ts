@@ -2,7 +2,12 @@
 // Works in the browser (fetch the .wasm by URL) and in Node (read the file bytes,
 // since Node's fetch does not support file:// URLs). Initialised once and cached.
 
-import initWasm, { collateral_needed, evaluate, type InitInput } from "./wasm/attestation_wasm.js";
+import initWasm, {
+  collateral_needed,
+  evaluate,
+  verify,
+  type InitInput,
+} from "./wasm/attestation_wasm.js";
 
 const WASM_URL = new URL("./wasm/attestation_wasm_bg.wasm", import.meta.url);
 
@@ -45,11 +50,12 @@ export async function collateralNeeded(envelopeJson: string): Promise<string> {
 /**
  * Verify `envelopeJson` under `policiesJson` (attestation-rs `Policies`) with
  * the held vendor responses `collateralJson` (`[{ url, body, issuer_chain }]`,
- * bodies base64). Returns the verdict JSON, with `passed` true. Throws an
- * Error with a `kind`: `policy_rejected` (with `failures` and `result`) for
- * genuine evidence that broke a rule, else `collateral_unavailable`,
- * `bad_request`, `platform_not_allowed` or `verification_failed`. Vendor
- * certificates and collateral are judged at the current clock.
+ * bodies base64), and accept it only if every rule held. Returns the verdict
+ * JSON, with `passed` true. Throws an Error with a `kind`: `policy_rejected`
+ * (with `failures`, the rules broken, and `result`, the verdict) for genuine
+ * evidence that broke a rule, else `collateral_unavailable`, `bad_request`,
+ * `platform_not_allowed` or `verification_failed`. Vendor certificates and
+ * collateral are judged at the current clock.
  */
 export async function verifyEnvelope(
   envelopeJson: string,
@@ -57,35 +63,19 @@ export async function verifyEnvelope(
   collateralJson: string,
 ): Promise<string> {
   await initVerifier();
-  const out = await evaluate(envelopeJson, policiesJson, collateralJson);
-  const result = JSON.parse(out) as Record<string, unknown>;
-  if (result.passed === true) return out;
-  const failures = failuresOf(result);
-  throw Object.assign(new Error(`policy rejected: ${failures.join(", ")}`), {
-    kind: "policy_rejected",
-    failures,
-    result,
-  });
+  return verify(envelopeJson, policiesJson, collateralJson);
 }
 
-// This verifier build returns a failed verdict rather than throwing it, so
-// name the broken rules here the way the library does.
-function failuresOf(r: Record<string, unknown>): string[] {
-  const failures = Object.keys(r).filter(
-    (key) =>
-      r[key] === false &&
-      (key.endsWith("_match") || ["crl_ok", "min_tcb_met", "tcb_status_accepted"].includes(key)),
-  );
-  const rtmrs = Array.isArray(r.rtmr_match) ? (r.rtmr_match as unknown[]) : [];
-  rtmrs.forEach((v, i) => v === false && failures.push(`rtmr_match[${i}]`));
-  if (r.debug === true && r.allow_debug !== true) failures.push("debug");
-  if (r.migrate_ma === true) failures.push("migrate_ma");
-  if (typeof r.vmpl === "number" && r.vmpl > (r.max_vmpl as number)) failures.push("vmpl");
-  for (const c of (r.collateral ?? []) as Record<string, unknown>[]) {
-    const fresh = c.current === true || c.stale === true;
-    if (!fresh || (c.version as number) < (c.floor as number)) {
-      failures.push(`collateral ${String(c.name)}`);
-    }
-  }
-  return failures.length > 0 ? failures : ["passed"];
+/**
+ * As {@link verifyEnvelope}, but a verdict that broke a rule is returned with
+ * `passed: false` instead of thrown. For reports only: it is not an
+ * acceptance decision.
+ */
+export async function evaluateEnvelope(
+  envelopeJson: string,
+  policiesJson: string,
+  collateralJson: string,
+): Promise<string> {
+  await initVerifier();
+  return evaluate(envelopeJson, policiesJson, collateralJson);
 }

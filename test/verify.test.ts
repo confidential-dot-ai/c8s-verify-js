@@ -496,6 +496,22 @@ test("verifyEvidence rejects a measurement not in the allowlist", async () => {
   );
 });
 
+test("a policy rejection names the most significant rule and carries every broken one", async () => {
+  const { snpEvidence } = await loadFixtures();
+  await assert.rejects(
+    () =>
+      verifyEvidence(snpEvidence, {
+        measurements: ["ab".repeat(48)],
+        expectedReportData: new Uint8Array(48),
+      }),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "report_data_mismatch" &&
+      (e.details.failures as string[]).join() === "report_data_match,launch_digest_match" &&
+      (e.details.result as { passed: boolean }).passed === false,
+  );
+});
+
 test("verifyEvidence rejects tampered hardware evidence", async () => {
   const { snpEvidence } = await loadFixtures();
   const evidence = JSON.parse(JSON.stringify(snpEvidence));

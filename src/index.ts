@@ -89,7 +89,7 @@ export { verifyPublishedRoutes } from "./routes.js";
 export type { PublishedRoutes, RouteFloor } from "./routes.js";
 export { decodePEM, decodeOnePEM, encodePEM } from "./pem.js";
 export { generateNonce } from "./nonce.js";
-export { initVerifier, collateralNeeded, verifyEnvelope } from "./wasm-loader.js";
+export { initVerifier, collateralNeeded, evaluateEnvelope, verifyEnvelope } from "./wasm-loader.js";
 export type { Evidence, SnpEvidence, AzSnpEvidence, AzTdxEvidence, TdxEvidence } from "./hcl.js";
 
 const WELL_KNOWN = "/.well-known/c8s";

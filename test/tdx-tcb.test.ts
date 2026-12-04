@@ -13,7 +13,9 @@ import { C8sVerifyError } from "../src/errors.js";
 import { generateNonce } from "../src/nonce.js";
 import type { Evidence } from "../src/hcl.js";
 import { buildBundle } from "./helpers.js";
-import { OCT_2026, pinClock, tdxCollateral } from "./collateral.js";
+import { heldCollateral } from "../src/collateral.js";
+import { collateralNeeded, evaluateEnvelope } from "../src/wasm-loader.js";
+import { OCT_2026, pinClock, tdxCollateral, wasmVerify } from "./collateral.js";
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
 
@@ -86,6 +88,34 @@ test("only an UpToDate TCB is accepted unless the policy lists more", async (t) 
   );
   const r = await verifyEvidence(az, { ...opts, tdxTcbStatuses: ["UpToDate", "OutOfDate"] });
   assert.equal(r.tdxTcb?.status, "OutOfDate");
+});
+
+test("the verifier's own default accepts only an UpToDate TCB", async (t) => {
+  pinClock(OCT_2026, t);
+  const { evidence: az } = JSON.parse(
+    await readFile(join(FIX, "az-tdx-evidence.json"), "utf8"),
+  ) as { evidence: Evidence };
+  const collateral = { tdxCollateral: tdxCollateral("00806f050000") };
+  await assert.rejects(wasmVerify("az-tdx", az, {}, collateral), (e: unknown) => {
+    const { kind, failures, result } = e as {
+      kind?: string;
+      failures: string[];
+      result: { passed: boolean; tcb_status: { tcb_status: string } };
+    };
+    return (
+      kind === "policy_rejected" &&
+      failures.join() === "tcb_status_accepted" &&
+      result.passed === false &&
+      result.tcb_status.tcb_status === "OutOfDate"
+    );
+  });
+  // evaluate reports the same verdict as a value, for reports only.
+  const envelope = JSON.stringify({ platform: "az-tdx", evidence: az });
+  const needed = JSON.parse(await collateralNeeded(envelope)) as string[];
+  const held = JSON.stringify(heldCollateral(needed, undefined, collateral.tdxCollateral));
+  const report = JSON.parse(await evaluateEnvelope(envelope, '{"az-tdx":{}}', held));
+  assert.equal(report.passed, false);
+  assert.equal(report.tcb_status_accepted, false);
 });
 
 test("expired collateral fails with collateral_denied", async (t) => {
