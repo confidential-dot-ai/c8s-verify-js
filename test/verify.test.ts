@@ -26,6 +26,7 @@ import {
   TEST_ROUTE_DIGEST,
 } from "./helpers.js";
 import { fixtureCollateral, OCT_2026, pinClock } from "./collateral.js";
+import { collateralNeeded, verifyEnvelope as verifyEnvelopeWasm } from "../src/wasm-loader.js";
 
 import {
   base64ToBytes,
@@ -323,6 +324,38 @@ test("verifies the mesh proof even when recorded evidence disables freshness", a
   assert.ok(result.warnings.some((w) => w.includes("freshness binding not enforced")));
   // The KDF context is the verified transcript even without hardware freshness.
   assert.deepEqual(result.keyAgreementContext, transcript);
+});
+
+// Soft mode keeps the transcript out of the verifier, which would reject on
+// a mismatch; a bare SNP report that binds it must still read as bound.
+test("soft mode on bare SNP reports a report_data that binds the transcript", async () => {
+  const nonce = generateNonce();
+  const { bundle, meshCaPem, transcript } = await buildBundle(nonce);
+  const padded = new Uint8Array(64);
+  padded.set(transcript);
+  const cases = [
+    { name: "bound", reportData: bytesToHex(padded), want: true },
+    { name: "other transcript", reportData: "ab".repeat(64), want: false },
+    { name: "malformed claim", reportData: "zz", want: false },
+  ];
+  for (const c of cases) {
+    const binding: Verifiers = {
+      collateralNeeded,
+      async verify(envelope, policies, collateral) {
+        const out = JSON.parse(await verifyEnvelopeWasm(envelope, policies, collateral));
+        out.claims.report_data = c.reportData;
+        return JSON.stringify(out);
+      },
+    };
+    const r = await verifyAttestationWith(binding, bundle, nonce, policy(meshCaPem));
+    assert.equal(r.reportDataMatch, c.want, c.name);
+    assert.equal(r.identityBound, c.want, c.name);
+    assert.equal(
+      r.warnings.some((w) => w.includes("freshness binding not enforced")),
+      !c.want,
+      c.name,
+    );
+  }
 });
 
 test("rejects key-exchange substitution after the mesh leaf signs", async () => {

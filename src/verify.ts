@@ -394,6 +394,11 @@ export interface AttestationResult {
   ok: true;
   platform: string;
   measurement: string;
+  /**
+   * Whether report_data binds the session transcript. With
+   * `requireFreshness: false` it is compared only on bare `snp`, and is
+   * `null` elsewhere.
+   */
   reportDataMatch: boolean | null;
   /** true only when the identity transcript is hardware-bound (report_data matched). */
   identityBound: boolean;
@@ -1455,11 +1460,12 @@ function verifyMeasurement(result: WasmVerifyResult, allowlist: string[]): strin
 
 function verifyFreshness(
   result: WasmVerifyResult,
+  reportDataMatch: boolean | null,
   expected: Uint8Array,
   requireFreshness: boolean,
   warnings: string[],
 ): void {
-  if (result.report_data_match === true) return;
+  if (reportDataMatch === true) return;
   if (requireFreshness) {
     fail(
       "report_data_mismatch",
@@ -1471,6 +1477,22 @@ function verifyFreshness(
     "freshness binding not enforced (requireFreshness=false): hardware signature and " +
       "measurement are verified, but report_data is not bound to this session transcript",
   );
+}
+
+/**
+ * Whether a verified bare SNP report's report_data is `expected`, zero-padded
+ * as the verifier pads it. Soft mode leaves the comparison out of the
+ * verifier, which would otherwise reject on a mismatch, yet a bound session
+ * should still read as bound.
+ */
+function reportDataBinds(result: WasmVerifyResult, expected: Uint8Array): boolean {
+  const got = result.claims.report_data;
+  if (typeof got !== "string" || !/^[0-9a-f]{128}$/.test(got) || expected.length > 64) {
+    return false;
+  }
+  const padded = new Uint8Array(64);
+  padded.set(expected);
+  return constantTimeEqual(hexToBytes(got), padded);
 }
 
 /**
@@ -1615,7 +1637,11 @@ export async function verifyAttestationWith(
   rtmrsPinned.push(...enforceManualRegisterPins(result, pins.registers));
   if (rtmr3 !== undefined) rtmrsPinned.push(`3:${rtmr3}`);
   if (rtmr3Extends !== undefined) rtmrsPinned.push(`3:${String(rtmrFromClaims(result, 3))}`);
-  verifyFreshness(result, identity.transcript, requireFreshness, warnings);
+  const reportDataMatch =
+    !requireFreshness && wantPlatform === "snp"
+      ? reportDataBinds(result, identity.transcript)
+      : result.report_data_match;
+  verifyFreshness(result, reportDataMatch, identity.transcript, requireFreshness, warnings);
   await verifyMeshIdentityProof(
     identity.proof,
     identity.transcript,
@@ -1674,8 +1700,8 @@ export async function verifyAttestationWith(
     ok: true,
     platform: result.platform,
     measurement,
-    reportDataMatch: result.report_data_match,
-    identityBound: result.report_data_match === true,
+    reportDataMatch,
+    identityBound: reportDataMatch === true,
     ...(tdxTcb !== undefined ? { tdxTcb } : {}),
     keyAgreementContext: identity.transcript,
     keyExchange,
