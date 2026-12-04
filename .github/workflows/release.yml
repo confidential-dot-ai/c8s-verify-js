@@ -6,14 +6,27 @@ name: Release
 #   git tag v1.2.3-rc1   # preview → npm dist-tag `next`, GitHub prerelease
 #   git push origin <tag>
 #
-# The tag must match the version in package.json (and package-lock.json) — the
-# version-guard job fails the release otherwise. Tests run via test.yml, and the
-# published package embeds the exact WASM verifier artifact the tests ran against.
+# Tag only a commit on main that you have reviewed: the tagged commit supplies
+# this workflow and the attestation-rs submodule the WASM verifier is built from.
+# The tag must match the version in package.json (and package-lock.json) and be
+# reachable from main — the version-guard job fails the release otherwise. That
+# check catches mistakes; it is not access control. Tests run via test.yml, and
+# the published package embeds the exact WASM verifier artifact the tests ran
+# against.
 #
-# Publishing needs the `NPM_TOKEN` repository secret: an npm granular access
-# token with read/write on the c8s-verify package. `--provenance` additionally
-# requires this repository to be public and `repository.url` in package.json to
-# point at it.
+# npm publishes through trusted publishing (OIDC), with no registry token. Access
+# control lives in the repository and npm settings, which must be in place:
+#
+# - Actions environment `release`: deployment refs limited to tags `v*`, no
+#   branches; administrator bypass off; no secrets.
+# - Tag rulesets on `refs/tags/v*`: only maintainers may create; nobody may
+#   update or delete.
+# - npm package c8s-verify: trusted publisher for this repository, workflow
+#   `release.yml`, environment `release`; publishing access requires 2FA and
+#   disallows tokens.
+#
+# `--provenance` additionally requires this repository to be public and
+# `repository.url` in package.json to point at it.
 
 on:
   push:
@@ -31,6 +44,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check tag is on main
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::tag '$GITHUB_REF_NAME' ($GITHUB_SHA) is not on main — tag a commit from main"
+            exit 1
+          fi
       - name: Check tag is semver and equals package.json/package-lock.json version
         run: |
           semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
@@ -54,9 +75,11 @@ jobs:
     name: Publish npm package & GitHub release
     needs: [version-guard, test]
     runs-on: ubuntu-latest
+    # The npm trusted publisher is bound to this environment.
+    environment: release
     permissions:
       contents: write # create the GitHub release
-      id-token: write # npm --provenance attestation
+      id-token: write # npm trusted publishing and --provenance attestation
     steps:
       - uses: actions/checkout@v4
       # The WASM verifier built and tested in the test workflow (same run) —
@@ -68,15 +91,22 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: npm
           registry-url: https://registry.npmjs.org
+      - name: Check npm supports trusted publishing (>= 11.5.1)
+        run: |
+          v="$(npm --version)"
+          if ! node -e '
+            const [major, minor, patch] = process.argv[1].split(".").map(Number);
+            process.exit(major > 11 || (major === 11 && (minor > 5 || (minor === 5 && patch >= 1))) ? 0 : 1);
+          ' "$v"; then
+            echo "::error::npm $v is too old for trusted publishing; need >= 11.5.1"
+            exit 1
+          fi
       - run: npm ci
       - run: npm run build
       - name: Pack release tarball
         run: npm pack
       - name: Publish to npm
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           version="${GITHUB_REF_NAME#v}"
           # Pre-releases (any `-` suffix) publish under the `next` dist-tag so
