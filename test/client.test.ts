@@ -326,6 +326,12 @@ test("the c8s verify pins are validated at construction", () => {
     { name: "bad initDataHash", opts: { initDataHash: "00" } },
     { name: "bad sandboxId", opts: { sandboxId: "a/b" } },
     {
+      name: "rtmr3Binding beside another RTMR[3] pin",
+      opts: { expectedRtmr3: TDX_RTMR3, rtmr3Binding: { anchor: "pem" } },
+    },
+    { name: "rtmr3Binding without an anchor", opts: { rtmr3Binding: { extends: [MEASURED] } } },
+    { name: "hostDataBinding off SNP", opts: { hostDataBinding: { anchor: "pem" } } },
+    {
       name: "sandboxId without meshCaPem",
       opts: { meshCaPem: undefined, allowlist: "{}", sandboxId: "abc" },
     },

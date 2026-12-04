@@ -39,6 +39,13 @@ import {
 } from "./tdx-tcb.js";
 import { heldCollateral, validateCollateral, type TdxCollateral } from "./collateral.js";
 import {
+  matchJournal,
+  resolveBinding,
+  type BindingPin,
+  type ResolvedBinding,
+  type Rtmr3Binding,
+} from "./binding.js";
+import {
   judgePolicyHistory,
   replayMeasuredPolicies,
   validateMeasuredPolicies,
@@ -190,6 +197,23 @@ export interface VerifyPolicy {
    * count, so `{ 1, 2, 3 }` is rejected).
    */
   rtmrs?: RtmrPins;
+  /**
+   * RTMR[3] as attestation-go's runtimemeasure convention binds it: the seed
+   * of the launch file `anchor` (or of the file whose SHA-384 is
+   * `anchorDigest`), extended with exactly `extends`, or with a prefix of
+   * the guest's `journal`, which may run ahead of the quote. A mismatch fails
+   * with `rtmr3_denied`; {@link AttestationResult.rtmr3Extends} lists the
+   * workloads proven. TDX platforms only; excludes the other RTMR[3] pins.
+   * RTMR[3] is guest-extendable, so pin the image too (`tdxImage`).
+   */
+  rtmr3Binding?: Rtmr3Binding;
+  /**
+   * HOSTDATA as runtimemeasure binds it: SHA-256 of the launch file `anchor`,
+   * or `anchorDigest` itself. A mismatch fails with `init_data_denied`.
+   * `platform: "snp"` only (the az-snp paravisor owns HOSTDATA); excludes
+   * `initDataHash`, which pins the same field.
+   */
+  hostDataBinding?: BindingPin;
   /**
    * The allowlists the node may have enforced, as `c8s verify --pin-policy`
    * takes them: `sha256:<64 lowercase hex>` digests, or the documents
@@ -428,6 +452,11 @@ export interface AttestationResult {
    */
   rtmrsPinned?: string[];
   /**
+   * The workload digests RTMR[3] proves were measured after the
+   * `rtmr3Binding` anchor's seed, in order; present with that pin.
+   */
+  rtmr3Extends?: string[];
+  /**
    * The measured allowlist policies that replay from the `expectedRtmr3` pin
    * to the quoted RTMR[3], in measurement order. Present only when at least
    * one did; absent means RTMR[3] equals the pin (or no pin was set).
@@ -597,6 +626,8 @@ interface HardwareRequest extends CollateralOptions {
   tcbStatuses?: readonly TdxTcbStatus[];
   /** The SEV-SNP generation the VEK chain must be AMD's for. */
   generation?: string;
+  rtmr3Pin?: ResolvedBinding;
+  hostDataPin?: ResolvedBinding;
 }
 
 /** The attestation-rs params for `req`, keyed by its platform. */
@@ -612,6 +643,7 @@ function policiesFor(req: HardwareRequest): string {
       const { bootloader, tee, snp, microcode, fmc } = req.minTcb;
       params.min_tcb = { bootloader, tee, snp, microcode, ...(fmc !== undefined ? { fmc } : {}) };
     }
+    if (req.hostDataPin !== undefined) params.host_data_binding = req.hostDataPin.params;
   } else {
     if (req.initData !== undefined) params.init_data = bytesToBase64(req.initData);
     if (digests !== undefined) params.mrtd = digests;
@@ -620,6 +652,10 @@ function policiesFor(req: HardwareRequest): string {
       if (pin !== undefined) params[`rtmr${i}`] = [b64(pin)];
     }
     params.accepted_tcb_statuses = req.tcbStatuses;
+    // A journal may run ahead of the quote: its prefix is matched after.
+    if (req.rtmr3Pin !== undefined && req.rtmr3Pin.journal === undefined) {
+      params.rtmr3_binding = req.rtmr3Pin.params;
+    }
   }
   return JSON.stringify({ [req.platform]: params });
 }
@@ -676,6 +712,10 @@ function requested(req: HardwareRequest): string[] {
   if (req.initData !== undefined) fields.push(snp ? "host_data_match" : "init_data_match");
   if (req.measurements.length > 0) fields.push(snp ? "launch_digest_match" : "mrtd_match");
   if (req.minTcb !== undefined) fields.push("min_tcb_met");
+  if (req.hostDataPin !== undefined) fields.push("host_data_binding_match");
+  if (req.rtmr3Pin !== undefined && req.rtmr3Pin.journal === undefined) {
+    fields.push("rtmr3_binding_match");
+  }
   if (!snp) {
     fields.push("tcb_status_accepted");
     for (const i of [1, 2, 3] as const) {
@@ -761,6 +801,13 @@ function rejectWith(
       }),
     );
   }
+  if (has("host_data_binding_match")) {
+    fail(
+      "init_data_denied",
+      "HOSTDATA is not the hostDataBinding pin's: the guest was launched with another anchor",
+      opts({ got: result?.claims.init_data }),
+    );
+  }
   if (has("init_data_match", "host_data_match")) {
     fail(
       "init_data_denied",
@@ -785,7 +832,7 @@ function rejectWith(
       );
     }
   }
-  if (has("rtmr_match[3]")) {
+  if (has("rtmr_match[3]", "rtmr3_binding_match")) {
     fail(
       "rtmr3_denied",
       "RTMR[3] does not match the pinned value: this is a genuine TEE, but not the deployment the pin was taken from",
@@ -892,6 +939,16 @@ export function enforceRtmr3Pin(
   return [];
 }
 
+/** The workloads RTMR[3] proves under an `rtmr3Binding` pin, if one is set. */
+async function bindingExtends(
+  result: WasmVerifyResult,
+  pin: ResolvedBinding | undefined,
+): Promise<string[] | undefined> {
+  if (pin === undefined) return undefined;
+  if (pin.journal === undefined) return pin.params.extends ?? [];
+  return pin.journal.slice(0, await matchJournal(JSON.stringify(result), pin));
+}
+
 interface PreparedIdentity {
   chain: ChainResult;
   proof: MeshIdentityProof;
@@ -987,6 +1044,53 @@ export interface ResolvedPins {
   registers: RegisterPins;
   pinDigests?: string[];
   initDataHash?: Uint8Array;
+  rtmr3Binding?: ResolvedBinding;
+  hostDataBinding?: ResolvedBinding;
+}
+
+/** Validate the binding pins against the platform and the other pins on their fields. */
+function bindingPins(
+  platform: string,
+  o: { rtmr3Binding?: Rtmr3Binding; hostDataBinding?: BindingPin },
+  registers: RegisterPins,
+  initDataHash: Uint8Array | undefined,
+): Pick<ResolvedPins, "rtmr3Binding" | "hostDataBinding"> {
+  const out: Pick<ResolvedPins, "rtmr3Binding" | "hostDataBinding"> = {};
+  if (o.rtmr3Binding !== undefined) {
+    if (!isTdxPlatform(platform)) {
+      fail(
+        "invalid_request",
+        `rtmr3Binding requires a TDX platform (${TDX_PLATFORM_LIST}; got ${JSON.stringify(platform)})`,
+      );
+    }
+    if (registers.rtmr3 !== undefined) {
+      fail(
+        "invalid_request",
+        "rtmr3Binding excludes expectedRtmr3, operatorPublicKeyPem and rtmrs[3]: they pin the same register",
+      );
+    }
+    out.rtmr3Binding = resolveBinding("rtmr3Binding", o.rtmr3Binding, 48);
+  }
+  if (o.hostDataBinding !== undefined) {
+    if (platform !== "snp") {
+      fail(
+        "invalid_request",
+        `hostDataBinding requires platform "snp" (got ${JSON.stringify(platform)}): the az-snp paravisor owns HOSTDATA, and TDX has none`,
+      );
+    }
+    if (initDataHash !== undefined) {
+      fail("invalid_request", "hostDataBinding excludes initDataHash: both pin HOSTDATA");
+    }
+    const pin = resolveBinding("hostDataBinding", o.hostDataBinding, 32);
+    if (pin.journal !== undefined || pin.params.extends !== undefined) {
+      fail(
+        "invalid_request",
+        "hostDataBinding takes no extends or journal: HOSTDATA is fixed at launch",
+      );
+    }
+    out.hostDataBinding = pin;
+  }
+  return out;
 }
 
 /**
@@ -1115,7 +1219,12 @@ export function validatePins(policy: VerifyPolicy): ResolvedPins {
         "and only a pinned CA authenticates that signature",
     );
   }
-  return { registers, pinDigests, initDataHash };
+  return {
+    registers,
+    pinDigests,
+    initDataHash,
+    ...bindingPins(policy.platform ?? "snp", policy, registers, initDataHash),
+  };
 }
 
 /** Decode a 96-hex-char RTMR[3] pin. Callers validate the shape first. */
@@ -1471,7 +1580,10 @@ export async function verifyAttestationWith(
       3: measured.length === 0 ? rtmr3 : undefined,
     },
     tcbStatuses: acceptedTcb,
+    rtmr3Pin: pins.rtmr3Binding,
+    hostDataPin: pins.hostDataBinding,
   });
+  const rtmr3Extends = await bindingExtends(result, pins.rtmr3Binding);
   const measuredPolicies =
     rtmr3 === undefined ? [] : enforceRtmr3Pin(result, decodeRtmr3(rtmr3), measured);
   const tdxTcb =
@@ -1483,6 +1595,7 @@ export async function verifyAttestationWith(
   }
   rtmrsPinned.push(...enforceManualRegisterPins(result, pins.registers));
   if (rtmr3 !== undefined) rtmrsPinned.push(`3:${rtmr3}`);
+  if (rtmr3Extends !== undefined) rtmrsPinned.push(`3:${String(rtmrFromClaims(result, 3))}`);
   verifyFreshness(result, identity.transcript, requireFreshness, warnings);
   await verifyMeshIdentityProof(
     identity.proof,
@@ -1555,6 +1668,7 @@ export async function verifyAttestationWith(
     workload,
     trustClass: policy.meshCaPem !== undefined ? "specific-cluster" : "deployment-class",
     ...(rtmrsPinned.length > 0 ? { rtmrsPinned } : {}),
+    ...(rtmr3Extends !== undefined ? { rtmr3Extends } : {}),
     ...(measuredPolicies.length > 0 ? { measuredPolicies } : {}),
     ...verdictOf(notProven),
     ...(sandboxId !== undefined ? { sandboxId } : {}),
@@ -1635,6 +1749,10 @@ export interface VerifyEvidenceOptions {
   operatorPublicKeyPem?: string;
   /** Registers pinned by index; see {@link VerifyPolicy.rtmrs}. */
   rtmrs?: RtmrPins;
+  /** RTMR[3] binding pin; see {@link VerifyPolicy.rtmr3Binding}. */
+  rtmr3Binding?: Rtmr3Binding;
+  /** HOSTDATA binding pin; see {@link VerifyPolicy.hostDataBinding}. */
+  hostDataBinding?: BindingPin;
   /**
    * The allowlists the node may have enforced, as digests or documents; see
    * {@link VerifyPolicy.pinPolicies}. Requires an RTMR[3] pin. Bare evidence
@@ -1683,6 +1801,8 @@ export interface EvidenceResult {
   claims: WasmClaims;
   /** Register pins this verdict compared exactly; see {@link AttestationResult.rtmrsPinned}. */
   rtmrsPinned?: string[];
+  /** Workloads RTMR[3] proves; see {@link AttestationResult.rtmr3Extends}. */
+  rtmr3Extends?: string[];
   /** Replayed measured policies; see {@link AttestationResult.measuredPolicies}. */
   measuredPolicies?: string[];
   /** See {@link AttestationResult.verdict}. */
@@ -1737,6 +1857,7 @@ export async function verifyEvidenceWith(
     wantRtmr3 !== undefined && opts.tdxImage !== undefined,
   );
   const initDataHash = parseInitDataHash(opts.initDataHash);
+  const bindings = bindingPins(wantPlatform, opts, registers, initDataHash);
   if (opts.nonceBound !== undefined && typeof opts.nonceBound !== "boolean") {
     fail("invalid_request", "nonceBound must be a boolean when set");
   }
@@ -1772,7 +1893,10 @@ export async function verifyEvidenceWith(
       3: measured.length === 0 ? registers.rtmr3 : undefined,
     },
     tcbStatuses: acceptedTcb,
+    rtmr3Pin: bindings.rtmr3Binding,
+    hostDataPin: bindings.hostDataBinding,
   });
+  const rtmr3Extends = await bindingExtends(result, bindings.rtmr3Binding);
   const tdxTcb =
     acceptedTcb === undefined ? undefined : enforceTdxTcb(result.tcb_status, acceptedTcb);
   const measuredPolicies =
@@ -1795,6 +1919,7 @@ export async function verifyEvidenceWith(
   if (registers.rtmr3 !== undefined) {
     rtmrsPinned.push(`3:${registers.rtmr3}`);
   }
+  if (rtmr3Extends !== undefined) rtmrsPinned.push(`3:${String(rtmrFromClaims(result, 3))}`);
   if (isTdxPlatform(wantPlatform) && allow.length > 0 && !imageComplete(opts.tdxImage, registers)) {
     warnings.push(
       "TDX measurement policy is not platform-complete: only MRTD (and optionally RTMR[3]) " +
@@ -1837,6 +1962,7 @@ export async function verifyEvidenceWith(
     ...(tdxTcb !== undefined ? { tdxTcb } : {}),
     claims: result.claims,
     ...(rtmrsPinned.length > 0 ? { rtmrsPinned } : {}),
+    ...(rtmr3Extends !== undefined ? { rtmr3Extends } : {}),
     ...(measuredPolicies.length > 0 ? { measuredPolicies } : {}),
     ...verdictOf(notProven),
     warnings,

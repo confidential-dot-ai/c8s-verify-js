@@ -27,7 +27,16 @@ const OCT = join(DATA, "collateral", "2026-10-14");
 /** Every piece under collateral/2026-10-14 is current then. */
 export const OCT_2026 = new Date("2026-10-20T00:00:00Z");
 
-/** The Intel collateral recorded with test/fixtures/published is current then. */
+/**
+ * The shared TDX RTMR[3] hardware vector, captured 2026-12-04T09:15:19Z with
+ * its Intel collateral.
+ */
+export const HW_DIR = join(DATA, "tdx-rtmr3-hw");
+
+/**
+ * The Intel collateral recorded with the hardware vector and with
+ * test/fixtures/published is current then.
+ */
 export const DEC_2026 = new Date("2026-12-04T10:00:00Z");
 
 let filePin: Date | undefined;

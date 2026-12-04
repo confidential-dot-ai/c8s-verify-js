@@ -539,4 +539,9 @@ test("taImages refuses the pins it derives", () => {
     (e: unknown) =>
       e instanceof C8sVerifyError && e.message.includes("meshCaPem cannot be combined"),
   );
+  assert.throws(
+    () => new C8sClient({ baseUrl: PREFIX, taImages: "{}", rtmr3Binding: { anchor: "pem" } }),
+    (e: unknown) =>
+      e instanceof C8sVerifyError && e.message.includes("rtmr3Binding cannot be combined"),
+  );
 });

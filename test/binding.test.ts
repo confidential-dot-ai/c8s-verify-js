@@ -1,0 +1,263 @@
+// Runtime-measurement binding pins (rtmr3Binding, hostDataBinding) and their
+// helpers, against the shared TDX RTMR[3] hardware vector: a quote whose
+// RTMR[3] is the anchor's seed extended with four workload digests, and the
+// guest's five-entry journal, which ran one entry ahead of the quote.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { verifyEvidence, type VerifyEvidenceOptions } from "../src/verify.js";
+import { C8sVerifyError } from "../src/errors.js";
+import {
+  canonicalDigest,
+  hostData,
+  launchFileDigest,
+  MAX_EXTENDS,
+  parseJournal,
+  rtmr3Expected,
+} from "../src/binding.js";
+import { operatorSeed } from "../src/pins.js";
+import { extendRegister } from "../src/rtmr3.js";
+import { bytesToHex, hexToBytes } from "../src/base64.js";
+import { rtmr3_event, rtmr3_extend, rtmr3_seed } from "../src/wasm/attestation_wasm.js";
+import { initVerifier } from "../src/wasm-loader.js";
+import type { Evidence } from "../src/hcl.js";
+import {
+  DEC_2026,
+  HW_DIR,
+  OCT_2026,
+  pinClock,
+  recordedTdxCollateral,
+  snpCrl,
+} from "./collateral.js";
+
+pinClock(DEC_2026);
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const read = (f: string) => readFileSync(join(HW_DIR, f));
+const manifest = JSON.parse(read("manifest.json").toString()) as {
+  expected_rtmr3_hex: string;
+  seed_hex: string;
+  anchor_sha384_hex: string;
+  digests: string[];
+  journal_digests: string[];
+  expected_match_binding_prefix: number;
+};
+const ANCHOR = read("anchor.pem").toString();
+const JOURNAL = read("journal.txt").toString();
+const EVIDENCE = (JSON.parse(read("evidence.json").toString()) as { evidence: Evidence }).evidence;
+const BASE: VerifyEvidenceOptions = {
+  platform: "tdx",
+  tdxCollateral: recordedTdxCollateral(join(HW_DIR, "collateral", "rs-cache", "attestation")),
+  expectedReportData: new Uint8Array(read("nonce.bin")),
+};
+
+function code(c: string, failure?: string) {
+  return (e: unknown) =>
+    e instanceof C8sVerifyError &&
+    e.code === c &&
+    (failure === undefined || (e.details.failures as string[]).includes(failure));
+}
+
+test("the hardware vector verifies offline at its capture time", async () => {
+  const r = await verifyEvidence(EVIDENCE, BASE);
+  assert.equal(r.reportDataMatch, true);
+  assert.equal(r.tdxTcb?.status, "UpToDate");
+  assert.equal(r.tdxTcb?.fmspc, "70a06d070000");
+  const pd = r.claims.platform_data as Record<string, string>;
+  assert.equal(pd.rtmr_3, manifest.expected_rtmr3_hex);
+});
+
+test("the hardware vector's collateral expires: the clock pin is what keeps it current", async (t) => {
+  pinClock(new Date("2027-12-04T10:00:00Z"), t);
+  await assert.rejects(verifyEvidence(EVIDENCE, BASE), code("collateral_denied"));
+});
+
+test("an RTMR[3] binding pin holds for the anchor and the quoted digests", async () => {
+  const cases: { name: string; pin: VerifyEvidenceOptions["rtmr3Binding"]; want: string[] }[] = [
+    {
+      name: "anchor, exact extends",
+      pin: { anchor: ANCHOR, extends: manifest.digests },
+      want: manifest.digests,
+    },
+    {
+      name: "anchor bytes, exact extends",
+      pin: { anchor: new Uint8Array(read("anchor.pem")), extends: manifest.digests },
+      want: manifest.digests,
+    },
+    {
+      name: "anchor digest, exact extends",
+      pin: { anchorDigest: manifest.anchor_sha384_hex, extends: manifest.digests },
+      want: manifest.digests,
+    },
+    {
+      name: "journal ahead of the quote",
+      pin: { anchor: ANCHOR, journal: manifest.journal_digests },
+      want: manifest.journal_digests.slice(0, manifest.expected_match_binding_prefix),
+    },
+    {
+      name: "anchor digest, journal",
+      pin: { anchorDigest: manifest.anchor_sha384_hex, journal: manifest.journal_digests },
+      want: manifest.digests,
+    },
+  ];
+  for (const c of cases) {
+    const r = await verifyEvidence(EVIDENCE, { ...BASE, rtmr3Binding: c.pin });
+    assert.deepEqual(r.rtmr3Extends, c.want, c.name);
+    assert.deepEqual(r.rtmrsPinned, [`3:${manifest.expected_rtmr3_hex}`], c.name);
+  }
+});
+
+test("an RTMR[3] binding pin the quote does not hold fails with rtmr3_denied", async () => {
+  const other = "-----BEGIN PUBLIC KEY-----\nnot the anchor\n-----END PUBLIC KEY-----\n";
+  const cases: { name: string; pin: VerifyEvidenceOptions["rtmr3Binding"]; failure?: string }[] = [
+    {
+      name: "the journal as the exact list",
+      pin: { anchor: ANCHOR, extends: manifest.journal_digests },
+      failure: "rtmr3_binding_match",
+    },
+    {
+      name: "one digest short",
+      pin: { anchor: ANCHOR, extends: manifest.digests.slice(0, 3) },
+      failure: "rtmr3_binding_match",
+    },
+    {
+      name: "wrong anchor",
+      pin: { anchor: other, extends: manifest.digests },
+      failure: "rtmr3_binding_match",
+    },
+    { name: "wrong anchor, journal", pin: { anchor: other, journal: manifest.journal_digests } },
+    {
+      name: "journal out of order",
+      pin: { anchor: ANCHOR, journal: [...manifest.digests].reverse() },
+    },
+  ];
+  for (const c of cases) {
+    await assert.rejects(
+      verifyEvidence(EVIDENCE, { ...BASE, rtmr3Binding: c.pin }),
+      code("rtmr3_denied", c.failure),
+      c.name,
+    );
+  }
+});
+
+test("binding pins the verifier could not enforce are refused upfront", async () => {
+  const pin = { anchor: ANCHOR, extends: manifest.digests };
+  const cases: { name: string; opts: VerifyEvidenceOptions }[] = [
+    { name: "rtmr3Binding on SNP", opts: { platform: "snp", rtmr3Binding: pin } },
+    {
+      name: "rtmr3Binding and expectedRtmr3",
+      opts: { ...BASE, rtmr3Binding: pin, expectedRtmr3: manifest.seed_hex },
+    },
+    {
+      name: "anchor and anchorDigest",
+      opts: { ...BASE, rtmr3Binding: { ...pin, anchorDigest: manifest.anchor_sha384_hex } },
+    },
+    { name: "no anchor", opts: { ...BASE, rtmr3Binding: { extends: manifest.digests } } },
+    { name: "empty anchor", opts: { ...BASE, rtmr3Binding: { anchor: "" } } },
+    {
+      name: "SHA-256 anchor digest on TDX",
+      opts: { ...BASE, rtmr3Binding: { anchorDigest: "ab".repeat(32) } },
+    },
+    {
+      name: "non-canonical extend",
+      opts: {
+        ...BASE,
+        rtmr3Binding: { anchor: ANCHOR, extends: [manifest.digests[0].toUpperCase()] },
+      },
+    },
+    {
+      name: "extends and journal",
+      opts: { ...BASE, rtmr3Binding: { ...pin, journal: manifest.journal_digests } },
+    },
+    {
+      name: "too many extends",
+      opts: {
+        ...BASE,
+        rtmr3Binding: { anchor: ANCHOR, journal: Array(MAX_EXTENDS + 1).fill(manifest.digests[0]) },
+      },
+    },
+    { name: "hostDataBinding on TDX", opts: { ...BASE, hostDataBinding: { anchor: ANCHOR } } },
+    {
+      name: "hostDataBinding on az-snp",
+      opts: { platform: "az-snp", hostDataBinding: { anchor: ANCHOR } },
+    },
+    {
+      name: "hostDataBinding and initDataHash",
+      opts: { platform: "snp", hostDataBinding: { anchor: ANCHOR }, initDataHash: "00".repeat(32) },
+    },
+    {
+      name: "hostDataBinding with extends",
+      opts: {
+        platform: "snp",
+        hostDataBinding: {
+          anchor: ANCHOR,
+          extends: manifest.digests,
+        } as VerifyEvidenceOptions["hostDataBinding"],
+      },
+    },
+  ];
+  for (const c of cases) {
+    await assert.rejects(verifyEvidence(EVIDENCE, c.opts), code("invalid_request"), c.name);
+  }
+});
+
+test("a HOSTDATA binding pin the report does not commit fails with init_data_denied", async (t) => {
+  pinClock(OCT_2026, t);
+  const genoa = JSON.parse(
+    readFileSync(join(ROOT, "demo", "fixtures", "snp-evidence-genoa.json"), "utf8"),
+  ) as { evidence: Evidence };
+  for (const hostDataBinding of [{ anchor: ANCHOR }, { anchorDigest: "ab".repeat(32) }]) {
+    await assert.rejects(
+      verifyEvidence(genoa.evidence, { platform: "snp", snpCrl: snpCrl("genoa"), hostDataBinding }),
+      code("init_data_denied", "host_data_binding_match"),
+      JSON.stringify(hostDataBinding),
+    );
+  }
+});
+
+test("the binding helpers reproduce the hardware vector", async () => {
+  const journal = await parseJournal(JOURNAL);
+  assert.deepEqual(journal.digests, manifest.journal_digests);
+  assert.deepEqual(journal.skipped, []);
+  assert.equal(await rtmr3Expected(ANCHOR, manifest.digests), manifest.expected_rtmr3_hex);
+  assert.equal(await rtmr3Expected(ANCHOR, []), manifest.seed_hex);
+  assert.equal(await launchFileDigest("tdx", ANCHOR), manifest.anchor_sha384_hex);
+  const sha256 = createHash("sha256").update(ANCHOR).digest("hex");
+  assert.equal(await launchFileDigest("snp", ANCHOR), sha256);
+  assert.equal(await hostData(ANCHOR), sha256);
+});
+
+test("the binding helpers refuse malformed input", async () => {
+  const digest = manifest.digests[0];
+  assert.equal(await canonicalDigest(`registry.example/app@${digest}`), digest);
+  for (const bad of ["registry.example/app:latest", digest.toUpperCase(), "sha512:00"]) {
+    await assert.rejects(canonicalDigest(bad), code("invalid_request"), bad);
+  }
+  await assert.rejects(rtmr3Expected(ANCHOR, ["not a digest"]), code("invalid_request"));
+  await assert.rejects(launchFileDigest("sev", ANCHOR), code("invalid_request"));
+  const partial = await parseJournal(`${JOURNAL}sha256:0123`);
+  assert.deepEqual(partial.digests, manifest.journal_digests);
+  assert.deepEqual(partial.skipped, ["sha256:0123"]);
+});
+
+// The client's synchronous RTMR[3] arithmetic must stay byte for byte the
+// verifier's.
+test("operatorSeed and extendRegister match the verifier's RTMR[3] primitives", async () => {
+  await initVerifier();
+  const anchorB64 = Buffer.from(ANCHOR).toString("base64");
+  assert.equal(operatorSeed(ANCHOR), rtmr3_seed(anchorB64));
+  assert.equal(operatorSeed(ANCHOR), manifest.seed_hex);
+  let reg = hexToBytes(manifest.seed_hex);
+  let wasm = manifest.seed_hex;
+  for (const d of manifest.digests) {
+    reg = extendRegister(reg, d);
+    wasm = rtmr3_extend(wasm, rtmr3_event(d));
+    assert.equal(bytesToHex(reg), wasm, d);
+  }
+  assert.equal(wasm, manifest.expected_rtmr3_hex);
+});

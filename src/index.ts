@@ -34,6 +34,7 @@ import { bytesToBase64Url, bytesToUtf8, utf8ToBytes } from "./base64.js";
 import { C8sVerifyError, fail } from "./errors.js";
 import type { TdxImage } from "./manifest.js";
 import type { RtmrPins } from "./pins.js";
+import type { BindingPin, Rtmr3Binding } from "./binding.js";
 import type { TdxCollateral } from "./collateral.js";
 import type { TdxTcbStatus } from "./tdx-tcb.js";
 import { parseImages, publishedPolicy, type ImagePin, type PublishedCache } from "./published.js";
@@ -65,6 +66,15 @@ export type {
   Verdict,
 } from "./verify.js";
 export { operatorSeed } from "./pins.js";
+export {
+  canonicalDigest,
+  hostData,
+  launchFileDigest,
+  parseJournal,
+  rtmr3Expected,
+  MAX_EXTENDS,
+} from "./binding.js";
+export type { BindingPin, Rtmr3Binding } from "./binding.js";
 export type { RtmrPins } from "./pins.js";
 // The matched-workload stamp: parse the mesh leaf's .1.5 extension and the
 // allowlist document it pins. verifyAttestation applies these automatically
@@ -156,6 +166,10 @@ export interface C8sClientOptions {
   operatorPublicKeyPem?: string;
   /** TDX registers pinned by index (1, 2, 3). See `VerifyPolicy.rtmrs`. */
   rtmrs?: RtmrPins;
+  /** RTMR[3] as runtimemeasure binds it. See `VerifyPolicy.rtmr3Binding`. */
+  rtmr3Binding?: Rtmr3Binding;
+  /** HOSTDATA as runtimemeasure binds it; `platform: "snp"` only. See `VerifyPolicy.hostDataBinding`. */
+  hostDataBinding?: BindingPin;
   /**
    * The allowlists the node may have enforced, as `sha256:<hex>` digests or
    * the documents themselves. Requires an RTMR[3] pin. See
@@ -259,6 +273,7 @@ const DERIVED = [
   "expectedRtmr3",
   "operatorPublicKeyPem",
   "rtmrs",
+  "rtmr3Binding",
   "pinPolicies",
   "routeDigests",
   "routeOperatorKeys",
@@ -396,6 +411,8 @@ export class C8sClient {
       expectedRtmr3: opts.expectedRtmr3,
       operatorPublicKeyPem: opts.operatorPublicKeyPem,
       rtmrs: opts.rtmrs,
+      rtmr3Binding: opts.rtmr3Binding,
+      hostDataBinding: opts.hostDataBinding,
       pinPolicies: opts.pinPolicies,
       initDataHash: opts.initDataHash,
       sandboxId: opts.sandboxId,
