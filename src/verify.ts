@@ -1178,20 +1178,7 @@ function validatePolicy(policy: VerifyPolicy): ResolvedPins {
       );
     }
   }
-  if (policy.generation !== undefined) {
-    // Same rule as the register pins: a pin the verifier would silently drop
-    // is worse than no pin.
-    const platform = policy.platform ?? "snp";
-    if (typeof policy.generation !== "string" || policy.generation === "") {
-      fail("invalid_request", 'generation must be "milan", "genoa" or "turin" when set');
-    }
-    if (platform !== "snp") {
-      fail(
-        "invalid_request",
-        `generation requires platform "snp" (got ${JSON.stringify(platform)}): az-snp detects it from the report CPUID and TDX has no generation, so the pin could not be enforced`,
-      );
-    }
-  }
+  validateGeneration(policy.platform ?? "snp", policy.generation);
   const pins = validatePins(policy);
   if (policy.tdxImage !== undefined) {
     // Same platform rule as expectedRtmr3: a pin the verifier would silently
@@ -1214,6 +1201,25 @@ function validatePolicy(policy: VerifyPolicy): ResolvedPins {
   }
   validateCollateralPolicy(policy.platform ?? "snp", policy);
   return pins;
+}
+
+const GENERATIONS = ["milan", "genoa", "turin"];
+
+/**
+ * Validate a SEV-SNP generation pin. Same rule as the register pins: a pin the
+ * verifier would silently drop is worse than no pin.
+ */
+function validateGeneration(platform: string, generation: unknown): void {
+  if (generation === undefined) return;
+  if (typeof generation !== "string" || !GENERATIONS.includes(generation.toLowerCase())) {
+    fail("invalid_request", 'generation must be "milan", "genoa" or "turin" when set');
+  }
+  if (platform !== "snp") {
+    fail(
+      "invalid_request",
+      `generation requires platform "snp" (got ${JSON.stringify(platform)}): az-snp detects it from the report CPUID and TDX has no generation, so the pin could not be enforced`,
+    );
+  }
 }
 
 /** Validate and resolve the pins that mirror `c8s verify`; shared with the client constructor. */
@@ -1860,9 +1866,7 @@ export async function verifyEvidenceWith(
   const warnings: string[] = [];
   const wantPlatform = opts.platform ?? "snp";
   validatePlatform(wantPlatform);
-  if (opts.generation !== undefined && wantPlatform !== "snp") {
-    fail("invalid_request", 'generation requires platform "snp"');
-  }
+  validateGeneration(wantPlatform, opts.generation);
   const registers = registerPins(wantPlatform, opts);
   const wantRtmr3 = registers.rtmr3 === undefined ? undefined : decodeRtmr3(registers.rtmr3);
   const pinDigests = policyPinDigests(

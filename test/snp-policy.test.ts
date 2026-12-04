@@ -173,6 +173,21 @@ test("a pinned generation must be the one the VEK chains to", async () => {
   );
 });
 
+test("a generation pin that names no SEV-SNP generation is refused upfront", async () => {
+  const evidence = await genoaEvidence();
+  for (const generation of [42, "genao", ""]) {
+    await assert.rejects(
+      verifyEvidence(evidence, {
+        platform: "snp",
+        snpCrl: snpCrl("genoa"),
+        generation: generation as string,
+      }),
+      code("invalid_request"),
+      JSON.stringify(generation),
+    );
+  }
+});
+
 // --- the WASM verifier on bare SNP ---
 
 test("the WASM verifier enforces the minimum-TCB floor on bare SNP", async () => {

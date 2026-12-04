@@ -1085,6 +1085,14 @@ test("a generation pin on a platform that has no generation is refused", async (
       `platform ${platform} must refuse the generation pin`,
     );
   }
+  for (const generation of [42, "genao"]) {
+    await assert.rejects(
+      () =>
+        verifyAttestation(bundle, nonce, policy(meshCaPem, { generation: generation as string })),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+      `generation ${JSON.stringify(generation)} must be refused`,
+    );
+  }
 });
 
 // SNP is unaffected by the completeness rule (its launch measurement already
