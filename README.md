@@ -70,6 +70,8 @@ The two anchors answer that differently, and the result reports which one you go
   an admitted workload" — it cannot distinguish your cluster from a genuine
   clone booted from the same measured images and policy, which is why the
   verdict is named what it is. Pinning both anchors is strictly stronger.
+  The derived CA is only as good as the freshness binding, so this anchor
+  alone refuses `requireFreshness: false`.
 
 On Intel TDX there is a second, better one: **RTMR[3]**, pinned via
 `expectedRtmr3`. It is a runtime measurement register, extended after launch —
