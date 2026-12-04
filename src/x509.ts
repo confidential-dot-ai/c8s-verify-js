@@ -253,7 +253,7 @@ function parseExtensions(der: Uint8Array, trailing: DERNode[]): Map<string, Uint
  * @param der DER signature
  * @param size curve component size in bytes
  */
-function ecdsaDerToRaw(der: Uint8Array, size: number): Uint8Array {
+export function ecdsaDerToRaw(der: Uint8Array, size: number): Uint8Array {
   const seq = readTLV(der, 0);
   if (seq.tag !== TAG.SEQUENCE || seq.end !== der.length) {
     throw new C8sVerifyError("invalid_cert", "malformed ECDSA signature");
@@ -332,7 +332,7 @@ export async function fingerprintSHA256(cert: Certificate | Uint8Array): Promise
  * pathLenConstraint INTEGER) says exactly that, and DER damage in an extension
  * this decision rests on must never resolve in the presenter's favour.
  */
-function assertsCA(cert: Certificate): boolean {
+export function assertsCA(cert: Certificate): boolean {
   const value = cert.extensions.get(OID.BASIC_CONSTRAINTS);
   if (value === undefined) return false;
   try {

@@ -41,8 +41,16 @@ export interface RegisterPins {
  * over the PEM bytes verbatim.
  */
 export function operatorSeed(pem: string): string {
+  return launchSeed(sha384(utf8ToBytes(pem)));
+}
+
+/**
+ * The bare RTMR[3] seed of a guest bound to a launch digest:
+ * SHA-384(0x00*48 ‖ digest), attestation-go's runtimemeasure binding.
+ */
+export function launchSeed(digest: Uint8Array): string {
   const buf = new Uint8Array(96);
-  buf.set(sha384(utf8ToBytes(pem)), 48);
+  buf.set(digest, 48);
   return bytesToHex(sha384(buf));
 }
 

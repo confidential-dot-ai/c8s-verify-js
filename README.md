@@ -238,7 +238,9 @@ applies later routes the session's later requests without new evidence, so
 call `client.connect()` again when you need a fresh bound.
 
 **Operator-signed routes.** To accept any manifest an operator signed instead
-of pinning digests, pass `routeOperatorKeys`: a PEM bundle of the operator
+of pinning digests, pass `routeOperatorKeys` (with `taImages`, the chain's
+routes entry does this instead; see
+[Verifying from what the router publishes](#verifying-from-what-the-router-publishes)): a PEM bundle of the operator
 public keys (ECDSA P-256, P-384 or P-521; a key WebCrypto refuses fails every
 `connect`, before the handshake). It excludes `routeDigests`. The router must
 publish its manifest (Helm `router.routePublication.enabled`), and a browser
@@ -336,6 +338,58 @@ const r = await verifyEvidence(evidence /* { attestation_report, cert_chain:{ vc
 });
 console.log(r.measurement, r.reportDataMatch, r.claims);
 ```
+
+## Verifying from what the router publishes
+
+A C8s router (from confidential-kubernetes #2081) publishes its Trust Authority's chain at
+`/.well-known/c8s/log` and the Trust Authority's evidence over the mesh CA
+key at `/.well-known/c8s/ca-evidence`. With `taImages`, the Trust Authority
+images you accept, and `operatorKeys`, your operator's public keys, the
+client derives every other pin from them, as `c8s verify --ta-images
+--operator-keys` does:
+
+```js
+const client = new C8sClient({
+  baseUrl: "https://lb.example.com",
+  taImages: taImagesJson, // a TDX measurements document naming the Trust Authority images
+  operatorKeys: operatorKeysPem, // required: the keys your operator signs the chain with
+});
+const session = await client.connect();
+```
+
+The operator key is what makes it your cluster. The Trust Authority image is
+public, so anyone can run a genuine one under a genesis of their own. The
+chain's genesis must be signed by one of `operatorKeys`, and a genesis that
+only lists your key, signed by another, is refused.
+
+Each `connect` reads the chain from its genesis and checks its signatures and
+links. It requires the evidence to name the chain's cluster and genesis and a
+head the chain holds, to carry exactly one CA certificate, of the genesis mesh
+CA key, to be at most 30 minutes old, and to verify against an
+accepted Trust Authority build whose MRTD, RTMR[1] and RTMR[2] match an
+image of `taImages` (and its launch file, where `taImages` pins one), with
+RTMR[3] its launch file. It then runs the router
+check with that one CA certificate as `meshCaPem`, the chain's node image as `tdxImage`
+and its launch binding as the RTMR[3] seed, the chain's allowlist and route
+digest, and the Trust Authority's seed allowlist plus every allowlist of the
+chain as `pinPolicies`. The chain's routes entry is operator-signed, so it
+authenticates the route manifest: `routeOperatorKeys` is not needed and, like
+every option `taImages` derives, is refused beside it. Any failure in the chain
+or the evidence throws `published_denied`.
+
+The client keeps the verified chain and evidence. Each `connect` reads only
+the entries after the kept head, and fails, keeping the old chain, on a page
+that does not extend it. It verifies the evidence again once it is 20
+minutes old, and never uses it past 30 minutes, judged on the local clock.
+When the router binds a route digest other than the chain's, `connect` reads
+the new entries once and checks the same evidence again.
+
+Limits: TDX only; the chain must pin exactly one node image; allowlist digests
+are taken over the bytes as published, which match c8s's canonical digests
+when the bytes are canonical, as `c8s ta` writes them. The Trust Authority's
+quote takes the client's `tdxCollateral`, `tdxTcbStatuses`, `requireCollateral`
+and `at`, so the collateral must cover the Trust Authority's platform too. A browser needs the router's TLS
+certificate to be publicly trusted and CORS on `/.well-known/c8s/`.
 
 ## Judging the node's policy history
 

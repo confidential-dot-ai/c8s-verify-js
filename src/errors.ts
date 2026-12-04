@@ -98,6 +98,9 @@ export type C8sErrorCode =
   // sandboxId is set but the chain-verified mesh leaf names another pod
   // sandbox, names none, or carries a malformed sandbox-ID extension.
   | "sandbox_denied"
+  // taImages: the chain or the Trust Authority's mesh CA evidence the router
+  // publishes could not be read, does not verify, or pins no router check.
+  | "published_denied"
   | "unsupported";
 
 export interface C8sErrorOptions {
