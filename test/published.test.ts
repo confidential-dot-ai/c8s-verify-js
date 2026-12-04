@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
-import { C8sClient } from "../src/index.js";
+import { C8sClient, type C8sClientOptions, type TdxCollateral } from "../src/index.js";
 import { C8sVerifyError } from "../src/errors.js";
 import { base64UrlToBytes } from "../src/base64.js";
 import { parseImages, publishedPolicy, type PublishedCache } from "../src/published.js";
@@ -421,6 +421,70 @@ test("connect reads the routes entry the router applied after the chain was read
     "/log?from=3",
     "/log?from=4",
   ]);
+});
+
+test("taCollateral judges the Trust Authority's quote, apart from the router's", async (t) => {
+  pinClock(OCT_2026, t);
+  const c = await syntheticCluster();
+  c.add("nodes", { nodes: c.image({ launch_file_digest: NODE_LAUNCH }) });
+  c.routes("m1");
+  const client = (taCollateral: C8sClientOptions["taCollateral"]) =>
+    injectVerifiers(
+      new C8sClient({
+        baseUrl: "https://router.test",
+        taImages: c.image({}),
+        operatorKeys: c.operatorPem,
+        fetch: c.fetch,
+        ...SYNTHETIC,
+        taCollateral,
+      }),
+      c.verifiers,
+    );
+  const session = await client({ tdxCollateral: SYNTHETIC.tdxCollateral }).connect();
+  assert.equal(session.attestation.verdict, "verified");
+  await assert.rejects(
+    client({ tdxTcbStatuses: ["OutOfDate"] }).connect(),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "published_denied" &&
+      (e.cause as C8sVerifyError).code === "tcb_denied",
+  );
+});
+
+test("taCollateral requires taImages and well-formed collateral", async () => {
+  const taImages = await read("ta-images.json");
+  const operatorKeys = await read("operator-keys.pem");
+  const cases: { name: string; opts: C8sClientOptions }[] = [
+    {
+      name: "without taImages",
+      opts: { baseUrl: PREFIX, meshCaPem: "pem", taCollateral: { tdxTcbStatuses: ["UpToDate"] } },
+    },
+    {
+      name: "Revoked accepted",
+      opts: {
+        baseUrl: PREFIX,
+        taImages,
+        operatorKeys,
+        taCollateral: { tdxTcbStatuses: ["Revoked"] },
+      },
+    },
+    {
+      name: "empty collateral",
+      opts: {
+        baseUrl: PREFIX,
+        taImages,
+        operatorKeys,
+        taCollateral: { tdxCollateral: {} as TdxCollateral },
+      },
+    },
+  ];
+  for (const c of cases) {
+    assert.throws(
+      () => new C8sClient(c.opts),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+      c.name,
+    );
+  }
 });
 
 test("a chain crosses its 32-entry pages, and an entry off its prev link fails", async (t) => {

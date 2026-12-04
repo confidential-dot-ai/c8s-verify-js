@@ -399,6 +399,11 @@ authenticates the route manifest: `routeOperatorKeys` is not needed and, like
 every option `taImages` derives, is refused beside it. Any failure in the chain
 or the evidence throws `published_denied`.
 
+The Trust Authority's quote is checked with the router's `tdxCollateral` and
+`tdxTcbStatuses`. When it runs on another platform, such as one with another
+FMSPC, pass its own in `taCollateral: { tdxCollateral, tdxTcbStatuses }`; a
+field left unset is the router's.
+
 The client keeps the verified chain and evidence. Each `connect` reads only
 the entries after the kept head, and fails, keeping the old chain, on a page
 that does not extend it. It verifies the evidence again once it is 20
