@@ -371,6 +371,9 @@ export class C8sClient {
     }
     if (opts.taCollateral !== undefined) {
       if (this.taImages === undefined) fail("invalid_request", "taCollateral requires taImages");
+      if (opts.taCollateral === null || typeof opts.taCollateral !== "object") {
+        fail("invalid_request", "taCollateral must be an object");
+      }
       const { tdxCollateral, tdxTcbStatuses } = opts.taCollateral;
       validateCollateral(false, true, "tdx", undefined, tdxCollateral);
       validateTdxTcbPolicy(true, "tdx", tdxTcbStatuses);

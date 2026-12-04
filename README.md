@@ -413,9 +413,7 @@ the new entries once and checks the same evidence again.
 
 Limits: TDX only; the chain must pin exactly one node image; allowlist digests
 are taken over the bytes as published, which match c8s's canonical digests
-when the bytes are canonical, as `c8s ta` writes them. The Trust Authority's
-quote takes the client's `tdxCollateral` and `tdxTcbStatuses`, so the
-collateral must cover the Trust Authority's platform too. A browser needs the router's TLS
+when the bytes are canonical, as `c8s ta` writes them. A browser needs the router's TLS
 certificate to be publicly trusted and CORS on `/.well-known/c8s/`.
 
 ## Judging the node's policy history

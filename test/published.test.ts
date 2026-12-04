@@ -428,27 +428,49 @@ test("taCollateral judges the Trust Authority's quote, apart from the router's",
   const c = await syntheticCluster();
   c.add("nodes", { nodes: c.image({ launch_file_digest: NODE_LAUNCH }) });
   c.routes("m1");
-  const client = (taCollateral: C8sClientOptions["taCollateral"]) =>
+  const client = (opts: Partial<C8sClientOptions>) =>
     injectVerifiers(
       new C8sClient({
         baseUrl: "https://router.test",
         taImages: c.image({}),
         operatorKeys: c.operatorPem,
         fetch: c.fetch,
-        ...SYNTHETIC,
-        taCollateral,
+        ...opts,
       }),
       c.verifiers,
     );
-  const session = await client({ tdxCollateral: SYNTHETIC.tdxCollateral }).connect();
+  const session = await client({
+    ...SYNTHETIC,
+    taCollateral: { tdxTcbStatuses: ["UpToDate", "OutOfDate"] },
+  }).connect();
   assert.equal(session.attestation.verdict, "verified");
-  await assert.rejects(
-    client({ tdxTcbStatuses: ["OutOfDate"] }).connect(),
-    (e: unknown) =>
-      e instanceof C8sVerifyError &&
-      e.code === "published_denied" &&
-      (e.cause as C8sVerifyError).code === "tcb_denied",
-  );
+  const is = (code: string, cause?: string) => (e: unknown) =>
+    e instanceof C8sVerifyError &&
+    e.code === code &&
+    (cause === undefined || (e.cause as C8sVerifyError).code === cause);
+  const cases: { name: string; opts: Partial<C8sClientOptions>; check: (e: unknown) => boolean }[] =
+    [
+      {
+        name: "the Trust Authority's statuses",
+        opts: { ...SYNTHETIC, taCollateral: { tdxTcbStatuses: ["OutOfDate"] } },
+        check: is("published_denied", "tcb_denied"),
+      },
+      {
+        name: "the router's statuses",
+        opts: {
+          ...SYNTHETIC,
+          tdxTcbStatuses: ["OutOfDate"],
+          taCollateral: { tdxTcbStatuses: ["UpToDate"] },
+        },
+        check: is("tcb_denied"),
+      },
+      {
+        name: "collateral for the Trust Authority only",
+        opts: { taCollateral: SYNTHETIC },
+        check: is("collateral_required"),
+      },
+    ];
+  for (const k of cases) await assert.rejects(client(k.opts).connect(), k.check, k.name);
 });
 
 test("taCollateral requires taImages and well-formed collateral", async () => {
@@ -458,6 +480,14 @@ test("taCollateral requires taImages and well-formed collateral", async () => {
     {
       name: "without taImages",
       opts: { baseUrl: PREFIX, meshCaPem: "pem", taCollateral: { tdxTcbStatuses: ["UpToDate"] } },
+    },
+    {
+      name: "null",
+      opts: { baseUrl: PREFIX, taImages, operatorKeys, taCollateral: null as never },
+    },
+    {
+      name: "a string",
+      opts: { baseUrl: PREFIX, taImages, operatorKeys, taCollateral: "collateral" as never },
     },
     {
       name: "Revoked accepted",
