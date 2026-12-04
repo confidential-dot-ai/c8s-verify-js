@@ -111,7 +111,11 @@ export interface VerifyPolicy {
    * which silicon the caller believes it is talking to.
    */
   generation?: string;
-  /** default true: report_data must bind the selected session transcript */
+  /**
+   * Default true: report_data must bind the selected session transcript.
+   * false is for recorded evidence and requires `meshCaPem`: a derived mesh CA
+   * is authenticated only by that binding.
+   */
   requireFreshness?: boolean;
   /**
    * Mesh CA pinned out of band. Optional: the required anchor is this pin OR
@@ -1055,6 +1059,13 @@ export function validatePins(policy: VerifyPolicy): ResolvedPins {
       "invalid_request",
       "sandboxId requires meshCaPem: the TA's signature on the leaf is what vouches for the ID, " +
         "and only a pinned CA authenticates that signature",
+    );
+  }
+  if (policy.requireFreshness === false && policy.meshCaPem === undefined) {
+    fail(
+      "invalid_request",
+      "requireFreshness:false requires meshCaPem: a derived mesh CA is authenticated only by " +
+        "report_data binding the identity transcript",
     );
   }
   return { registers, pinDigests, initDataHash };
