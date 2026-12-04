@@ -113,3 +113,15 @@ test("release.yml publishes from the release environment, after the tag-on-main 
   );
   assert.ok(guards.length > 0, "publish does not depend on a tag-on-main check");
 });
+
+// The OIDC grant covers every step of the job, so dependency code must stay out.
+test("release.yml publish job runs no dependency code", () => {
+  for (const step of releaseWorkflow!.jobs.publish.steps ?? []) {
+    const run = (step.run ?? "")
+      .split("\n")
+      .filter((line) => !line.trim().startsWith("#"))
+      .join("\n");
+    assert.doesNotMatch(run, /npm (ci|install|run|exec|pack)\b|npx /, run);
+    if (run.includes("npm publish")) assert.match(run, /--ignore-scripts/);
+  }
+});
