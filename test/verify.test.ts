@@ -31,7 +31,16 @@ import {
 import { certificateHashBase64Url } from "../src/identity.js";
 import { fingerprintSHA256 } from "../src/x509.js";
 import { allowlistDigestHex } from "../src/workload.js";
-import { encodeMatchedWorkload, extension, IA5, mintLeaf, OID_15_DER } from "./mint-cert.js";
+import {
+  basicConstraintsExt,
+  encodeMatchedWorkload,
+  extension,
+  IA5,
+  keyUsageExt,
+  mintLeaf,
+  mintSelfSigned,
+  OID_15_DER,
+} from "./mint-cert.js";
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
 
@@ -702,6 +711,38 @@ test("derivation fails closed when the served chain carries no matching CA", asy
       e instanceof C8sVerifyError &&
       e.code === "identity_binding" &&
       e.message.includes("cannot be derived"),
+  );
+});
+
+// With no pinned CA, only report_data binding the transcript ties the served
+// CA to the TEE. A replayed genuine report plus a self-minted CA and stamped
+// leaf must not verify.
+test("a derived mesh CA requires the freshness binding", async () => {
+  const nonce = generateNonce();
+  const ca = mintSelfSigned({
+    subjectCN: "minted-mesh-ca",
+    extensions: [basicConstraintsExt(true), keyUsageExt(true)],
+  });
+  const leaf = mintLeaf(ca.leafDer, ca.leafKeyPem, {
+    extensions: [extension(OID_15_DER, await stampFor("sglang-dev"))],
+  });
+  const { bundle } = await buildBundle(nonce, { leaf, ca: { pem: ca.leafPem, der: ca.leafDer } });
+  const allowlist = await readAllowlistBytes();
+  await assert.rejects(
+    () =>
+      verifyAttestation(bundle, nonce, {
+        measurements: DEMO_MEASUREMENTS,
+        requireFreshness: false,
+        allowlist,
+      }),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "invalid_request" &&
+      e.message.includes("requires meshCaPem"),
+  );
+  await assert.rejects(
+    () => verifyAttestation(bundle, nonce, { measurements: DEMO_MEASUREMENTS, allowlist }),
+    isCode("report_data_mismatch"),
   );
 });
 

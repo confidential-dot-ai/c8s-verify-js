@@ -94,6 +94,25 @@ test("an allowlist alone anchors a deployment-class client", async () => {
   assert.ok(client.policy.allowlist);
 });
 
+test("requireFreshness:false needs a pinned mesh CA", async () => {
+  const options = {
+    baseUrl: "http://lb.test",
+    measurements: ["m"],
+    allowlist: new Uint8Array(await readAllowlist()),
+    requireFreshness: false,
+    fetch: captureFetch([]),
+  };
+  assert.throws(
+    () => new C8sClient(options),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "invalid_request" &&
+      e.message.includes("requires meshCaPem"),
+  );
+  const pinned = new C8sClient({ ...options, meshCaPem: "pinned CA" });
+  assert.equal(pinned.policy.requireFreshness, false);
+});
+
 test("both anchors together are accepted", async () => {
   const client = new C8sClient({
     baseUrl: "http://lb.test",

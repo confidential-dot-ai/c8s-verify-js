@@ -499,6 +499,18 @@ test("taImages requires operatorKeys", async () => {
   );
 });
 
+// taImages derives meshCaPem from the chain at connect, so a recorded-evidence
+// client may still turn freshness off.
+test("a taImages client accepts requireFreshness:false", async () => {
+  const client = new C8sClient({
+    baseUrl: PREFIX,
+    taImages: await read("ta-images.json"),
+    operatorKeys: await read("operator-keys.pem"),
+    requireFreshness: false,
+  });
+  assert.equal(client.policy.requireFreshness, false);
+});
+
 test("a launch file taImages pins must be the accepted build's", async () => {
   const { at } = await recorded();
   const doc = JSON.parse(await read("ta-images.json"));

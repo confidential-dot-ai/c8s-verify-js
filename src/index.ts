@@ -104,6 +104,7 @@ export interface C8sClientOptions {
    * by that chain rather than believed. See `VerifyPolicy.generation`.
    */
   generation?: string;
+  /** See `VerifyPolicy.requireFreshness`; false requires `meshCaPem` or `taImages`. */
   requireFreshness?: boolean;
   /**
    * Mesh CA pinned out of band — the specific-cluster anchor. At least one of
