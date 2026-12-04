@@ -13,6 +13,7 @@ import { parse } from "yaml";
 const WORKFLOWS = join(dirname(fileURLToPath(import.meta.url)), "..", ".github", "workflows");
 
 interface Step {
+  uses?: string;
   run?: string;
   env?: Record<string, unknown>;
 }
@@ -121,7 +122,12 @@ test("release.yml publish job runs no dependency code", () => {
       .split("\n")
       .filter((line) => !line.trim().startsWith("#"))
       .join("\n");
-    assert.doesNotMatch(run, /npm (ci|install|run|exec|pack)\b|npx /, run);
+    assert.ok(!step.uses?.startsWith("actions/checkout"), "publish job checks out the repository");
+    assert.doesNotMatch(
+      run,
+      /\bnpm (ci|i|install|run|run-script|test|exec|pack|rebuild)\b|\bnpx /,
+      run,
+    );
     if (run.includes("npm publish")) assert.match(run, /--ignore-scripts/);
   }
 });
