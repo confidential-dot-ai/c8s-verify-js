@@ -127,7 +127,7 @@ test("an RTMR[3] binding pin holds for the anchor and the quoted digests", async
 
 test("an RTMR[3] binding pin the quote does not hold fails with rtmr3_denied", async () => {
   const other = "-----BEGIN PUBLIC KEY-----\nnot the anchor\n-----END PUBLIC KEY-----\n";
-  const cases: { name: string; pin: VerifyEvidenceOptions["rtmr3Binding"]; failure?: string }[] = [
+  const cases: { name: string; pin: VerifyEvidenceOptions["rtmr3Binding"]; failure: string }[] = [
     {
       name: "the journal as the exact list",
       pin: { anchor: ANCHOR, extends: manifest.journal_digests },
@@ -143,10 +143,15 @@ test("an RTMR[3] binding pin the quote does not hold fails with rtmr3_denied", a
       pin: { anchor: other, extends: manifest.digests },
       failure: "rtmr3_binding_match",
     },
-    { name: "wrong anchor, journal", pin: { anchor: other, journal: manifest.journal_digests } },
+    {
+      name: "wrong anchor, journal",
+      pin: { anchor: other, journal: manifest.journal_digests },
+      failure: "rtmr3_binding_match",
+    },
     {
       name: "journal out of order",
       pin: { anchor: ANCHOR, journal: [...manifest.digests].reverse() },
+      failure: "rtmr3_binding_match",
     },
   ];
   for (const c of cases) {
@@ -154,9 +159,9 @@ test("an RTMR[3] binding pin the quote does not hold fails with rtmr3_denied", a
       verifyEvidence(EVIDENCE, { ...PINNED, rtmr3Binding: c.pin }),
       (e: unknown) =>
         code("rtmr3_denied", c.failure)(e) &&
-        (c.failure === undefined ||
-          ((e as C8sVerifyError).details.got === manifest.expected_rtmr3_hex &&
-            !("expected" in (e as C8sVerifyError).details))),
+        (e as C8sVerifyError).details.got === manifest.expected_rtmr3_hex &&
+        (e as C8sVerifyError).details.result !== undefined &&
+        !("expected" in (e as C8sVerifyError).details),
       c.name,
     );
   }

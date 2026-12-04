@@ -109,21 +109,25 @@ export function resolveBinding(
   return { params };
 }
 
-/** A failure of a binding helper, typed. */
-function helperFailure(e: unknown): never {
+/** A failure of a binding helper, typed; `details` go on a mismatch. */
+function helperFailure(e: unknown, details?: Record<string, unknown>): never {
   const message = String((e as { message?: unknown })?.message ?? e);
   if ((e as { kind?: unknown })?.kind === "binding_mismatch") {
-    fail("rtmr3_denied", `RTMR[3] is not the pinned binding: ${message}`, { cause: e });
+    fail("rtmr3_denied", `RTMR[3] is not the pinned binding: ${message}`, { details, cause: e });
   }
   fail("invalid_request", message, { cause: e });
 }
 
 /**
  * How many entries of `pin.journal` the verified verdict `verdictJson` proves
- * were measured after the anchor's seed. Fails with `rtmr3_denied` when no
- * prefix does.
+ * were measured after the anchor's seed. Fails with `rtmr3_denied`, carrying
+ * `details`, when no prefix does.
  */
-export async function matchJournal(verdictJson: string, pin: ResolvedBinding): Promise<number> {
+export async function matchJournal(
+  verdictJson: string,
+  pin: ResolvedBinding,
+  details: Record<string, unknown>,
+): Promise<number> {
   await initVerifier();
   const claimed = JSON.stringify(pin.journal ?? []);
   try {
@@ -135,7 +139,7 @@ export async function matchJournal(verdictJson: string, pin: ResolvedBinding): P
           claimed,
         );
   } catch (e) {
-    helperFailure(e);
+    helperFailure(e, details);
   }
 }
 

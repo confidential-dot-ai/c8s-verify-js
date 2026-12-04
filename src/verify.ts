@@ -946,7 +946,13 @@ async function bindingExtends(
 ): Promise<string[] | undefined> {
   if (pin === undefined) return undefined;
   if (pin.journal === undefined) return pin.params.extends ?? [];
-  return pin.journal.slice(0, await matchJournal(JSON.stringify(result), pin));
+  const n = await matchJournal(JSON.stringify(result), pin, {
+    register: "rtmr_3",
+    got: rtmrFromClaims(result, 3),
+    failures: ["rtmr3_binding_match"],
+    result,
+  });
+  return pin.journal.slice(0, n);
 }
 
 interface PreparedIdentity {

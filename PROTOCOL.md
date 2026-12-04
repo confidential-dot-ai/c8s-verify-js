@@ -596,7 +596,8 @@ the most significant failure: collateral or `crl_ok` → `collateral_denied`,
 With an `rtmr3Binding` journal, the JS layer leaves `rtmr3_binding` out of the
 params and, once `verify` passed, calls the WASM `match_binding_prefix` (or
 `match_launch_file_digest_prefix`) on the verdict to find the journal prefix
-RTMR[3] proves; no prefix fails with `rtmr3_denied`.
+RTMR[3] proves; no prefix fails with `rtmr3_denied`, with `details.failures`
+`["rtmr3_binding_match"]` and the verdict as `details.result`.
 
 ## Over-encryption channel (post-quantum hybrid)
 
