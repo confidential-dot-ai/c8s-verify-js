@@ -10,7 +10,12 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { verifyEvidence, type VerifyEvidenceOptions } from "../src/verify.js";
+import {
+  verifyEvidence,
+  verifyEvidenceWith,
+  type Verifiers,
+  type VerifyEvidenceOptions,
+} from "../src/verify.js";
 import { C8sVerifyError } from "../src/errors.js";
 import {
   canonicalDigest,
@@ -24,7 +29,7 @@ import { operatorSeed } from "../src/pins.js";
 import { extendRegister } from "../src/rtmr3.js";
 import { bytesToHex, hexToBytes } from "../src/base64.js";
 import { rtmr3_event, rtmr3_extend, rtmr3_seed } from "../src/wasm/attestation_wasm.js";
-import { initVerifier } from "../src/wasm-loader.js";
+import { collateralNeeded, initVerifier, verifyEnvelope } from "../src/wasm-loader.js";
 import type { Evidence } from "../src/hcl.js";
 import {
   DEC_2026,
@@ -255,6 +260,40 @@ test("a HOSTDATA binding pin the report does not commit fails with init_data_den
       JSON.stringify(hostDataBinding),
     );
   }
+});
+
+// No signed SNP fixture commits a launch file's HOSTDATA: the genoa report's
+// is zero, which the verifier refuses as a pin. The success path runs the
+// real verifier without the pin and reports it held.
+test("a HOSTDATA binding pin the verifier reports held verifies", async (t) => {
+  pinClock(OCT_2026, t);
+  const genoa = JSON.parse(
+    readFileSync(join(ROOT, "demo", "fixtures", "snp-evidence-genoa.json"), "utf8"),
+  ) as { evidence: Evidence };
+  const opts: VerifyEvidenceOptions = { platform: "snp", snpCrl: snpCrl("genoa") };
+  await assert.rejects(
+    verifyEvidence(genoa.evidence, { ...opts, hostDataBinding: { anchorDigest: "00".repeat(32) } }),
+    (e: unknown) => code("invalid_request")(e) && (e as Error).message.includes("all zero"),
+  );
+  const sent: unknown[] = [];
+  const holding: Verifiers = {
+    collateralNeeded,
+    async verify(envelope, policiesJson, collateral) {
+      const { snp } = JSON.parse(policiesJson) as { snp: Record<string, unknown> };
+      const { host_data_binding, ...params } = snp;
+      sent.push(host_data_binding);
+      const out = JSON.parse(
+        await verifyEnvelope(envelope, JSON.stringify({ snp: params }), collateral),
+      ) as Record<string, unknown>;
+      return JSON.stringify({ ...out, host_data_binding_match: true });
+    },
+  };
+  const r = await verifyEvidenceWith(holding, genoa.evidence, {
+    ...opts,
+    hostDataBinding: { anchor: ANCHOR },
+  });
+  assert.equal(r.ok, true);
+  assert.deepEqual(sent, [{ anchor: Buffer.from(ANCHOR).toString("base64") }]);
 });
 
 test("the binding helpers reproduce the hardware vector", async () => {

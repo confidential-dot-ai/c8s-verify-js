@@ -8,13 +8,19 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
-import { verifyAttestation, verifyEvidence } from "../src/verify.js";
+import {
+  verifyAttestation,
+  verifyEvidence,
+  verifyEvidenceWith,
+  type Verifiers,
+} from "../src/verify.js";
+import { enforceTdxTcb } from "../src/tdx-tcb.js";
 import { C8sVerifyError } from "../src/errors.js";
 import { generateNonce } from "../src/nonce.js";
 import type { Evidence } from "../src/hcl.js";
 import { buildBundle } from "./helpers.js";
 import { heldCollateral } from "../src/collateral.js";
-import { collateralNeeded, evaluateEnvelope } from "../src/wasm-loader.js";
+import { collateralNeeded, evaluateEnvelope, verifyEnvelope } from "../src/wasm-loader.js";
 import { OCT_2026, pinClock, tdxCollateral, wasmVerify } from "./collateral.js";
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
@@ -197,4 +203,64 @@ test("verifyAttestation surfaces the TCB status on the result", async (t) => {
   });
   assert.equal(r.tdxTcb?.status, "UpToDate");
   await assert.rejects(verifyAttestation(bundle, nonce, base), code("collateral_required"));
+});
+
+// The hardware verifier's verdict is checked, not trusted: each stub below
+// stands in for a verifier build that returned something it should not have.
+test("verifier answers that cannot be a sound verdict fail closed", async (t) => {
+  pinClock(OCT_2026, t);
+  const real = async (envelope: string, policies: string, held: string) =>
+    JSON.parse(await verifyEnvelope(envelope, policies, held)) as Record<string, unknown>;
+  const cases: {
+    name: string;
+    verify: Verifiers["verify"];
+    want: string;
+    message: string;
+  }[] = [
+    {
+      name: "collateral the verifier still lacks",
+      verify: () => {
+        throw Object.assign(new Error("needs https://pcs.example/tcb"), {
+          kind: "collateral_unavailable",
+        });
+      },
+      want: "collateral_required",
+      message: "the verifier lacks collateral",
+    },
+    {
+      name: "a verdict for another platform",
+      verify: async (...args) => JSON.stringify({ ...(await real(...args)), platform: "az-tdx" }),
+      want: "verification_failed",
+      message: "unexpected platform az-tdx",
+    },
+    {
+      name: "a passing verdict without a TCB status",
+      verify: async (...args) => JSON.stringify({ ...(await real(...args)), tcb_status: null }),
+      want: "collateral_denied",
+      message: "evaluated no TDX TCB status",
+    },
+  ];
+  for (const c of cases) {
+    await assert.rejects(
+      verifyEvidenceWith({ collateralNeeded, verify: c.verify }, await evidence(), {
+        platform: "tdx",
+        tdxImage: TDX_IMAGE,
+        tdxCollateral: collateral(),
+      }),
+      (e: unknown) => code(c.want)(e) && (e as Error).message.includes(c.message),
+      c.name,
+    );
+  }
+});
+
+test("enforceTdxTcb refuses a status outside the accepted set and a missing one", () => {
+  const tcb = { tcb_status: "OutOfDate", fmspc: "00a06d080000", advisory_ids: ["INTEL-SA-1"] };
+  assert.deepEqual(enforceTdxTcb(tcb, ["UpToDate", "OutOfDate"]), {
+    status: "OutOfDate",
+    fmspc: "00a06d080000",
+    advisoryIds: ["INTEL-SA-1"],
+  });
+  assert.throws(() => enforceTdxTcb(tcb, ["UpToDate"]), code("tcb_denied"));
+  assert.throws(() => enforceTdxTcb(null, ["UpToDate"]), code("collateral_denied"));
+  assert.throws(() => enforceTdxTcb(undefined, ["UpToDate"]), code("collateral_denied"));
 });
