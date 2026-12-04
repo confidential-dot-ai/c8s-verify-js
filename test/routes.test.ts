@@ -7,7 +7,12 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
-import { C8sClient, verifyPublishedRoutes, type RouteFloor } from "../src/index.js";
+import {
+  C8sClient as Client,
+  type C8sClientOptions,
+  verifyPublishedRoutes,
+  type RouteFloor,
+} from "../src/index.js";
 import { C8sVerifyError, type C8sErrorCode } from "../src/errors.js";
 import { normalizePath } from "../src/routes.js";
 import { base64ToBytes, base64UrlToBytes, bytesToBase64, bytesToBase64Url } from "../src/base64.js";
@@ -17,6 +22,16 @@ import type { XWingKeyPair } from "../src/keyagreement.js";
 import type { AttestationBundle } from "../src/verify.js";
 import { DEMO_MEASUREMENTS } from "../demo/config.js";
 import { buildBundle, loadFixtures } from "./helpers.js";
+import { fixtureCollateral, OCT_2026, pinClock } from "./collateral.js";
+
+/** C8sClient with the recorded collateral of its fixture. */
+class C8sClient extends Client {
+  constructor(o: C8sClientOptions) {
+    super({ ...fixtureCollateral(o.platform), ...o });
+  }
+}
+
+pinClock(OCT_2026);
 
 const VECTORS = join(dirname(fileURLToPath(import.meta.url)), "..", "test-vectors");
 

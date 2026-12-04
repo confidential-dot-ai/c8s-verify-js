@@ -34,7 +34,8 @@ import { bytesToBase64Url, bytesToUtf8, utf8ToBytes } from "./base64.js";
 import { C8sVerifyError, fail } from "./errors.js";
 import type { TdxImage } from "./manifest.js";
 import type { RtmrPins } from "./pins.js";
-import type { TdxCollateral, TdxTcbStatus } from "./tdx-tcb.js";
+import type { TdxCollateral } from "./collateral.js";
+import type { TdxTcbStatus } from "./tdx-tcb.js";
 import { parseImages, publishedPolicy, type ImagePin, type PublishedCache } from "./published.js";
 import {
   MAX_ROUTE_PUBLICATION_BYTES,
@@ -81,13 +82,14 @@ export type { MatchedWorkload, AllowlistDocument, AllowlistWorkload } from "./wo
 // mrtd+rtmr1+rtmr2 tuple `tdxImage` enforces.
 export { parseImageManifest } from "./manifest.js";
 export type { TdxImage } from "./manifest.js";
-export type { TdxCollateral, TdxTcbResult, TdxTcbStatus } from "./tdx-tcb.js";
+export type { TdxCollateral } from "./collateral.js";
+export type { TdxTcbResult, TdxTcbStatus } from "./tdx-tcb.js";
 // Signed route manifests: verify a /.well-known/c8s/routes body yourself.
 export { verifyPublishedRoutes } from "./routes.js";
 export type { PublishedRoutes, RouteFloor } from "./routes.js";
 export { decodePEM, decodeOnePEM, encodePEM } from "./pem.js";
 export { generateNonce } from "./nonce.js";
-export { initVerifier, verifySnp, verifyAzSnp, verifyAzTdx, verifyTdx } from "./wasm-loader.js";
+export { initVerifier, collateralNeeded, verifyEnvelope } from "./wasm-loader.js";
 export type { Evidence, SnpEvidence, AzSnpEvidence, AzTdxEvidence, TdxEvidence } from "./hcl.js";
 
 const WELL_KNOWN = "/.well-known/c8s";
@@ -188,27 +190,19 @@ export interface C8sClientOptions {
   minTcb?: SnpMinTcb;
   /**
    * DER AMD KDS CRL for the deployment's processor generation, fetched or
-   * stapled by the caller. Supplying it makes endorsement-key revocation part
-   * of every connection's verdict. SNP platforms only. See
-   * `VerifyPolicy.snpCrl`.
+   * stapled by the caller. Required on SNP platforms: every verdict checks
+   * the VEK against it. See `VerifyPolicy.snpCrl`.
    */
   snpCrl?: Uint8Array;
   /**
-   * Require the revocation collateral to be verified for the verdict to pass
-   * (production policy). Requires `snpCrl` or `tdxCollateral`. See
-   * `VerifyPolicy.requireCollateral`.
-   */
-  requireCollateral?: boolean;
-  /**
-   * Intel PCS collateral for the TDX quote, fetched by the caller. Supplying
-   * it makes PCK revocation and the TCB status part of every connection's
-   * verdict (`attestation.tdxTcb`). `platform: "tdx"` only. See
-   * `VerifyPolicy.tdxCollateral`.
+   * Intel PCS collateral for the TDX quote, fetched by the caller. Required
+   * on TDX platforms: every verdict checks PCK revocation and the TCB status
+   * (`attestation.tdxTcb`). See `VerifyPolicy.tdxCollateral`.
    */
   tdxCollateral?: TdxCollateral;
   /**
-   * TDX TCB statuses to accept, default `["UpToDate"]`. Requires
-   * `tdxCollateral`. See `VerifyPolicy.tdxTcbStatuses`.
+   * TDX TCB statuses to accept, default `["UpToDate"]`. See
+   * `VerifyPolicy.tdxTcbStatuses`.
    */
   tdxTcbStatuses?: TdxTcbStatus[];
   /**
@@ -408,7 +402,6 @@ export class C8sClient {
       tdxImage: opts.tdxImage,
       minTcb: opts.minTcb,
       snpCrl: opts.snpCrl,
-      requireCollateral: opts.requireCollateral,
       tdxCollateral: opts.tdxCollateral,
       tdxTcbStatuses: opts.tdxTcbStatuses,
       routeDigests: opts.routeDigests,

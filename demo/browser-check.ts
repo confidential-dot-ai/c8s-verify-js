@@ -8,6 +8,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { chromium, type Page } from "playwright";
+import { DEMO_CLOCK } from "./config.js";
 
 const PORT = 8855;
 // Run from source via tsx; the mock LB server is the TypeScript source alongside
@@ -79,6 +80,8 @@ const expect = (cond: boolean, msg: string): void => {
 try {
   const browser = await chromium.launch();
   const page = await browser.newPage();
+  // The recorded CRL is current only around DEMO_CLOCK.
+  await page.clock.setFixedTime(new Date(DEMO_CLOCK));
   page.on("console", (m) => {
     if (m.type() === "error") console.error("   [browser]", m.text());
   });

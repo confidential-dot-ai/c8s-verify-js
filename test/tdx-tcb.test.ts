@@ -1,6 +1,6 @@
 // TDX TCB-status policy: caller-supplied Intel PCS collateral, verified in
-// WASM against Intel's signatures and the verification time, and the TCB
-// levels the caller accepts.
+// WASM against Intel's signatures and the clock, and the TCB levels the
+// caller accepts.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -11,17 +11,13 @@ import { dirname, join } from "node:path";
 import { verifyAttestation, verifyEvidence } from "../src/verify.js";
 import { C8sVerifyError } from "../src/errors.js";
 import { generateNonce } from "../src/nonce.js";
-import type { TdxCollateral } from "../src/tdx-tcb.js";
 import type { Evidence } from "../src/hcl.js";
 import { buildBundle } from "./helpers.js";
+import { OCT_2026, pinClock, tdxCollateral } from "./collateral.js";
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
-const COLLATERAL = join(FIX, "tdx-collateral");
 
-// tdx-bundle.json's quote is from a c8s node with FMSPC 00a06d080000; the
-// collateral was fetched for it from Intel PCS v4 on 2026-10-05. Every item is
-// current between 2026-10-05T14:40:24Z and 2026-11-04T14:22:24Z.
-const AT = new Date("2026-10-06T00:00:00Z");
+// tdx-bundle.json's quote is from a c8s node with FMSPC 00a06d080000.
 const TDX_IMAGE = {
   mrtd: "9309eaae9c151e766de0f97b1d1aaeb76b8c8c366080803943fb566521c8f0cf00a142d8b7b0683ed1d42c5a27198ba1",
   rtmr1:
@@ -35,100 +31,113 @@ async function evidence(): Promise<Evidence> {
     .evidence as Evidence;
 }
 
-async function collateral(): Promise<TdxCollateral> {
-  const text = (f: string) => readFile(join(COLLATERAL, f), "utf8");
-  const bytes = async (f: string) => new Uint8Array(await readFile(join(COLLATERAL, f)));
-  return {
-    tcbInfo: await text("tcb_info_00a06d080000.json"),
-    tcbInfoIssuerChain: await text("tcb_signing_chain.pem"),
-    qeIdentity: await bytes("td_qe_identity.json"),
-    qeIdentityIssuerChain: await text("qe_identity_signing_chain.pem"),
-    pckCrl: await bytes("pck_crl_platform.der"),
-    rootCaCrl: await bytes("root_ca_crl.der"),
-  };
-}
+const collateral = () => tdxCollateral("00a06d080000");
 
 function code(c: string) {
   return (e: unknown) => e instanceof C8sVerifyError && e.code === c;
 }
 
-test("supplied collateral reports the evaluated TCB status", async () => {
+test("supplied collateral reports the evaluated TCB status", async (t) => {
+  pinClock(OCT_2026, t);
   const r = await verifyEvidence(await evidence(), {
     platform: "tdx",
     tdxImage: TDX_IMAGE,
-    tdxCollateral: await collateral(),
-    requireCollateral: true,
-    at: AT,
+    tdxCollateral: collateral(),
   });
-  assert.equal(r.collateralVerified, true);
   assert.deepEqual(r.tdxTcb, { status: "UpToDate", fmspc: "00a06d080000", advisoryIds: [] });
-  assert.ok(!r.warnings.some((w) => w.includes("DCAP collateral")), JSON.stringify(r.warnings));
 });
 
-test("without collateral the TCB status is reported as not checked", async () => {
-  const r = await verifyEvidence(await evidence(), { platform: "tdx", tdxImage: TDX_IMAGE });
-  assert.equal(r.collateralVerified, false);
-  assert.equal(r.tdxTcb, undefined);
-  assert.ok(r.warnings.some((w) => w.includes("no tdxCollateral supplied")));
+test("without collateral verification fails with collateral_required", async (t) => {
+  pinClock(OCT_2026, t);
+  await assert.rejects(
+    verifyEvidence(await evidence(), { platform: "tdx", tdxImage: TDX_IMAGE }),
+    (e: unknown) =>
+      code("collateral_required")(e) &&
+      ((e as C8sVerifyError).details.missing as string[]).length === 4,
+  );
 });
 
-test("a TCB status outside the accepted set fails with tcb_denied", async () => {
+test("a TCB status outside the accepted set fails with tcb_denied", async (t) => {
+  pinClock(OCT_2026, t);
   await assert.rejects(
     verifyEvidence(await evidence(), {
       platform: "tdx",
       tdxImage: TDX_IMAGE,
-      tdxCollateral: await collateral(),
+      tdxCollateral: collateral(),
       tdxTcbStatuses: ["SWHardeningNeeded", "OutOfDate"],
-      at: AT,
     }),
     (e: unknown) => code("tcb_denied")(e) && (e as C8sVerifyError).details.status === "UpToDate",
   );
 });
 
-test("stale or tampered collateral fails closed with collateral_denied", async () => {
-  const good = await collateral();
-  const tcbInfo = (good.tcbInfo as string).replace('"OutOfDate"', '"UpToDate"');
-  assert.notEqual(tcbInfo, good.tcbInfo);
-  const crl = new Uint8Array(good.pckCrl as Uint8Array);
-  crl[crl.length - 1] ^= 1;
-  for (const [c, at] of [
-    [good, new Date("2026-12-01T00:00:00Z")],
-    [good, new Date("2026-09-01T00:00:00Z")],
-    [{ ...good, tcbInfo }, AT],
-    [{ ...good, pckCrl: crl }, AT],
-    [{ ...good, pckCrl: good.rootCaCrl }, AT],
-  ] as const) {
-    await assert.rejects(
-      verifyEvidence(await evidence(), {
-        platform: "tdx",
-        tdxImage: TDX_IMAGE,
-        tdxCollateral: c,
-        at,
-      }),
-      code("collateral_denied"),
-    );
-  }
+test("only an UpToDate TCB is accepted unless the policy lists more", async (t) => {
+  pinClock(OCT_2026, t);
+  // An Azure TD whose TDX module Intel grades OutOfDate.
+  const { evidence: az } = JSON.parse(
+    await readFile(join(FIX, "az-tdx-evidence.json"), "utf8"),
+  ) as { evidence: Evidence };
+  const opts = { platform: "az-tdx", tdxCollateral: tdxCollateral("00806f050000") };
+  await assert.rejects(
+    verifyEvidence(az, opts),
+    (e: unknown) =>
+      code("tcb_denied")(e) &&
+      (e as C8sVerifyError).details.status === "OutOfDate" &&
+      ((e as C8sVerifyError).details.failures as string[]).includes("tcb_status_accepted"),
+  );
+  const r = await verifyEvidence(az, { ...opts, tdxTcbStatuses: ["UpToDate", "OutOfDate"] });
+  assert.equal(r.tdxTcb?.status, "OutOfDate");
 });
 
-test("an evidence failure is not reported as a collateral failure", async () => {
+test("expired collateral fails with collateral_denied", async (t) => {
+  pinClock(new Date("2027-10-20T00:00:00Z"), t);
   await assert.rejects(
     verifyEvidence(await evidence(), {
       platform: "tdx",
       tdxImage: TDX_IMAGE,
-      tdxCollateral: await collateral(),
+      tdxCollateral: collateral(),
+    }),
+    (e: unknown) =>
+      code("collateral_denied")(e) &&
+      ((e as C8sVerifyError).details.failures as string[]).some((f) => f.startsWith("collateral ")),
+  );
+});
+
+test("forged collateral fails as not genuine", async (t) => {
+  pinClock(OCT_2026, t);
+  const good = collateral();
+  const tcbInfo = (good.tcbInfo as string).replace('"OutOfDate"', '"UpToDate"');
+  assert.notEqual(tcbInfo, good.tcbInfo);
+  for (const c of [
+    { ...good, tcbInfo },
+    { ...good, pckCrl: good.rootCaCrl },
+    { ...good, tcbInfoIssuerChain: good.pckCrlIssuerChain },
+  ]) {
+    await assert.rejects(
+      verifyEvidence(await evidence(), { platform: "tdx", tdxImage: TDX_IMAGE, tdxCollateral: c }),
+      code("verification_failed"),
+    );
+  }
+});
+
+test("an evidence failure is not reported as a collateral failure", async (t) => {
+  pinClock(OCT_2026, t);
+  await assert.rejects(
+    verifyEvidence(await evidence(), {
+      platform: "tdx",
+      tdxImage: TDX_IMAGE,
+      tdxCollateral: collateral(),
       expectedReportData: new Uint8Array(64).fill(0xff),
-      at: AT,
     }),
     code("report_data_mismatch"),
   );
 });
 
 test("TCB policies the verifier could not enforce are refused upfront", async () => {
-  const good = await collateral();
+  const good = collateral();
   const ev = await evidence();
   for (const opts of [
-    { platform: "az-tdx", tdxImage: TDX_IMAGE, tdxCollateral: good },
-    { platform: "tdx", tdxImage: TDX_IMAGE, tdxTcbStatuses: ["UpToDate" as const] },
+    { platform: "snp", generation: "genoa", tdxCollateral: good },
+    { platform: "snp", generation: "genoa", tdxTcbStatuses: ["UpToDate" as const] },
     { platform: "tdx", tdxImage: TDX_IMAGE, tdxCollateral: good, tdxTcbStatuses: [] },
     {
       platform: "tdx",
@@ -137,47 +146,25 @@ test("TCB policies the verifier could not enforce are refused upfront", async ()
       tdxTcbStatuses: ["Revoked" as const],
     },
     { platform: "tdx", tdxImage: TDX_IMAGE, tdxCollateral: { ...good, pckCrl: "" } },
-    { platform: "tdx", tdxImage: TDX_IMAGE, requireCollateral: true },
+    { platform: "tdx", tdxImage: TDX_IMAGE, tdxCollateral: { ...good, pckCrlIssuerChain: "" } },
   ]) {
     await assert.rejects(verifyEvidence(ev, opts), code("invalid_request"), JSON.stringify(opts));
   }
 });
 
-test("an invalid verification time is refused, not serialized as null", async () => {
-  await assert.rejects(
-    verifyEvidence(await evidence(), {
-      platform: "tdx",
-      tdxImage: TDX_IMAGE,
-      tdxCollateral: await collateral(),
-      at: new Date("not a date"),
-    }),
-    code("invalid_request"),
-  );
-});
-
-test("verifyAttestation surfaces the TCB status on the result", async () => {
+test("verifyAttestation surfaces the TCB status on the result", async (t) => {
+  pinClock(OCT_2026, t);
   const nonce = generateNonce();
   const { bundle, meshCaPem } = await buildBundle(nonce, {
     evidence: await evidence(),
     platform: "tdx",
   });
-  const base = {
-    platform: "tdx",
-    requireFreshness: false,
-    tdxImage: TDX_IMAGE,
-    meshCaPem,
-    at: AT,
-  };
+  const base = { platform: "tdx", requireFreshness: false, tdxImage: TDX_IMAGE, meshCaPem };
   const r = await verifyAttestation(bundle, nonce, {
     ...base,
-    tdxCollateral: await collateral(),
+    tdxCollateral: collateral(),
     tdxTcbStatuses: ["UpToDate", "SWHardeningNeeded"],
-    requireCollateral: true,
   });
-  assert.equal(r.collateralVerified, true);
   assert.equal(r.tdxTcb?.status, "UpToDate");
-
-  const unchecked = await verifyAttestation(bundle, nonce, base);
-  assert.equal(unchecked.collateralVerified, false);
-  assert.equal(unchecked.tdxTcb, undefined);
+  await assert.rejects(verifyAttestation(bundle, nonce, base), code("collateral_required"));
 });

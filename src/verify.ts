@@ -2,12 +2,18 @@
 // X.509 chain check, and turns their raw outputs into a pass/fail decision against
 // a caller-supplied policy (expected measurements, platform, freshness binding).
 
-import { verifySnp, verifyAzSnp, verifyAzTdx, verifyTdx } from "./wasm-loader.js";
+import { collateralNeeded, verifyEnvelope } from "./wasm-loader.js";
 import { verifyCertChain, type Certificate, type ChainResult } from "./x509.js";
 import { decodePEM } from "./pem.js";
-import { bytesToHex, base64UrlToBytes, constantTimeEqual, hexToBytes } from "./base64.js";
-import { fail } from "./errors.js";
-import type { Evidence } from "./hcl.js";
+import {
+  bytesToBase64,
+  bytesToHex,
+  base64UrlToBytes,
+  constantTimeEqual,
+  hexToBytes,
+} from "./base64.js";
+import { C8sVerifyError, fail } from "./errors.js";
+import { toWasmEvidence, type Evidence } from "./hcl.js";
 import {
   BINDING_ATTEST_PQ,
   ROUTE_DIGEST_BYTES,
@@ -26,14 +32,12 @@ import {
 import { requireTdxImage, type TdxImage } from "./manifest.js";
 import {
   enforceTdxTcb,
-  isTdxCollateralFailure,
-  tdxCollateralJson,
   validateTdxTcbPolicy,
-  type TdxCollateral,
   type TdxTcbResult,
   type TdxTcbStatus,
   type WasmTcbStatus,
 } from "./tdx-tcb.js";
+import { heldCollateral, validateCollateral, type TdxCollateral } from "./collateral.js";
 import {
   judgePolicyHistory,
   replayMeasuredPolicies,
@@ -50,15 +54,13 @@ import {
   type RtmrPins,
 } from "./pins.js";
 
-/** The WASM hardware verifiers; a parameter so tests can stand in for a quote. */
+/** The WASM hardware verifier; a parameter so tests can stand in for a quote. */
 export interface Verifiers {
-  verifySnp: typeof verifySnp;
-  verifyAzSnp: typeof verifyAzSnp;
-  verifyAzTdx: typeof verifyAzTdx;
-  verifyTdx: typeof verifyTdx;
+  collateralNeeded: typeof collateralNeeded;
+  verify: typeof verifyEnvelope;
 }
 
-const WASM: Verifiers = { verifySnp, verifyAzSnp, verifyAzTdx, verifyTdx };
+const WASM: Verifiers = { collateralNeeded, verify: verifyEnvelope };
 
 // Kept out of the public API so a C8sClient cannot be made to skip the quote.
 const clientVerifiers = new WeakMap<object, Verifiers>();
@@ -139,7 +141,11 @@ export interface VerifyPolicy {
    * enforced only after the chain check — which either anchor provides.
    */
   workloadName?: string;
-  /** validity reference time (default now) */
+  /**
+   * Validity reference time for the mesh certificate chain (default now).
+   * The hardware verifier judges vendor certificates and collateral at the
+   * current clock.
+   */
   at?: Date;
   /**
    * Expected TDX RTMR[3] (96 hex chars), pinned out of band. Optional.
@@ -250,39 +256,29 @@ export interface VerifyPolicy {
   /**
    * DER-encoded AMD KDS CRL for the deployment's processor generation
    * (`https://kdsintf.amd.com/vcek/v1/<product>/crl`), fetched or stapled by
-   * the caller — the WASM verifier cannot reach AMD KDS itself. The bytes
-   * need no transport trust: the verifier checks the CRL's signature against
-   * the bundled AMD root and its thisUpdate/nextUpdate freshness window
-   * before trusting it, then requires the VEK to not be revoked. Supplying it
-   * makes revocation part of the verdict (`collateralVerified: true`); a
-   * supplied CRL that cannot be positively verified fails closed
-   * (`collateral_denied`), never as "skipped". SNP platforms only.
+   * the caller — the WASM verifier cannot reach AMD KDS itself. SNP platforms
+   * only, and required there: every verdict checks the VEK against it, and
+   * without it verification fails with `collateral_required`. The bytes need
+   * no transport trust: the verifier checks the CRL's signature against the
+   * bundled AMD root. A revoked VEK, or a CRL past its nextUpdate (plus a
+   * 7-day grace), fails with `collateral_denied`.
    */
   snpCrl?: Uint8Array;
   /**
    * Intel PCS collateral for the quote, fetched by the caller (Intel PCS sends
-   * no CORS headers, so the browser cannot fetch it). Supplying it makes PCK
-   * revocation, TD QE identity and the TCB status part of the verdict
-   * (`collateralVerified: true`, `tdxTcb` set); collateral that cannot be
-   * positively verified at `at` fails closed (`collateral_denied`).
-   * `platform: "tdx"` only.
+   * no CORS headers, so the browser cannot fetch it). TDX platforms only, and
+   * required there: every verdict checks PCK revocation, the TD QE identity
+   * and the TCB status (`tdxTcb`), and without it verification fails with
+   * `collateral_required`. Revoked or out-of-date collateral fails with
+   * `collateral_denied`.
    */
   tdxCollateral?: TdxCollateral;
   /**
    * TDX TCB statuses the verdict accepts; any other fails with `tcb_denied`.
-   * Default `["UpToDate"]`. A `Revoked` TCB always fails. Requires
-   * `tdxCollateral`.
+   * Default `["UpToDate"]`: list any other status to accept it. `Revoked`
+   * is never accepted. TDX platforms only.
    */
   tdxTcbStatuses?: TdxTcbStatus[];
-  /**
-   * Require the revocation collateral to be verified for the verdict to pass
-   * (production policy). With this set, a result whose collateral was never
-   * checked fails with `collateral_required` instead of verifying with a
-   * warning. Requires `snpCrl` on SNP or `tdxCollateral` on `platform: "tdx"`
-   * — requiring collateral while supplying none could never succeed and is
-   * rejected upfront, as is any other platform.
-   */
-  requireCollateral?: boolean;
 }
 
 export interface AttestationBundle {
@@ -328,25 +324,31 @@ export interface WasmClaims {
   [key: string]: unknown;
 }
 
-/** Parsed JSON result returned by the WASM verifier. */
+/**
+ * The WASM verifier's verdict JSON. A check field is `true` when the rule
+ * held, `false` when it broke, and `null` when no param asked for it.
+ */
 export interface WasmVerifyResult {
-  signature_valid: boolean;
   platform: string;
-  generation?: string;
-  // Present for snp/az-snp; az-tdx has no SNP report version.
-  report_version?: number;
+  passed: boolean;
   report_data_match: boolean | null;
-  /** Init-data comparison result, present only when a digest was supplied. */
+  /** MRCONFIGID (bare TDX) or PCR[8] (az-tdx) against the init-data digest. */
   init_data_match?: boolean | null;
-  collateral_verified?: boolean;
-  /**
-   * RTMR[3] comparison result, present only when a pin was supplied. The
-   * verifier core omits the field entirely when it never performed the
-   * comparison, so `undefined` means "not checked" — never "fine".
-   */
-  rtmr3_match?: boolean | null;
-  /** The evaluated TDX TCB status; present only when collateral was checked. */
+  /** HOST_DATA (bare SNP) or PCR[8] (az-snp) against the init-data digest. */
+  host_data_match?: boolean | null;
+  /** SNP launch digest against the accepted ones. */
+  launch_digest_match?: boolean | null;
+  /** TDX MRTD against the accepted ones. */
+  mrtd_match?: boolean | null;
+  /** RTMR[0..3] against their pins. */
+  rtmr_match?: (boolean | null)[];
+  /** The endorsement key (SNP VEK, TDX PCK) is not revoked. */
+  crl_ok?: boolean | null;
+  min_tcb_met?: boolean | null;
   tcb_status?: WasmTcbStatus | null;
+  tcb_status_accepted?: boolean | null;
+  /** Every piece of collateral the verdict used, e.g. `amd-crl genoa`. */
+  collateral?: { name: string }[];
   claims: WasmClaims;
 }
 
@@ -372,25 +374,10 @@ export interface AttestationResult {
   ok: true;
   platform: string;
   measurement: string;
-  reportVersion: number;
   reportDataMatch: boolean | null;
   /** true only when the identity transcript is hardware-bound (report_data matched). */
   identityBound: boolean;
-  /**
-   * Whether endorsement/revocation collateral was verified as part of this
-   * verdict (for SNP: the AMD KDS CRL's signature and freshness checked, and
-   * the VEK not on it; for TDX: the PCK CRLs, TD QE identity and TCB Info).
-   * `false` means revocation was never checked — the verdict is
-   * hardware-signature- and measurement-complete but not
-   * collateral-complete, and a matching warning says so. Set
-   * {@link VerifyPolicy.requireCollateral} to make `false` a failure instead.
-   */
-  collateralVerified: boolean;
-  /**
-   * The TDX TCB status this verdict evaluated and accepted. Present only when
-   * {@link VerifyPolicy.tdxCollateral} was supplied; absent means the TCB
-   * status was not checked.
-   */
+  /** The TDX TCB status this verdict evaluated and accepted; present on TDX platforms. */
   tdxTcb?: TdxTcbResult;
   /**
    * Verified identity transcript hash used as the HKDF salt. Hardware-bound
@@ -480,50 +467,9 @@ function verdictOf(notProven: string[]): { verdict: Verdict; notProven?: string[
   return notProven.length === 0 ? { verdict: "verified" } : { verdict: "partial", notProven };
 }
 
-// The vTPM (az-snp, az-tdx) and bare-tdx verifiers bind the freshness anchor in
-// the verifier core and FAIL CLOSED — they throw on a mismatch rather than
-// returning a non-throwing report_data_match=false (which is what bare
-// `verify_snp` does). Recognize that specific failure by message so the policy
-// layer can surface it as the precise `report_data_mismatch` code instead of a
-// generic `verification_failed`, and so the soft (requireFreshness=false) path
-// can tell a freshness mismatch apart from a real hardware/signature failure.
-function isFreshnessMismatch(e: unknown): boolean {
-  const msg = String((e as { message?: unknown })?.message ?? e);
-  return /report_data mismatch|TPM nonce (length )?mismatch/i.test(msg);
-}
-
 /** Best-effort error message for embedding in a typed failure. */
 function errMessage(e: unknown): string {
   return String((e as { message?: unknown })?.message ?? e);
-}
-
-/**
- * The SNP verifiers fail closed (throw) when the reported TCB is below the
- * supplied floor. Recognise that throw by message so it surfaces as the
- * precise `tcb_denied` code — a caller telling "unpatched platform" apart
- * from "broken evidence" needs the codes to differ.
- */
-function isTcbBelowFloor(e: unknown): boolean {
-  return /below minimum/i.test(errMessage(e));
-}
-
-/**
- * A supplied CRL that fails any of its own checks (signature, freshness,
- * parse) or names the VEK throws inside the verifier. Recognise it so the
- * failure surfaces as `collateral_denied` rather than the generic
- * `verification_failed` used for chain and signature failures.
- */
-function isCollateralFailure(e: unknown): boolean {
-  return /CRL check|revoked/i.test(errMessage(e));
-}
-
-/** Map a tagged TDX collateral throw to its precise code; no-op otherwise. */
-function failTdxCollateral(e: unknown): void {
-  if (!isTdxCollateralFailure(e)) return;
-  if (errMessage(e).includes("TCB status is Revoked")) {
-    fail("tcb_denied", "TDX TCB status is Revoked", { cause: e });
-  }
-  fail("collateral_denied", `TDX collateral check failed: ${errMessage(e)}`, { cause: e });
 }
 
 /**
@@ -531,9 +477,10 @@ function failTdxCollateral(e: unknown): void {
  * bare-metal tag and the cloud-prefixed ones name one TEE, so every TDX-only
  * policy rule applies to all of them.
  *
- * Kept apart from the routing tags used elsewhere in this file, which must stay
- * exact — routing picks a verifier entry point (bare DCAP vs. the vTPM path),
- * while the *policy class* must not depend on which cloud stamped the evidence.
+ * Kept apart from the platform tags used elsewhere in this file, which must
+ * stay exact — the tag picks how the verifier reads the evidence (bare DCAP
+ * vs. the vTPM path), while the *policy class* must not depend on which cloud
+ * stamped the evidence.
  * Conflating the two is how az-tdx used to escape the measurement policy
  * outright: its MRTD surfaces as `claims.launch_digest` and it carries
  * `platform_data.rtmr_*` exactly like bare TDX, yet an image tuple or an
@@ -552,19 +499,19 @@ function isTdxPlatform(platform: string): boolean {
 const TDX_PLATFORM_LIST = [...TDX_PLATFORMS].map((p) => JSON.stringify(p)).join(" | ");
 
 /**
- * The platforms this library's SNP-only policy rules (minTcb, snpCrl,
- * requireCollateral) apply to — the two SNP routing tags the verifier
- * dispatches on.
+ * The platforms this library's SNP-only policy rules (minTcb, snpCrl) apply
+ * to.
  */
 const SNP_PLATFORMS = new Set(["snp", "az-snp"]);
 
 /** How the SNP-only policy rules name the platforms they accept. */
 const SNP_PLATFORM_LIST = [...SNP_PLATFORMS].map((p) => JSON.stringify(p)).join(" | ");
 
-/**
- * The platform tags the verifier dispatches on, compared exactly: anything
- * else would fall through to the bare-SNP entry point.
- */
+function isSnpPlatform(platform: string): boolean {
+  return SNP_PLATFORMS.has(platform.trim().toLowerCase());
+}
+
+/** The platform tags this library verifies, compared exactly. */
 const ROUTED_PLATFORMS = new Set(["snp", "az-snp", "tdx", "az-tdx"]);
 
 function validatePlatform(platform: string): void {
@@ -588,133 +535,270 @@ function isSpl(v: unknown): v is number {
   return typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 255;
 }
 
-/**
- * Validate the SNP collateral/TCB policy fields shared by
- * {@link VerifyPolicy} and {@link VerifyEvidenceOptions}, failing closed on
- * any pin the verifier could not enforce.
- */
-function validateSnpPolicy(
-  platform: string,
-  minTcb: SnpMinTcb | undefined,
-  snpCrl: Uint8Array | undefined,
-  requireCollateral: boolean | undefined,
-  tdxCollateral: TdxCollateral | undefined,
-): void {
-  const isSnp = SNP_PLATFORMS.has(platform.trim().toLowerCase());
-  if (minTcb !== undefined) {
-    if (!isSnp) {
-      fail(
-        "invalid_request",
-        `minTcb requires an SNP platform (${SNP_PLATFORM_LIST}; got ${JSON.stringify(platform)}): the SEV-SNP TCB floor has no meaning elsewhere, so the pin could not be enforced`,
-      );
-    }
-    const { bootloader, tee, snp, microcode, fmc } = minTcb;
-    if (
-      !isSpl(bootloader) ||
-      !isSpl(tee) ||
-      !isSpl(snp) ||
-      !isSpl(microcode) ||
-      (fmc !== undefined && !isSpl(fmc))
-    ) {
-      fail(
-        "invalid_request",
-        "minTcb components (bootloader, tee, snp, microcode, and optional fmc) must each be an integer 0–255",
-      );
-    }
-  }
-  if (snpCrl !== undefined) {
-    if (!isSnp) {
-      fail(
-        "invalid_request",
-        `snpCrl requires an SNP platform (${SNP_PLATFORM_LIST}; got ${JSON.stringify(platform)}): the AMD KDS CRL vouches for SNP endorsement keys only`,
-      );
-    }
-    if (!(snpCrl instanceof Uint8Array) || snpCrl.length === 0) {
-      fail("invalid_request", "snpCrl must be the non-empty DER bytes of the AMD KDS CRL");
-    }
-  }
-  if (requireCollateral) {
-    if (platform === "tdx") {
-      if (tdxCollateral === undefined) {
-        fail(
-          "invalid_request",
-          "requireCollateral is set but no tdxCollateral is supplied: the verifier has no collateral to verify, so the requirement could never be met — fetch the Intel PCS collateral and pass it as tdxCollateral",
-        );
-      }
-      return;
-    }
-    if (!isSnp) {
-      fail(
-        "invalid_request",
-        `requireCollateral requires an SNP platform (${SNP_PLATFORM_LIST}) or "tdx" (got ${JSON.stringify(platform)}): the browser verifier has no collateral path there, so the requirement could never be met`,
-      );
-    }
-    if (snpCrl === undefined) {
-      fail(
-        "invalid_request",
-        "requireCollateral is set but no snpCrl is supplied: the verifier has no collateral to verify, so the requirement could never be met — fetch the AMD KDS CRL and pass it as snpCrl",
-      );
-    }
-  }
-}
-
-/** Serialize a validated minTcb to the SnpTcb JSON the WASM verifier takes. */
-function minTcbJson(minTcb: SnpMinTcb | undefined): string | undefined {
-  if (minTcb === undefined) return undefined;
-  const { bootloader, tee, snp, microcode, fmc } = minTcb;
-  return JSON.stringify({ bootloader, tee, snp, microcode, ...(fmc !== undefined ? { fmc } : {}) });
-}
-
-/**
- * Enforce the collateral outcome against the policy, using the VERIFIED
- * result as the source of truth: a supplied CRL (or an explicit
- * requireCollateral) demands `collateral_verified === true` — a verifier
- * build that silently dropped the argument must never read as verified.
- * Returns whether collateral was verified; when it was not and the policy
- * tolerates that, the gap is surfaced as a warning instead.
- */
-function enforceCollateralPolicy(
-  result: WasmVerifyResult,
-  platform: string,
-  supplied: boolean,
-  requireCollateral: boolean | undefined,
-  warnings: string[],
-): boolean {
-  const verified = result.collateral_verified === true;
-  if (verified) return true;
-  if (supplied || requireCollateral) {
+/** Validate a minimum SNP TCB floor; SNP platforms only. */
+function validateMinTcb(platform: string, minTcb: SnpMinTcb | undefined): void {
+  if (minTcb === undefined) return;
+  if (!isSnpPlatform(platform)) {
     fail(
-      "collateral_required",
-      "revocation collateral was not verified (no collateral_verified in the result) — refusing to report a collateral policy that was never enforced",
+      "invalid_request",
+      `minTcb requires an SNP platform (${SNP_PLATFORM_LIST}; got ${JSON.stringify(platform)}): the SEV-SNP TCB floor has no meaning elsewhere, so the pin could not be enforced`,
     );
   }
-  const p = platform.trim().toLowerCase();
-  warnings.push(
-    SNP_PLATFORMS.has(p)
-      ? "endorsement-key revocation was not checked: no snpCrl supplied, so an AMD-revoked " +
-          "VEK would still verify. Fetch the AMD KDS CRL for the deployment's generation and " +
-          "pass it as snpCrl (and set requireCollateral in production policy)"
-      : p === "tdx"
-        ? "DCAP collateral (PCK CRL, TCB status, QE identity) was not checked: no " +
-          "tdxCollateral supplied, so a revoked PCK certificate or an out-of-date TCB would " +
-          "still verify. Fetch the Intel PCS collateral and pass it as tdxCollateral (and set " +
-          "requireCollateral in production policy)"
-        : "DCAP collateral (PCK CRL, TCB status, QE identity) was not checked: the browser " +
-          "verifier has no collateral path for this platform; use the native verifier where " +
-          "revocation must be part of the verdict",
+  const { bootloader, tee, snp, microcode, fmc } = minTcb;
+  if (
+    !isSpl(bootloader) ||
+    !isSpl(tee) ||
+    !isSpl(snp) ||
+    !isSpl(microcode) ||
+    (fmc !== undefined && !isSpl(fmc))
+  ) {
+    fail(
+      "invalid_request",
+      "minTcb components (bootloader, tee, snp, microcode, and optional fmc) must each be an integer 0–255",
+    );
+  }
+}
+
+/** The collateral policy {@link VerifyPolicy} and {@link VerifyEvidenceOptions} share. */
+interface CollateralOptions {
+  minTcb?: SnpMinTcb;
+  snpCrl?: Uint8Array;
+  tdxCollateral?: TdxCollateral;
+  tdxTcbStatuses?: TdxTcbStatus[];
+}
+
+/** Validate the collateral policy; returns the TDX TCB statuses to accept. */
+function validateCollateralPolicy(
+  platform: string,
+  o: CollateralOptions,
+): readonly TdxTcbStatus[] | undefined {
+  validateMinTcb(platform, o.minTcb);
+  validateCollateral(
+    isSnpPlatform(platform),
+    isTdxPlatform(platform),
+    platform,
+    o.snpCrl,
+    o.tdxCollateral,
   );
-  return false;
+  return validateTdxTcbPolicy(isTdxPlatform(platform), platform, o.tdxTcbStatuses);
+}
+
+/** What the hardware verifier is asked to enforce. */
+interface HardwareRequest extends CollateralOptions {
+  platform: string;
+  evidence: Evidence;
+  /** The freshness anchor to enforce, when enforced. */
+  reportData?: Uint8Array;
+  initData?: Uint8Array;
+  /** Accepted launch digests (hex); empty accepts any. */
+  measurements: string[];
+  /** RTMR pins (hex) compared exactly. */
+  rtmrs: { 1?: string; 2?: string; 3?: string };
+  tcbStatuses?: readonly TdxTcbStatus[];
+  /** The SEV-SNP generation the VEK chain must be AMD's for. */
+  generation?: string;
+}
+
+/** The attestation-rs params for `req`, keyed by its platform. */
+function policiesFor(req: HardwareRequest): string {
+  const b64 = (hex: string) => bytesToBase64(hexToBytes(hex.toLowerCase()));
+  const params: Record<string, unknown> = {};
+  if (req.reportData !== undefined) params.report_data = bytesToBase64(req.reportData);
+  const digests = req.measurements.length > 0 ? req.measurements.map(b64) : undefined;
+  if (isSnpPlatform(req.platform)) {
+    if (req.initData !== undefined) params.host_data = bytesToBase64(req.initData);
+    if (digests !== undefined) params.launch_digest = digests;
+    if (req.minTcb !== undefined) {
+      const { bootloader, tee, snp, microcode, fmc } = req.minTcb;
+      params.min_tcb = { bootloader, tee, snp, microcode, ...(fmc !== undefined ? { fmc } : {}) };
+    }
+  } else {
+    if (req.initData !== undefined) params.init_data = bytesToBase64(req.initData);
+    if (digests !== undefined) params.mrtd = digests;
+    for (const i of [1, 2, 3] as const) {
+      const pin = req.rtmrs[i];
+      if (pin !== undefined) params[`rtmr${i}`] = [b64(pin)];
+    }
+    params.accepted_tcb_statuses = req.tcbStatuses;
+  }
+  return JSON.stringify({ [req.platform]: params });
+}
+
+/**
+ * Verify the evidence in WASM with every pin in `req` pushed into the
+ * verifier, then check the verdict holds each of them: a field the verifier
+ * left unchecked fails closed, so a build that ignored a param can never
+ * read as a pin that held.
+ */
+async function verifyHardware(
+  verifiers: Verifiers,
+  req: HardwareRequest,
+): Promise<WasmVerifyResult> {
+  const evidence = req.platform === "snp" ? toWasmEvidence(req.evidence) : req.evidence;
+  const envelope = JSON.stringify({ platform: req.platform, evidence });
+  const policies = policiesFor(req);
+  let result: WasmVerifyResult;
+  try {
+    const needed = JSON.parse(await verifiers.collateralNeeded(envelope)) as string[];
+    const held = heldCollateral(needed, req.snpCrl, req.tdxCollateral);
+    result = JSON.parse(
+      await verifiers.verify(envelope, policies, JSON.stringify(held)),
+    ) as WasmVerifyResult;
+  } catch (e) {
+    if (e instanceof C8sVerifyError) throw e;
+    verifierFailure(e, req);
+  }
+  if (result.platform !== req.platform) {
+    fail("verification_failed", `unexpected platform ${result.platform}, want ${req.platform}`);
+  }
+  const unchecked = requested(req).filter((field) => checkOf(result, field) !== true);
+  if (result.passed !== true || unchecked.length > 0) {
+    rejectWith(unchecked.length > 0 ? unchecked : ["passed"], result, req);
+  }
+  if (req.generation !== undefined) {
+    const crl = `amd-crl ${req.generation.toLowerCase()}`;
+    if (!result.collateral?.some((c) => c.name === crl)) {
+      fail(
+        "verification_failed",
+        `the verifier did not check the VEK against AMD's ${req.generation} chain, the pinned generation`,
+        { details: { pinned: req.generation, collateral: result.collateral?.map((c) => c.name) } },
+      );
+    }
+  }
+  return result;
+}
+
+/** The verdict fields that must be `true` for `req`. */
+function requested(req: HardwareRequest): string[] {
+  const snp = isSnpPlatform(req.platform);
+  const fields = ["crl_ok"];
+  if (req.reportData !== undefined) fields.push("report_data_match");
+  if (req.initData !== undefined) fields.push(snp ? "host_data_match" : "init_data_match");
+  if (req.measurements.length > 0) fields.push(snp ? "launch_digest_match" : "mrtd_match");
+  if (req.minTcb !== undefined) fields.push("min_tcb_met");
+  if (!snp) {
+    fields.push("tcb_status_accepted");
+    for (const i of [1, 2, 3] as const) {
+      if (req.rtmrs[i] !== undefined) fields.push(`rtmr_match[${i}]`);
+    }
+  }
+  return fields;
+}
+
+function checkOf(result: WasmVerifyResult, field: string): unknown {
+  const rtmr = /^rtmr_match\[(\d)\]$/.exec(field);
+  if (rtmr) return result.rtmr_match?.[Number(rtmr[1])];
+  return (result as unknown as Record<string, unknown>)[field];
+}
+
+/** Map a verifier throw to its typed failure. */
+function verifierFailure(e: unknown, req: HardwareRequest): never {
+  const kind = (e as { kind?: unknown })?.kind;
+  if (kind === "policy_rejected") {
+    const { failures, result } = e as { failures?: unknown; result?: unknown };
+    rejectWith(
+      Array.isArray(failures) ? failures.map(String) : [],
+      result as WasmVerifyResult | undefined,
+      req,
+      e,
+    );
+  }
+  if (kind === "collateral_unavailable") {
+    fail("collateral_required", `the verifier lacks collateral: ${errMessage(e)}`, { cause: e });
+  }
+  if (kind === "bad_request") {
+    fail("invalid_request", `the verifier refused the policy: ${errMessage(e)}`, { cause: e });
+  }
+  fail("verification_failed", `hardware attestation failed: ${errMessage(e)}`, { cause: e });
+}
+
+/**
+ * Fail with the code of the most significant broken rule. `details.failures`
+ * lists every rule the verifier names, `details.result` is its verdict.
+ */
+function rejectWith(
+  failures: string[],
+  result: WasmVerifyResult | undefined,
+  req: HardwareRequest,
+  cause?: unknown,
+): never {
+  const has = (...names: string[]) => failures.some((f) => names.includes(f));
+  const base = { failures, ...(result !== undefined ? { result } : {}) };
+  const opts = (details: Record<string, unknown> = {}) => ({
+    details: { ...details, ...base },
+    cause,
+  });
+  const listed = failures.join(", ");
+  if (has("crl_ok") || failures.some((f) => f.startsWith("collateral "))) {
+    fail(
+      "collateral_denied",
+      `the endorsement key is revoked, or the revocation collateral is out of date (${listed})`,
+      opts(),
+    );
+  }
+  if (has("tcb_status_accepted")) {
+    const tcb = result?.tcb_status;
+    fail(
+      "tcb_denied",
+      `TDX TCB status is ${tcb?.tcb_status}, not one of the accepted ${req.tcbStatuses?.join(", ")}: genuine silicon, but platform firmware or configuration the policy does not accept`,
+      opts({ status: tcb?.tcb_status, fmspc: tcb?.fmspc, accepted: req.tcbStatuses }),
+    );
+  }
+  if (has("min_tcb_met")) {
+    fail(
+      "tcb_denied",
+      "reported SNP TCB is below the pinned minimum: genuine silicon, but platform firmware older than the policy floor",
+      opts({ minTcb: req.minTcb }),
+    );
+  }
+  if (has("report_data_match")) {
+    fail(
+      "report_data_mismatch",
+      "report_data does not bind the expected session and identity transcript (stale or substituted evidence)",
+      opts({
+        expected: req.reportData && bytesToHex(req.reportData),
+        got: result?.claims.report_data,
+      }),
+    );
+  }
+  if (has("init_data_match", "host_data_match")) {
+    fail(
+      "init_data_denied",
+      "the evidence commits an init-data digest other than initDataHash",
+      opts({ expected: req.initData && bytesToHex(req.initData) }),
+    );
+  }
+  if (has("launch_digest_match", "mrtd_match")) {
+    const measurement = String(result?.claims.launch_digest).toLowerCase();
+    fail(
+      "measurement_denied",
+      `launch digest ${measurement} is not in the allowlist`,
+      opts({ measurement, allowed: req.measurements.map((m) => m.toLowerCase()) }),
+    );
+  }
+  for (const i of [1, 2] as const) {
+    if (has(`rtmr_match[${i}]`)) {
+      fail(
+        "rtmr_denied",
+        `RTMR[${i}] (guest ${i === 1 ? "kernel" : "rootfs"}) is not the pinned value: the TD is not running the pinned guest image, even though its launch digest may match`,
+        opts({ register: `rtmr_${i}`, expected: req.rtmrs[i] }),
+      );
+    }
+  }
+  if (has("rtmr_match[3]")) {
+    fail(
+      "rtmr3_denied",
+      "RTMR[3] does not match the pinned value: this is a genuine TEE, but not the deployment the pin was taken from",
+      opts({ register: "rtmr_3", expected: req.rtmrs[3] }),
+    );
+  }
+  fail("verification_failed", `the verifier rejected the evidence: ${listed}`, opts());
 }
 
 /** The TDX verifier reports the registers under claims.platform_data. */
 function rtmrFromClaims(result: WasmVerifyResult, idx: number): unknown {
   const pd = result.claims.platform_data as Record<string, unknown> | undefined;
   return pd?.[`rtmr_${idx}`];
-}
-
-function rtmr3FromClaims(result: WasmVerifyResult): string {
-  const rtmr3 = rtmrFromClaims(result, 3);
-  return typeof rtmr3 === "string" ? rtmr3 : "";
 }
 
 /** The exact register encoding the claims carry: 96 lowercase hex chars. */
@@ -773,17 +857,6 @@ function enforceRegisterPin(
 }
 
 /**
- * The TDX verifier throws on an RTMR[3] mismatch (it fails closed rather than
- * only reporting), so recognise that specific throw and surface it as
- * rtmr3_denied instead of the generic verification_failed used for chain and
- * signature failures. A caller distinguishing "wrong cluster" from "broken
- * evidence" needs the codes to differ.
- */
-function isRtmr3Mismatch(e: unknown): boolean {
-  return /RTMR\[3\] does not match/i.test(errMessage(e));
-}
-
-/**
  * Enforce the RTMR[3] pin against the verified claims. With measured policies
  * the register may also be the pin extended by a prefix of them; that prefix
  * is returned (empty when the register equals the pin) for
@@ -792,43 +865,29 @@ function isRtmr3Mismatch(e: unknown): boolean {
  */
 export function enforceRtmr3Pin(
   result: WasmVerifyResult,
-  isTdx: boolean,
   pin: Uint8Array,
   measured: string[],
 ): string[] {
   const want = bytesToHex(pin);
-  if (measured.length === 0) {
-    // Bare TDX takes the pin as a verifier argument and fails closed inside
-    // WASM, but do not rely on that alone: an older or substituted build that
-    // ignored the argument would return a valid-looking result with the field
-    // absent. `undefined` means the comparison never ran, which is a failure.
-    if (isTdx && result.rtmr3_match !== true) {
+  const got = rtmrFromClaims(result, 3);
+  if (
+    measured.length > 0 &&
+    typeof got === "string" &&
+    CLAIM_REGISTER_HEX.test(got) &&
+    got !== want
+  ) {
+    const replayed = replayMeasuredPolicies(want, measured, got);
+    if (replayed === undefined) {
       fail(
         "rtmr3_denied",
-        result.rtmr3_match === false
-          ? "RTMR[3] does not match the pinned value: this is a genuine TEE, but not the deployment the pin was taken from"
-          : "RTMR[3] was not checked by the verifier (no rtmr3_match in the result) — refusing to report a pin that was never enforced",
-        { details: { expected: want, got: rtmr3FromClaims(result) } },
+        "RTMR[3] does not match the pinned value, and the node's measured policy list " +
+          "does not replay from it: this is a genuine TEE, but not the deployment the pin " +
+          "was taken from",
+        { details: { expected: want, got, measuredPolicies: measured } },
       );
     }
-  } else {
-    const got = rtmrFromClaims(result, 3);
-    if (typeof got === "string" && CLAIM_REGISTER_HEX.test(got) && got !== want) {
-      const replayed = replayMeasuredPolicies(want, measured, got);
-      if (replayed === undefined) {
-        fail(
-          "rtmr3_denied",
-          "RTMR[3] does not match the pinned value, and the node's measured policy list " +
-            "does not replay from it: this is a genuine TEE, but not the deployment the pin " +
-            "was taken from",
-          { details: { expected: want, got, measuredPolicies: measured } },
-        );
-      }
-      return replayed;
-    }
+    return replayed;
   }
-  // The verified claim is where the pin is enforced on az-tdx, whose vTPM
-  // entry point takes no RTMR[3] argument; bare TDX runs the same comparison.
   enforceRegisterPin(result, 3, "deployment identity", want, "rtmr3_denied");
   return [];
 }
@@ -852,11 +911,16 @@ function acceptedMeasurements(
   tdxImage: TdxImage | undefined,
 ): string[] {
   if (measurements !== undefined) {
-    if (
-      !Array.isArray(measurements) ||
-      !measurements.every((measurement) => typeof measurement === "string")
-    ) {
+    if (!Array.isArray(measurements)) {
       fail("invalid_request", "measurements must be an array of hex strings");
+    }
+    for (const m of measurements) {
+      if (typeof m !== "string" || !/^[0-9a-fA-F]{96}$/.test(m)) {
+        fail(
+          "invalid_request",
+          `measurements entry ${JSON.stringify(m)} is not 96 hex characters (SHA-384)`,
+        );
+      }
     }
     if (tdxImage !== undefined && measurements.length > 0) {
       fail(
@@ -1031,13 +1095,7 @@ function validatePolicy(policy: VerifyPolicy): ResolvedPins {
       "verification requires a non-empty measurement allowlist, or tdxImage on TDX",
     );
   }
-  validateSnpPolicy(
-    policy.platform ?? "snp",
-    policy.minTcb,
-    policy.snpCrl,
-    policy.requireCollateral,
-    policy.tdxCollateral,
-  );
+  validateCollateralPolicy(policy.platform ?? "snp", policy);
   return pins;
 }
 
@@ -1225,167 +1283,6 @@ async function prepareIdentity(
   };
 }
 
-async function verifyHardwareAttestation(
-  verifiers: Verifiers,
-  bundle: AttestationBundle,
-  expected: Uint8Array,
-  wantPlatform: string,
-  requireFreshness: boolean,
-  pinnedGeneration?: string,
-  expectedRtmr3?: Uint8Array,
-  minTcb?: SnpMinTcb,
-  snpCrl?: Uint8Array,
-  tdxCollateral?: string,
-  measured: string[] = [],
-  initDataHash?: Uint8Array,
-): Promise<{ result: WasmVerifyResult; measuredPolicies: string[] }> {
-  // The Azure vTPM platforms (az-snp, az-tdx) get full verification (HCL report
-  // + vTPM quote + hardware quote), with the transcript checked against the TPM
-  // quote's extraData. Bare tdx verifies the TD quote + DCAP chain directly,
-  // and bare snp the SNP report only, each checking the transcript against the
-  // quote's report_data. All return the same result shape, so the policy checks
-  // stay platform-agnostic.
-  const isAzSnp = wantPlatform === "az-snp";
-  const isAzTdx = wantPlatform === "az-tdx";
-  const isTdx = wantPlatform === "tdx";
-  // These verifiers fail closed (throw) on a freshness mismatch, so in soft
-  // mode (requireFreshness=false) we omit the anchor to get a non-throwing
-  // result and warn later; bare snp returns a non-throwing bool either way.
-  const failsClosedOnMismatch = isAzSnp || isAzTdx || isTdx;
-  const hardAnchor = requireFreshness ? expected : undefined;
-  // WASM compares RTMR[3] to the pin exactly, so a measured history is
-  // replayed against the verified claim instead.
-  const wasmRtmr3 = measured.length === 0 ? expectedRtmr3 : undefined;
-  // `generation` is the one responder-supplied field that reaches a
-  // verification decision. It is safe unpinned because it is authenticated
-  // rather than asserted — it selects the VCEK/ASK/ARK chain the report is
-  // verified against, so a wrong value fails that chain instead of relaxing
-  // anything. When the caller does pin it, the disagreement is reported here
-  // as a policy decision rather than surfacing later as an opaque chain
-  // failure. Checked outside the try so it is not re-wrapped as one.
-  if (pinnedGeneration !== undefined && bundle.generation !== pinnedGeneration) {
-    fail(
-      "verification_failed",
-      `attestation bundle declares SNP generation ${JSON.stringify(bundle.generation)}, ` +
-        `not the pinned ${JSON.stringify(pinnedGeneration)}`,
-      { details: { declared: bundle.generation, pinned: pinnedGeneration } },
-    );
-  }
-  let result: WasmVerifyResult;
-  try {
-    let out: string;
-    const tcbFloor = minTcbJson(minTcb);
-    if (isAzSnp)
-      out = await verifiers.verifyAzSnp(
-        JSON.stringify(bundle.evidence),
-        hardAnchor,
-        initDataHash,
-        tcbFloor,
-        snpCrl,
-      );
-    else if (isAzTdx)
-      out = await verifiers.verifyAzTdx(JSON.stringify(bundle.evidence), hardAnchor, initDataHash);
-    else if (isTdx)
-      out = await verifiers.verifyTdx(
-        JSON.stringify(bundle.evidence),
-        hardAnchor,
-        initDataHash,
-        wasmRtmr3,
-        tdxCollateral,
-      );
-    else
-      out = await verifiers.verifySnp(
-        bundle.evidence,
-        pinnedGeneration ?? bundle.generation,
-        expected,
-        tcbFloor,
-        snpCrl,
-      );
-    result = JSON.parse(out) as WasmVerifyResult;
-  } catch (e) {
-    if (failsClosedOnMismatch && requireFreshness && isFreshnessMismatch(e)) {
-      fail(
-        "report_data_mismatch",
-        "report_data does not bind this session transcript (stale or substituted evidence)",
-        { details: { expected: bytesToHex(expected) }, cause: e },
-      );
-    }
-    if (wasmRtmr3 !== undefined && isRtmr3Mismatch(e)) {
-      fail(
-        "rtmr3_denied",
-        "RTMR[3] does not match the pinned value: this is a genuine TEE, but not the deployment the pin was taken from",
-        { details: { expected: bytesToHex(wasmRtmr3) }, cause: e },
-      );
-    }
-    failInitDataMismatch(e, initDataHash);
-    if (minTcb !== undefined && isTcbBelowFloor(e)) {
-      fail(
-        "tcb_denied",
-        "reported SNP TCB is below the pinned minimum: genuine silicon, but platform firmware older than the policy floor",
-        { details: { minTcb }, cause: e },
-      );
-    }
-    if (snpCrl !== undefined && isCollateralFailure(e)) {
-      fail("collateral_denied", `endorsement-key collateral check failed: ${errMessage(e)}`, {
-        cause: e,
-      });
-    }
-    if (tdxCollateral !== undefined) failTdxCollateral(e);
-    fail("verification_failed", `hardware attestation failed: ${errMessage(e)}`, { cause: e });
-  }
-
-  if (result.signature_valid !== true) {
-    fail("verification_failed", "attestation signature is not valid");
-  }
-  if (result.platform !== wantPlatform) {
-    fail("verification_failed", `unexpected platform ${result.platform}, want ${wantPlatform}`);
-  }
-  enforceInitData(result, wantPlatform, initDataHash);
-  const measuredPolicies =
-    expectedRtmr3 === undefined ? [] : enforceRtmr3Pin(result, isTdx, expectedRtmr3, measured);
-  return { result, measuredPolicies };
-}
-
-// The second form is the Azure verifiers refusing a quote without PCR[8]:
-// the pin was never compared, which is a denial, not a broken verifier.
-const INIT_DATA_DENIED = /init_data \/ host_data mismatch|init_data check requires PCR\[/i;
-
-/** Map the verifier's init-data mismatch throw to `init_data_denied`; no-op otherwise. */
-function failInitDataMismatch(e: unknown, pin: Uint8Array | undefined): void {
-  if (pin === undefined || !INIT_DATA_DENIED.test(errMessage(e))) return;
-  fail("init_data_denied", "the evidence commits an init-data digest other than initDataHash", {
-    details: { expected: bytesToHex(pin) },
-    cause: e,
-  });
-}
-
-/**
- * Require the init-data comparison to have run and matched. Bare SNP's
- * verifier takes no init-data argument, so HOST_DATA is compared in the
- * verified claims; an absent claim fails, since it was never compared.
- */
-function enforceInitData(
-  result: WasmVerifyResult,
-  platform: string,
-  pin: Uint8Array | undefined,
-): void {
-  if (pin === undefined) return;
-  if (platform !== "snp") {
-    if (result.init_data_match !== true) {
-      fail("init_data_denied", "the verifier did not confirm initDataHash", {
-        details: { expected: bytesToHex(pin), got: result.init_data_match },
-      });
-    }
-    return;
-  }
-  const got = result.claims.init_data;
-  if (typeof got !== "string" || got.toLowerCase() !== bytesToHex(pin)) {
-    fail("init_data_denied", "the evidence's HOST_DATA is not initDataHash", {
-      details: { expected: bytesToHex(pin), got },
-    });
-  }
-}
-
 /** RTMR[1]/RTMR[2] pins set by hand, as `rtmrsPinned` entries. */
 function enforceManualRegisterPins(result: WasmVerifyResult, pins: RegisterPins): string[] {
   const out: string[] = [];
@@ -1540,59 +1437,52 @@ export async function verifyAttestationWith(
   const rtmr3 = pins.registers.rtmr3;
   const warnings: string[] = [];
   const wantPlatform = policy.platform ?? "snp";
-  const acceptedTcb = validateTdxTcbPolicy(
-    wantPlatform,
-    policy.tdxCollateral,
-    policy.tdxTcbStatuses,
-  );
+  const acceptedTcb = validateCollateralPolicy(wantPlatform, policy);
   const requireFreshness = policy.requireFreshness !== false;
   const keyExchange = decodeKeyExchange(bundle, nonce, expectedXwingEk);
   const identity = await prepareIdentity(bundle, keyExchange, nonce, policy, warnings);
+  // `generation` is the one responder-supplied field that reaches a verdict.
+  // It is safe unpinned: the verifier picks the VEK chain from the report
+  // itself. A pin makes a disagreement a stated policy decision.
+  if (policy.generation !== undefined && bundle.generation !== policy.generation) {
+    fail(
+      "verification_failed",
+      `attestation bundle declares SNP generation ${JSON.stringify(bundle.generation)}, ` +
+        `not the pinned ${JSON.stringify(policy.generation)}`,
+      { details: { declared: bundle.generation, pinned: policy.generation } },
+    );
+  }
   // The list never widens anything: without the pin it is not even read.
   const measured = rtmr3 === undefined ? [] : validateMeasuredPolicies(bundle.measured_policies);
-  const { result, measuredPolicies } = await verifyHardwareAttestation(
-    verifiers,
-    bundle,
-    identity.transcript,
-    wantPlatform,
-    requireFreshness,
-    policy.generation,
-    rtmr3 === undefined ? undefined : decodeRtmr3(rtmr3),
-    policy.minTcb,
-    policy.snpCrl,
-    policy.tdxCollateral === undefined
-      ? undefined
-      : tdxCollateralJson(policy.tdxCollateral, policy.at),
-    measured,
-    pins.initDataHash,
-  );
-  const collateralVerified = enforceCollateralPolicy(
-    result,
-    wantPlatform,
-    policy.snpCrl !== undefined || policy.tdxCollateral !== undefined,
-    policy.requireCollateral,
-    warnings,
-  );
+  // With an image tuple its MRTD is the only accepted launch digest.
+  const accepted = acceptedMeasurements(policy.measurements, policy.tdxImage);
+  const result = await verifyHardware(verifiers, {
+    ...policy,
+    platform: wantPlatform,
+    evidence: bundle.evidence,
+    reportData: requireFreshness ? identity.transcript : undefined,
+    initData: pins.initDataHash,
+    measurements: accepted,
+    rtmrs: {
+      1: policy.tdxImage?.rtmr1 ?? pins.registers.rtmr1,
+      2: policy.tdxImage?.rtmr2 ?? pins.registers.rtmr2,
+      // The verifier compares RTMR[3] to the pin exactly, so a measured
+      // history is replayed against the verified claim instead.
+      3: measured.length === 0 ? rtmr3 : undefined,
+    },
+    tcbStatuses: acceptedTcb,
+  });
+  const measuredPolicies =
+    rtmr3 === undefined ? [] : enforceRtmr3Pin(result, decodeRtmr3(rtmr3), measured);
   const tdxTcb =
-    acceptedTcb === undefined
-      ? undefined
-      : enforceTdxTcb(result.tcb_status, collateralVerified, acceptedTcb);
-  // With an image tuple its MRTD is the only accepted launch digest;
-  // RTMR[1]/[2] are compared exactly below.
-  const measurement = verifyMeasurement(
-    result,
-    acceptedMeasurements(policy.measurements, policy.tdxImage),
-  );
+    acceptedTcb === undefined ? undefined : enforceTdxTcb(result.tcb_status, acceptedTcb);
+  const measurement = verifyMeasurement(result, accepted);
   const rtmrsPinned: string[] = [];
   if (policy.tdxImage !== undefined) {
     rtmrsPinned.push(...enforceTdxImagePins(result, policy.tdxImage));
   }
   rtmrsPinned.push(...enforceManualRegisterPins(result, pins.registers));
-  if (rtmr3 !== undefined) {
-    // Enforced above by verifyHardwareAttestation; recorded here so the
-    // result reports every register the verdict pinned.
-    rtmrsPinned.push(`3:${rtmr3}`);
-  }
+  if (rtmr3 !== undefined) rtmrsPinned.push(`3:${rtmr3}`);
   verifyFreshness(result, identity.transcript, requireFreshness, warnings);
   await verifyMeshIdentityProof(
     identity.proof,
@@ -1652,10 +1542,8 @@ export async function verifyAttestationWith(
     ok: true,
     platform: result.platform,
     measurement,
-    reportVersion: result.report_version ?? 0,
     reportDataMatch: result.report_data_match,
     identityBound: result.report_data_match === true,
-    collateralVerified,
     ...(tdxTcb !== undefined ? { tdxTcb } : {}),
     keyAgreementContext: identity.transcript,
     keyExchange,
@@ -1705,8 +1593,9 @@ function certInfo(chain: ChainResult): CertInfo {
 
 export interface VerifyEvidenceOptions {
   /**
-   * "milan" | "genoa" | "turin"; required for "snp", ignored for "az-snp"
-   * (auto-detected from CPUID) and the TDX platforms
+   * SEV-SNP generation ("milan" | "genoa" | "turin") the VEK must chain to;
+   * optional, `platform: "snp"` only. The verifier detects it from the
+   * report, so a pin only makes a mismatch a stated failure.
    */
   generation?: string;
   /**
@@ -1778,31 +1667,17 @@ export interface VerifyEvidenceOptions {
    * {@link VerifyPolicy.snpCrl}. SNP only.
    */
   snpCrl?: Uint8Array;
-  /** Intel PCS collateral for the quote; see {@link VerifyPolicy.tdxCollateral}. `"tdx"` only. */
+  /** Intel PCS collateral for the quote; see {@link VerifyPolicy.tdxCollateral}. TDX only. */
   tdxCollateral?: TdxCollateral;
   /** Accepted TDX TCB statuses; see {@link VerifyPolicy.tdxTcbStatuses}. */
   tdxTcbStatuses?: TdxTcbStatus[];
-  /**
-   * Time `tdxCollateral` must be current at (default now). Intel certificate
-   * validity is checked against the current time regardless.
-   */
-  at?: Date;
-  /**
-   * Require the revocation collateral to be verified for the verdict to
-   * pass; see {@link VerifyPolicy.requireCollateral}. Requires `snpCrl` or
-   * `tdxCollateral`.
-   */
-  requireCollateral?: boolean;
 }
 
 export interface EvidenceResult {
   ok: true;
   platform: string;
   measurement: string;
-  reportVersion: number;
   reportDataMatch: boolean | null;
-  /** Whether revocation collateral was verified; see {@link AttestationResult.collateralVerified}. */
-  collateralVerified: boolean;
   /** The evaluated TDX TCB status; see {@link AttestationResult.tdxTcb}. */
   tdxTcb?: TdxTcbResult;
   claims: WasmClaims;
@@ -1852,15 +1727,8 @@ export async function verifyEvidenceWith(
   const warnings: string[] = [];
   const wantPlatform = opts.platform ?? "snp";
   validatePlatform(wantPlatform);
-  validateAt(opts.at);
-  const isAzSnp = wantPlatform === "az-snp";
-  const isAzTdx = wantPlatform === "az-tdx";
-  const isTdx = wantPlatform === "tdx";
-  const isVtpm = isAzSnp || isAzTdx;
-  // The vTPM platforms auto-detect the generation from the report, and TDX has
-  // no generation concept; bare snp needs it.
-  if (!isVtpm && !isTdx && !opts.generation) {
-    fail("invalid_request", 'generation is required ("milan" | "genoa" | "turin")');
+  if (opts.generation !== undefined && wantPlatform !== "snp") {
+    fail("invalid_request", 'generation requires platform "snp"');
   }
   const registers = registerPins(wantPlatform, opts);
   const wantRtmr3 = registers.rtmr3 === undefined ? undefined : decodeRtmr3(registers.rtmr3);
@@ -1876,7 +1744,6 @@ export async function verifyEvidenceWith(
     fail("invalid_request", "nonceBound requires expectedReportData: no binding, no nonce");
   }
   const measured = wantRtmr3 === undefined ? [] : validateMeasuredPolicies(opts.measuredPolicies);
-  const wasmRtmr3 = measured.length === 0 ? wantRtmr3 : undefined;
   if (opts.tdxImage !== undefined) {
     // Same platform rule as expectedRtmr3: a pin the verifier would silently
     // drop is worse than no pin.
@@ -1889,100 +1756,27 @@ export async function verifyEvidenceWith(
     requireTdxImage("tdxImage", opts.tdxImage);
   }
   const allow = acceptedMeasurements(opts.measurements, opts.tdxImage).map((m) => m.toLowerCase());
-  validateSnpPolicy(
-    wantPlatform,
-    opts.minTcb,
-    opts.snpCrl,
-    opts.requireCollateral,
-    opts.tdxCollateral,
-  );
-  const acceptedTcb = validateTdxTcbPolicy(wantPlatform, opts.tdxCollateral, opts.tdxTcbStatuses);
+  const acceptedTcb = validateCollateralPolicy(wantPlatform, opts);
   const expected = opts.expectedReportData;
 
-  // Hardware attestation via WASM (throws on VCEK chain / report signature failure).
-  let result: WasmVerifyResult;
-  try {
-    let out: string;
-    const tcbFloor = minTcbJson(opts.minTcb);
-    if (isAzSnp)
-      out = await verifiers.verifyAzSnp(
-        JSON.stringify(evidence),
-        expected,
-        initDataHash,
-        tcbFloor,
-        opts.snpCrl,
-      );
-    else if (isAzTdx)
-      out = await verifiers.verifyAzTdx(JSON.stringify(evidence), expected, initDataHash);
-    else if (isTdx)
-      out = await verifiers.verifyTdx(
-        JSON.stringify(evidence),
-        expected,
-        initDataHash,
-        wasmRtmr3,
-        opts.tdxCollateral === undefined
-          ? undefined
-          : tdxCollateralJson(opts.tdxCollateral, opts.at),
-      );
-    else
-      out = await verifiers.verifySnp(evidence, opts.generation!, expected, tcbFloor, opts.snpCrl);
-    result = JSON.parse(out) as WasmVerifyResult;
-  } catch (e) {
-    // The vTPM/tdx verifiers fail closed (throw) on a freshness mismatch when an
-    // anchor is supplied — map it to the precise report_data_mismatch code
-    // instead of the generic verification_failed used for chain/signature failures.
-    if (wasmRtmr3 !== undefined && isRtmr3Mismatch(e)) {
-      fail(
-        "rtmr3_denied",
-        "RTMR[3] does not match the pinned value: this is a genuine TEE, but not the deployment the pin was taken from",
-        { details: { expected: bytesToHex(wasmRtmr3) }, cause: e },
-      );
-    }
-    failInitDataMismatch(e, initDataHash);
-    if ((isVtpm || isTdx) && expected !== undefined && isFreshnessMismatch(e)) {
-      fail(
-        "report_data_mismatch",
-        "report_data does not match the expected binding (stale or substituted evidence)",
-        { details: { expected: bytesToHex(expected) }, cause: e },
-      );
-    }
-    if (opts.minTcb !== undefined && isTcbBelowFloor(e)) {
-      fail(
-        "tcb_denied",
-        "reported SNP TCB is below the pinned minimum: genuine silicon, but platform firmware older than the policy floor",
-        { details: { minTcb: opts.minTcb }, cause: e },
-      );
-    }
-    if (opts.snpCrl !== undefined && isCollateralFailure(e)) {
-      fail("collateral_denied", `endorsement-key collateral check failed: ${errMessage(e)}`, {
-        cause: e,
-      });
-    }
-    if (opts.tdxCollateral !== undefined) failTdxCollateral(e);
-    fail("verification_failed", `hardware attestation failed: ${errMessage(e)}`, { cause: e });
-  }
-
-  if (result.signature_valid !== true) {
-    fail("verification_failed", "attestation signature is not valid");
-  }
-  if (result.platform !== wantPlatform) {
-    fail("verification_failed", `unexpected platform ${result.platform}, want ${wantPlatform}`);
-  }
-  const collateralVerified = enforceCollateralPolicy(
-    result,
-    wantPlatform,
-    opts.snpCrl !== undefined || opts.tdxCollateral !== undefined,
-    opts.requireCollateral,
-    warnings,
-  );
+  const result = await verifyHardware(verifiers, {
+    ...opts,
+    platform: wantPlatform,
+    evidence,
+    reportData: expected,
+    initData: initDataHash,
+    measurements: allow,
+    rtmrs: {
+      1: opts.tdxImage?.rtmr1 ?? registers.rtmr1,
+      2: opts.tdxImage?.rtmr2 ?? registers.rtmr2,
+      3: measured.length === 0 ? registers.rtmr3 : undefined,
+    },
+    tcbStatuses: acceptedTcb,
+  });
   const tdxTcb =
-    acceptedTcb === undefined
-      ? undefined
-      : enforceTdxTcb(result.tcb_status, collateralVerified, acceptedTcb);
-
-  enforceInitData(result, wantPlatform, initDataHash);
+    acceptedTcb === undefined ? undefined : enforceTdxTcb(result.tcb_status, acceptedTcb);
   const measuredPolicies =
-    wantRtmr3 === undefined ? [] : enforceRtmr3Pin(result, isTdx, wantRtmr3, measured);
+    wantRtmr3 === undefined ? [] : enforceRtmr3Pin(result, wantRtmr3, measured);
 
   // Measurement allowlist (case-insensitive hex), or the image tuple's MRTD.
   const measurement = String(result.claims.launch_digest).toLowerCase();
@@ -2039,9 +1833,7 @@ export async function verifyEvidenceWith(
     ok: true,
     platform: result.platform,
     measurement,
-    reportVersion: result.report_version ?? 0,
     reportDataMatch: result.report_data_match,
-    collateralVerified,
     ...(tdxTcb !== undefined ? { tdxTcb } : {}),
     claims: result.claims,
     ...(rtmrsPinned.length > 0 ? { rtmrsPinned } : {}),
