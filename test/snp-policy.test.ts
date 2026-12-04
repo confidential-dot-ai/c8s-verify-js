@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 import { verifyEvidence } from "../src/verify.js";
+import { heldCollateral } from "../src/collateral.js";
 import { C8sVerifyError } from "../src/errors.js";
 import type { Evidence } from "../src/hcl.js";
 import { OCT_2026, pinClock, snpCrl, wasmVerify } from "./collateral.js";
@@ -117,6 +118,26 @@ test("an expired snpCrl fails as collateral_denied", async (t) => {
       code("collateral_denied")(e) &&
       ((e as C8sVerifyError).details.failures as string[]).includes("collateral amd-crl milan"),
   );
+});
+
+// The two lists are separate collateral: a VCEK CRL must never stand in for
+// the VLEK one.
+test("snpCrl answers the VCEK CRL URL only", () => {
+  const crl = snpCrl("genoa");
+  const url = "https://kdsintf.amd.com/vcek/v1/Genoa/crl";
+  assert.deepEqual(heldCollateral([url], crl, undefined), [
+    { url, body: Buffer.from(crl).toString("base64") },
+  ]);
+  for (const other of [
+    "https://kdsintf.amd.com/vlek/v1/Genoa/crl",
+    "https://kdsintf.amd.com/vcek/v1/Genoa/cert_chain",
+  ]) {
+    assert.throws(
+      () => heldCollateral([other], crl, undefined),
+      code("collateral_required"),
+      other,
+    );
+  }
 });
 
 test("an empty snpCrl is rejected upfront", async () => {

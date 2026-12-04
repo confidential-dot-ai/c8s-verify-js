@@ -107,17 +107,12 @@ export interface VerifyPolicy {
   platform?: string;
   /**
    * SEV-SNP processor generation ("milan" | "genoa" | "turin"), pinned out of
-   * band. `platform: "snp"` only — az-snp auto-detects it from the report
-   * CPUID and TDX has no such concept, so a pin elsewhere would enforce
-   * nothing and is rejected rather than dropped.
+   * band. `platform: "snp"` only — az-snp and TDX declare none, so a pin
+   * elsewhere would enforce nothing and is rejected rather than dropped.
    *
-   * Optional because the generation is *authenticated*, not merely asserted:
-   * it selects the VCEK/ASK/ARK chain the report is verified against, so a
-   * responder that declares the wrong one fails its own chain check. Left
-   * unset, the value is taken from the response — the only responder-supplied
-   * field that reaches a verification decision. Pinning it turns a mismatch
-   * into a stated policy decision instead of a chain failure, and documents
-   * which silicon the caller believes it is talking to.
+   * Optional: the verifier picks the VEK chain from the report, not from the
+   * generation the response declares. A pin requires both the declared
+   * generation and the chain the verifier used to be this one.
    */
   generation?: string;
   /** default true: report_data must bind the selected session transcript */
@@ -278,7 +273,7 @@ export interface VerifyPolicy {
    */
   minTcb?: SnpMinTcb;
   /**
-   * DER-encoded AMD KDS CRL for the deployment's processor generation
+   * DER-encoded AMD KDS VCEK CRL for the deployment's processor generation
    * (`https://kdsintf.amd.com/vcek/v1/<product>/crl`), fetched or stapled by
    * the caller — the WASM verifier cannot reach AMD KDS itself. SNP platforms
    * only, and required there: every verdict checks the VEK against it, and
@@ -309,10 +304,9 @@ export interface AttestationBundle {
   version: string;
   platform: string;
   /**
-   * SNP processor generation the responder declares. Not trusted on its own:
-   * it selects the VCEK/ASK/ARK chain the report is verified against, so a
-   * wrong value fails that chain — and {@link VerifyPolicy.generation} pins it
-   * outright when the caller wants the mismatch stated rather than inferred.
+   * SNP processor generation the responder declares. Not used to verify: the
+   * verifier picks the VEK chain from the report. Read only against a
+   * {@link VerifyPolicy.generation} pin.
    */
   generation: string;
   nonce: string;
@@ -836,7 +830,11 @@ function rejectWith(
     fail(
       "rtmr3_denied",
       "RTMR[3] does not match the pinned value: this is a genuine TEE, but not the deployment the pin was taken from",
-      opts({ register: "rtmr_3", expected: req.rtmrs[3] }),
+      opts({
+        register: "rtmr_3",
+        ...(req.rtmrs[3] !== undefined ? { expected: req.rtmrs[3] } : {}),
+        got: result && rtmrFromClaims(result, 3),
+      }),
     );
   }
   fail("verification_failed", `the verifier rejected the evidence: ${listed}`, opts());

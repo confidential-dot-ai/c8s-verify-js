@@ -70,6 +70,7 @@ async function fetchPinnedMeshCa(): Promise<string> {
 async function fetchSnpCrl(): Promise<Uint8Array> {
   // Fetched or stapled by the caller in production: AMD KDS sends no CORS headers.
   const res = await fetch(DEMO_SNP_CRL);
+  if (!res.ok) throw new Error(`AMD CRL: HTTP ${res.status}`);
   return new Uint8Array(await res.arrayBuffer());
 }
 

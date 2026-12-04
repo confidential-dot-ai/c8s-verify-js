@@ -300,7 +300,8 @@ verification fails with `collateral_required`, naming the vendor URLs in
 each piece against its bundled vendor roots.
 
 - `snpCrl` (SEV-SNP): the DER AMD KDS CRL for the deployment's generation,
-  `https://kdsintf.amd.com/vcek/v1/<product>/crl`.
+  `https://kdsintf.amd.com/vcek/v1/<product>/crl`. A VLEK-signed report needs
+  the VLEK CRL, which no option supplies: it fails with `collateral_required`.
 - `tdxCollateral` (TDX, `tdx` and `az-tdx`): the Intel PCS v4 collateral for
   the quote's platform: the TCB Info for its FMSPC, the TD QE Identity, the
   PCK CRL of the CA that issued its PCK certificate (bodies verbatim, issuer
@@ -525,10 +526,11 @@ and the *Tamper with evidence* toggle flips a byte of the signed report to show
 verification failing closed. The recorded evidence is real hardware-signed SNP
 evidence, so the signature, measurement, certificate chain and post-quantum channel
 are all genuine; only the live `report_data` key-binding is necessarily simulated
-(it requires a real TEE LB to mint a fresh report — see PROTOCOL.md). The page
-checks the VEK against AMD's Genoa CRL recorded in `vendor/attestation-rs`,
-current until 2026-11-20: past that, the demo fails with `collateral_denied`,
-and `npm run browser-check` pins the page clock instead.
+(it requires a real TEE LB to mint a fresh report — see PROTOCOL.md). The mock
+serves AMD KDS's current Genoa CRL for the VEK check, or offline the one
+recorded in `vendor/attestation-rs`, which is current until 2026-11-20: past
+that, an offline demo fails with `collateral_denied`. `npm run browser-check`
+serves the recorded CRL and pins the page clock.
 
 ## Tests
 

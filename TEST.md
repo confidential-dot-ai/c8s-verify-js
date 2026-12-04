@@ -13,11 +13,11 @@ to build the WASM verifier and browser assets. The JS mock serves the demo at
 including the [Go interoperability vectors](test/vectors.test.ts).
 
 The mock returns recorded, hardware-signed SEV-SNP evidence from the Genoa
-fixture. The page checks it against the AMD Genoa CRL recorded in
-`vendor/attestation-rs`, which is current until 2026-11-20; past that date
-the demo fails with `collateral_denied`, and only `npm run browser-check`,
-which pins the page clock, passes. The test suite pins the clock the same way
-for each recorded fixture and its collateral. Its fixed report data cannot bind a fresh key exchange, so the demo
+fixture. The mock serves AMD KDS's current Genoa CRL for the VEK check, or
+offline the one recorded in `vendor/attestation-rs`, which is current until
+2026-11-20. `npm run browser-check` serves the recorded CRL and pins the page
+clock; the test suite pins the clock the same way for each recorded fixture
+and its collateral. Its fixed report data cannot bind a fresh key exchange, so the demo
 uses `requireFreshness: false`. Its `ta_cert_pem` contains the test router leaf
 (`demo/fixtures/ta-leaf.crt`) followed by the test CA (`mesh-ca.crt`).
 The client verifies the signature made with `ta-leaf.key` and uses the

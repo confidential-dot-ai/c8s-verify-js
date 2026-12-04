@@ -111,9 +111,8 @@ export interface C8sClientOptions {
   platform?: string;
   /**
    * SEV-SNP processor generation ("milan" | "genoa" | "turin"), pinned out of
-   * band; `platform: "snp"` only. Optional — the generation selects the VCEK
-   * chain the report is verified against, so an unpinned one is authenticated
-   * by that chain rather than believed. See `VerifyPolicy.generation`.
+   * band; `platform: "snp"` only. Optional: the verifier picks the VEK chain
+   * from the report. See `VerifyPolicy.generation`.
    */
   generation?: string;
   requireFreshness?: boolean;

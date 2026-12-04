@@ -28,7 +28,7 @@ import {
 import { decodePEM } from "../src/pem.js";
 import { NONCE_BYTES } from "../src/nonce.js";
 import { mintIdentityProof } from "../test/mint-identity.js";
-import { DEMO_ROUTE_DIGEST } from "./config.js";
+import { DEMO_RECORDED_CRL, DEMO_ROUTE_DIGEST, DEMO_SNP_CRL } from "./config.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 // Run from source via tsx; this file lives at demo/, so the repo root — the
@@ -47,6 +47,24 @@ const leafKeyPem = await readFile(join(FIX, "ta-leaf.key"), "utf8");
 const taCertPem = leafPem.trim() + "\n" + meshCaPem.trim() + "\n";
 const leafDer = decodePEM(leafPem, "CERTIFICATE")[0];
 const caDer = decodePEM(meshCaPem, "CERTIFICATE")[0];
+
+/**
+ * The AMD Genoa VCEK CRL: AMD KDS's current one, else the recorded one. With
+ * DEMO_RECORDED_CRL=1 (browser-check) always the recorded one.
+ */
+async function genoaCrl(): Promise<Uint8Array> {
+  if (process.env.DEMO_RECORDED_CRL !== "1") {
+    try {
+      const res = await fetch("https://kdsintf.amd.com/vcek/v1/Genoa/crl", {
+        signal: AbortSignal.timeout(5000),
+      });
+      if (res.ok) return new Uint8Array(await res.arrayBuffer());
+    } catch {
+      // Offline: the recorded CRL is still genuine, if possibly expired.
+    }
+  }
+  return readFile(join(REPO, DEMO_RECORDED_CRL));
+}
 
 // ---- session state ----------------------------------------------------------
 interface SessionEntry {
@@ -267,6 +285,12 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
       };
       const out = await channel.sealResponse(cborEncode(respEnv), record.seq);
       return cbor(res, 200, { seq: out.seq, ct: out.ct });
+    }
+
+    if (req.method === "GET" && p === DEMO_SNP_CRL) {
+      const crl = await genoaCrl();
+      res.writeHead(200, { "content-type": "application/pkix-crl" });
+      return res.end(crl);
     }
 
     // Static demo assets (index.html, /dist/*, /wasm/*, /node_modules/*).

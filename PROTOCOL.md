@@ -512,10 +512,14 @@ evaluate(envelopeJson: string, policiesJson: string,
 `envelopeJson` is `{ "platform": "<snp|az-snp|tdx|az-tdx>", "evidence": { … } }`,
 the evidence object in the shapes above. `collateral_needed` lists the vendor
 URLs whose responses the verifier needs: on SEV-SNP the AMD KDS CRL
-(`https://kdsintf.amd.com/vcek/v1/<product>/crl`); on TDX the Intel PCS v4 TCB
+(`https://kdsintf.amd.com/vcek/v1/<product>/crl`, or `vlek` for a
+VLEK-signed report), and the VEK's own URL when the evidence carries no VEK;
+on TDX the Intel PCS v4 TCB
 Info for the quote's FMSPC, the TD QE Identity, the PCK CRL of the PCK
 certificate's issuing CA, and the Intel SGX Root CA CRL. The JS layer answers
-each from `snpCrl` or `tdxCollateral` as `collateralJson`,
+the VCEK CRL from `snpCrl` and the Intel pieces from `tdxCollateral` as
+`collateralJson` (a VLEK CRL or a VEK URL has no answer: c8s evidence carries
+a VCEK),
 `[{ "url", "body" (base64), "issuer_chain" (PEM, URL-decoded header) }]`, and
 fails with `collateral_required` before calling `verify` when one is missing.
 
