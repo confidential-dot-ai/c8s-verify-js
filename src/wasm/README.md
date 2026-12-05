@@ -23,9 +23,9 @@ rather than shipped as an opaque binary in git history:
 | | |
 |---|---|
 | Source | `vendor/attestation-rs` submodule (`confidential-dot-ai/attestation-rs`), `crates/attestation-wasm` |
-| Pinned commit | `d9e71379d0bf073ad27777342f455ec0c9c678c8` |
+| Pinned commit | `9e29d1af995018ae5e96fb0376e88efc2352eaaf` (`v0.10.0`) |
 | Build | `wasm-pack build --target web` |
-| Entry points | `verify_snp`, `verify_az_snp`, `verify_az_tdx`, `verify_tdx` |
+| Entry points | `collateral_needed`, `verify`, `evaluate`; the runtime-measurement helpers `canonical_digest`, `rtmr3_expected`, `host_data`, `launch_file_digest`, `parse_journal`, `match_binding_prefix`, `match_launch_file_digest_prefix` (`src/binding.ts`) |
 
 The pin is the `vendor/attestation-rs` submodule gitlink — there is no separate
 pin variable. To move to a newer `attestation-rs`:
@@ -39,12 +39,10 @@ npm run build:wasm && npm test    # rebuild + verify
 
 Update the table above in the same change.
 
-> **az-snp contract note.** As of this pin, `verify_az_snp` *fails closed* — it
-> **throws** on a freshness (TPM quote `extraData`) mismatch rather than
-> returning a non-throwing `report_data_match: false`. The policy layer
-> (`src/verify.ts`) catches that throw and surfaces it as the `report_data_mismatch`
-> error code. Bare `verify_snp` still returns a non-throwing bool. If you bump the
-> pin and that contract changes, revisit `isFreshnessMismatch` in `src/verify.ts`.
+> **Contract note.** `verify` throws `policy_rejected`, with `failures` and
+> `result`, on genuine evidence that broke a rule; the policy layer
+> (`src/verify.ts`) maps the failures to its error codes. The verifier judges
+> vendor certificates and collateral at the JS clock (`Date`).
 
 ## Build inputs
 

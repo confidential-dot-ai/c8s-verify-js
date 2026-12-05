@@ -4,8 +4,11 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
-import { verifySnp, verifyAzSnp } from "../src/wasm-loader.js";
-import { verifyAttestation, verifyEvidence } from "../src/verify.js";
+import {
+  verifyAttestation,
+  verifyEvidence as verifyEvidenceAnyTime,
+  type VerifyEvidenceOptions,
+} from "../src/verify.js";
 import { generateNonce } from "../src/nonce.js";
 import { buildBundle } from "./helpers.js";
 import { snpReportFromHcl } from "../src/hcl.js";
@@ -13,42 +16,36 @@ import { base64UrlToBytes, concatBytes } from "../src/base64.js";
 import { subtle } from "../src/crypto-env.js";
 import { C8sVerifyError } from "../src/errors.js";
 import type { Evidence, AzSnpEvidence } from "../src/hcl.js";
+import { OCT_2026, pinClock, snpCrl, wasmVerify } from "./collateral.js";
 
 // Run from source via tsx; fixtures live alongside this file in test/fixtures.
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
 const utf8 = (s: string): Uint8Array => new TextEncoder().encode(s);
 
+// Every az-snp fixture is a Milan host.
+pinClock(OCT_2026);
+const MILAN_CRL = snpCrl("milan");
+
+function verifyEvidence(evidence: Evidence, opts: VerifyEvidenceOptions) {
+  return verifyEvidenceAnyTime(evidence, { snpCrl: MILAN_CRL, ...opts });
+}
+
 // A recorded Azure SEV-SNP (az-snp) attestation: an HCL report wrapping the raw
-// SNP report, plus a TPM quote and the VCEK. Verified end-to-end through the
-// JS -> WASM boundary (`verifySnp`), the same path `verifyAttestation` uses.
-test("verifies a recorded az-snp attestation through the WASM verifier", async () => {
+// SNP report, plus a TPM quote and the VCEK. Verified as bare SNP evidence,
+// which unwraps the raw SNP report from the HCL report.
+test("verifies a recorded az-snp attestation's SNP report", async () => {
   const att = JSON.parse(await readFile(join(FIX, "az-snp-attestation.json"), "utf8"));
-
-  // VCEK subject is SEV-Milan / HwID "Milan-B0" -> Milan generation.
-  const out = await verifySnp(att.evidence, "milan");
-  const result = JSON.parse(out);
-
-  assert.equal(
-    result.signature_valid,
-    true,
-    "hardware signature must verify against the VCEK chain",
-  );
+  const res = await verifyEvidence(att.evidence, { platform: "snp", generation: "milan" });
+  assert.equal(res.platform, "snp");
 });
 
 // A second, independently-recorded Milan az-snp attestation (distinct host:
 // different chip_id, launch_digest, and vmUniqueId). Guards the HCL unwrap
 // against overfitting to a single recorded report.
-test("verifies a second recorded az-snp (Milan) attestation", async () => {
+test("verifies a second recorded az-snp (Milan) attestation's SNP report", async () => {
   const att = JSON.parse(await readFile(join(FIX, "az-snp-milan-2.json"), "utf8"));
-
-  const out = await verifySnp(att.evidence, "milan");
-  const result = JSON.parse(out);
-
-  assert.equal(
-    result.signature_valid,
-    true,
-    "hardware signature must verify against the VCEK chain",
-  );
+  const res = await verifyEvidence(att.evidence, { platform: "snp", generation: "milan" });
+  assert.equal(res.platform, "snp");
 });
 
 // The HCL header is host-controlled and untrusted: we only use it to locate the
@@ -83,13 +80,11 @@ test("rejects an HCL report whose hardware type is not SNP", () => {
   );
 });
 
-// --- First-class az-snp: full verification including the vTPM quote ---
+// --- az-snp: full verification including the vTPM quote ---
 //
-// `verify_az_snp` (exposed as verifyAzSnp / platform:"az-snp") verifies the
-// HCL-wrapped SNP report AND the vTPM quote — the TPM signature against the AK
-// in the HCL runtime data, the AK→TEE binding, and the freshness anchor in the
-// quote's extraData. This is what graduates az-snp from "reserved" (degraded
-// hardware-only via verify_snp) to "supported" in PROTOCOL.md.
+// The WASM verifier checks the HCL-wrapped SNP report AND the vTPM quote — the
+// TPM signature against the AK in the HCL runtime data, the AK→TEE binding,
+// and the freshness anchor in the quote's extraData.
 //
 // az-snp-coco-bound.json is a CoCo az-snp fixture whose vTPM quote binds the
 // ASCII nonce "challenge"; its launch measurement is fixed and known. (The
@@ -103,30 +98,29 @@ async function cocoEvidence(): Promise<Evidence> {
     .evidence as Evidence;
 }
 
-test("verify_az_snp verifies the vTPM quote, not just the hardware report", async () => {
-  const out = JSON.parse(await verifyAzSnp(JSON.stringify(await cocoEvidence())));
+const reportData = (s: string) => ({ report_data: Buffer.from(s).toString("base64") });
+
+test("the WASM verifier checks the vTPM quote and the VEK's revocation", async () => {
+  const out = await wasmVerify("az-snp", await cocoEvidence(), {}, { snpCrl: MILAN_CRL });
   assert.equal(out.platform, "az-snp");
-  assert.equal(out.signature_valid, true);
+  assert.equal(out.passed, true);
   assert.equal(out.report_data_match, null, "no expected anchor → match is null, not enforced");
-  // collateral_verified is false: the WASM path has no async cert provider for CRL.
-  assert.equal(out.collateral_verified, false);
+  assert.equal(out.crl_ok, true);
 });
 
-test("verify_az_snp confirms freshness when the quote extraData matches the anchor", async () => {
-  const out = JSON.parse(
-    await verifyAzSnp(JSON.stringify(await cocoEvidence()), utf8("challenge")),
-  );
+test("the WASM verifier confirms freshness when the quote extraData matches the anchor", async () => {
+  const out = await wasmVerify("az-snp", await cocoEvidence(), reportData("challenge"), {
+    snpCrl: MILAN_CRL,
+  });
   assert.equal(out.report_data_match, true, "quote extraData binds the expected nonce");
 });
 
-test("verify_az_snp fails closed (throws) on a freshness mismatch", async () => {
-  // Unlike bare verify_snp (non-throwing bool), verify_az_snp binds the anchor in
-  // the verifier core and fails closed — it throws on a freshness mismatch. The JS
-  // policy layer (verifyEvidence / verifyAttestation) catches this and surfaces it
-  // as the report_data_mismatch code; see the policy-layer tests below.
+test("the WASM verifier fails closed (throws) on an az-snp freshness mismatch", async () => {
   await assert.rejects(
-    verifyAzSnp(JSON.stringify(await cocoEvidence()), utf8("wrong-nonce")),
-    /report_data mismatch|TPM nonce/i,
+    wasmVerify("az-snp", await cocoEvidence(), reportData("wrong-nonce"), { snpCrl: MILAN_CRL }),
+    (e: unknown) =>
+      (e as { kind?: unknown }).kind === "policy_rejected" &&
+      (e as { failures: string[] }).failures.includes("report_data_match"),
   );
 });
 
@@ -266,6 +260,7 @@ test("verifyAttestation(platform:az-snp) denies an initDataHash PCR[8] does not 
     measurements: [COCO_MEASUREMENT],
     requireFreshness: false,
     meshCaPem,
+    snpCrl: MILAN_CRL,
   };
   assert.equal((await verifyAttestation(bundle, nonce, policy)).verdict, "verified");
   for (const initDataHash of INIT_DATA_PINS) {

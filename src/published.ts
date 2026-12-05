@@ -581,10 +581,7 @@ export interface PublishedCache {
 }
 
 /** The Trust Authority quote's collateral policy, as the router check's. */
-export type CollateralPolicy = Pick<
-  VerifyEvidenceOptions,
-  "at" | "tdxCollateral" | "tdxTcbStatuses" | "requireCollateral"
->;
+export type CollateralPolicy = Pick<VerifyEvidenceOptions, "tdxCollateral" | "tdxTcbStatuses">;
 
 /**
  * Verify the router's chain and its Trust Authority's evidence over the mesh
@@ -613,7 +610,7 @@ export async function publishedPolicy(
     }
   }
   const { state, policies } = (kept.chain = chain);
-  // Evidence age is judged on this clock; collateral.at is the quote's reference time.
+  // Evidence age is judged on this clock.
   let evidence = kept.evidence;
   if (evidence === undefined || now.getTime() / 1000 - evidence.issuedAt > REVERIFY_AGE) {
     evidence = readEvidence(await getBytes(f, `${url}/ca-evidence`));
@@ -779,10 +776,8 @@ async function verifyTAEvidence(
   for (const image of accepted) {
     try {
       await verifyEvidenceWith(verifiers, e.evidence, {
-        at: collateral.at,
         tdxCollateral: collateral.tdxCollateral,
         tdxTcbStatuses: collateral.tdxTcbStatuses,
-        requireCollateral: collateral.requireCollateral,
         platform: e.platform,
         tdxImage: { mrtd: image.mrtd, rtmr1: image.rtmr1, rtmr2: image.rtmr2 },
         expectedRtmr3: launchSeed(sha384(utf8ToBytes(image.launchFile))),

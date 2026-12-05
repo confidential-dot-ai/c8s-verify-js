@@ -7,18 +7,32 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
-import { C8sClient, Session, requireVerified, type C8sClientOptions } from "../src/index.js";
+import {
+  C8sClient as Client,
+  Session,
+  requireVerified,
+  type C8sClientOptions,
+} from "../src/index.js";
 import { C8sVerifyError } from "../src/errors.js";
 import { generateNonce } from "../src/nonce.js";
 import { deriveChannel, generateXWingKeyPair } from "../src/keyagreement.js";
 import { cborDecode, cborEncode } from "../src/cbor.js";
 import type { WireRecord } from "../src/channel.js";
 import { injectVerifiers, type AttestationResult, type Verifiers } from "../src/verify.js";
-import { verifyAzSnp, verifyAzTdx, verifySnp, verifyTdx } from "../src/wasm-loader.js";
 import { extendRegister } from "../src/rtmr3.js";
 import { base64UrlToBytes, bytesToHex, hexToBytes } from "../src/base64.js";
 import type { XWingKeyPair } from "../src/keyagreement.js";
-import { buildBundle, loadFixtures } from "./helpers.js";
+import { buildBundle, loadFixtures, quoting } from "./helpers.js";
+import { fixtureCollateral, OCT_2026, pinClock } from "./collateral.js";
+
+/** C8sClient with the recorded collateral of its fixture. */
+class C8sClient extends Client {
+  constructor(o: C8sClientOptions) {
+    super({ ...fixtureCollateral(o.platform), ...o });
+  }
+}
+
+pinClock(OCT_2026);
 
 /** A fetch stub that records request URLs and returns an empty JSON body. */
 function captureFetch(urls: string[]): typeof fetch {
@@ -312,6 +326,20 @@ test("the c8s verify pins are validated at construction", () => {
     { name: "bad initDataHash", opts: { initDataHash: "00" } },
     { name: "bad sandboxId", opts: { sandboxId: "a/b" } },
     {
+      name: "rtmr3Binding beside another RTMR[3] pin",
+      opts: { expectedRtmr3: TDX_RTMR3, rtmr3Binding: { anchor: "pem" } },
+    },
+    { name: "rtmr3Binding without an anchor", opts: { rtmr3Binding: { extends: [MEASURED] } } },
+    {
+      name: "rtmr3Binding without tdxImage",
+      opts: {
+        tdxImage: undefined,
+        measurements: [TDX_IMAGE.mrtd],
+        rtmr3Binding: { anchor: "pem" },
+      },
+    },
+    { name: "hostDataBinding off SNP", opts: { hostDataBinding: { anchor: "pem" } } },
+    {
       name: "sandboxId without meshCaPem",
       opts: { meshCaPem: undefined, allowlist: "{}", sandboxId: "abc" },
     },
@@ -326,19 +354,9 @@ test("the c8s verify pins are validated at construction", () => {
 });
 
 /** The fixture TD's quote, reporting RTMR[3] as the pinned seed extended by MEASURED. */
-const measuring: Verifiers = {
-  verifySnp,
-  verifyAzSnp,
-  verifyAzTdx,
-  async verifyTdx(evidence, reportData, initData, wantRtmr3, collateral) {
-    const out = JSON.parse(await verifyTdx(evidence, undefined, undefined, undefined, collateral));
-    const rtmr3 = bytesToHex(extendRegister(hexToBytes(TDX_RTMR3), MEASURED));
-    out.claims.platform_data.rtmr_3 = rtmr3;
-    out.report_data_match = reportData === undefined ? null : true;
-    if (wantRtmr3 !== undefined) out.rtmr3_match = bytesToHex(wantRtmr3) === rtmr3;
-    return JSON.stringify(out);
-  },
-};
+const measuring: Verifiers = quoting({
+  rtmr3: () => bytesToHex(extendRegister(hexToBytes(TDX_RTMR3), MEASURED)),
+});
 
 function measuringClient(opts: C8sClientOptions): C8sClient {
   return injectVerifiers(new C8sClient(opts), measuring);
@@ -378,5 +396,27 @@ test("connect refuses a partial verdict unless allowPartial is set", async () =>
   assert.throws(
     () => requireVerified(session.attestation),
     (e: unknown) => e instanceof C8sVerifyError && e.code === "policy_history_unproven",
+  );
+});
+
+test("connect fails closed on a policy rejection and carries its failures", async () => {
+  const { meshCaPem } = await loadFixtures();
+  const client = new C8sClient({
+    baseUrl: "http://lb.test",
+    meshCaPem,
+    platform: "tdx",
+    tdxImage: TDX_IMAGE,
+    // The fixture's TCB is UpToDate, and its report_data binds no live session.
+    tdxTcbStatuses: ["OutOfDate"],
+    fetch: measuringNode,
+  });
+  await assert.rejects(
+    client.connect(),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "tcb_denied" &&
+      (e.details.failures as string[]).includes("tcb_status_accepted") &&
+      (e.details.failures as string[]).includes("report_data_match") &&
+      (e.details.result as { passed: boolean }).passed === false,
   );
 });

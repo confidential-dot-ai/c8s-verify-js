@@ -5,17 +5,23 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
-import { C8sClient } from "../src/index.js";
+import { C8sClient, type C8sClientOptions, type TdxCollateral } from "../src/index.js";
 import { C8sVerifyError } from "../src/errors.js";
 import { base64UrlToBytes } from "../src/base64.js";
 import { parseImages, publishedPolicy, type PublishedCache } from "../src/published.js";
 import { injectVerifiers, verifiersOf, verifyAttestation, type Verifiers } from "../src/verify.js";
-import { verifyTdx } from "../src/wasm-loader.js";
 import { extendRegister } from "../src/rtmr3.js";
 import { launchSeed } from "../src/pins.js";
 import { hexToBytes } from "../src/base64.js";
 import type { XWingKeyPair } from "../src/keyagreement.js";
-import { buildBundle, loadFixtures } from "./helpers.js";
+import { buildBundle, loadFixtures, quoting } from "./helpers.js";
+import {
+  DEC_2026,
+  OCT_2026,
+  pinClock,
+  recordedTdxCollateral,
+  tdxCollateral,
+} from "./collateral.js";
 import { encodeMatchedWorkload, extension, mintLeaf, OID_15_DER } from "./mint-cert.js";
 
 // Recorded from a TDX cluster built from C8s #2081 (router pubmin.lunal.dev):
@@ -25,6 +31,10 @@ import { encodeMatchedWorkload, extension, mintLeaf, OID_15_DER } from "./mint-c
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "published");
 const read = (name: string) => readFile(join(FIX, name), "utf8");
 const PREFIX = "https://router.test/.well-known/c8s";
+
+// The Intel collateral for the recorded quotes, fetched when they were.
+pinClock(DEC_2026);
+const RECORDED = { tdxCollateral: recordedTdxCollateral(join(FIX, "collateral")) };
 
 async function served(change: (name: string, body: string) => string = (_, b) => b) {
   const routes: Record<string, string> = {
@@ -56,7 +66,7 @@ async function derive(f: typeof fetch, at: Date, images?: ReturnType<typeof pars
     PREFIX,
     images ?? (await taImages()),
     await read("operator-keys.pem"),
-    {},
+    RECORDED,
     {},
     at,
   );
@@ -69,7 +79,7 @@ test("a router's publication pins the check its recorded bundle passes", async (
     "sha256:4abb0cf76dfdbd9552e0ee8f13435c583e61cdbb719d076b67b3c6266bf95e80",
     "sha256:d988a9b2d884a1903a5d8e5758d923d74d50479a03e3c2c8dd61f948a2bb8f77",
   ]);
-  const r = await verifyAttestation(bundle, nonce, { ...pins, platform: "tdx", at });
+  const r = await verifyAttestation(bundle, nonce, { ...pins, ...RECORDED, platform: "tdx", at });
   // Offline, the bundle's nonce is not one this check generated.
   assert.equal(r.verdict, "partial");
   assert.match(r.notProven!.join(), /no nonce of this check binds/);
@@ -164,7 +174,7 @@ test("evidence of a Trust Authority image the caller does not accept is refused"
   await assert.rejects(derive(await served(), at, other), deniedWith(/no Trust Authority build/));
 });
 
-test("the Trust Authority's quote honours requireCollateral", async () => {
+test("the Trust Authority's quote needs its collateral", async () => {
   const { at } = await recorded();
   const f = await served();
   const images = await taImages();
@@ -175,7 +185,7 @@ test("the Trust Authority's quote honours requireCollateral", async () => {
       PREFIX,
       images,
       await read("operator-keys.pem"),
-      { requireCollateral: true },
+      {},
       {},
       at,
     ),
@@ -198,7 +208,7 @@ test("a kept chain reads only new entries, and kept evidence is verified again w
       PREFIX,
       await taImages(),
       await read("operator-keys.pem"),
-      {},
+      RECORDED,
       kept,
       at,
     );
@@ -219,7 +229,7 @@ test("a page that does not extend the kept head fails and keeps the chain", asyn
     PREFIX,
     await taImages(),
     await read("operator-keys.pem"),
-    {},
+    RECORDED,
     kept,
     at,
   );
@@ -237,7 +247,7 @@ test("a page that does not extend the kept head fails and keeps the chain", asyn
       PREFIX,
       await taImages(),
       await read("operator-keys.pem"),
-      {},
+      RECORDED,
       kept,
       at,
     ),
@@ -257,6 +267,9 @@ test("connect judges the evidence's age on the local clock, not on at", async ()
   });
   await assert.rejects(client.connect(), deniedWith(/more than 1800s/));
 });
+
+// The fixture TD's Intel collateral, current at OCT_2026.
+const SYNTHETIC = { tdxCollateral: tdxCollateral("00a06d080000") };
 
 // A cluster the test signs itself: the demo mesh CA, the fixture TD's image
 // for both the Trust Authority and the node, and a quote verifier that
@@ -321,21 +334,9 @@ async function syntheticCluster(listed = "") {
   const { evidence: quote } = JSON.parse(
     await readFile(join(FIX, "..", "c8s-verify-v1", "tdx-bundle.json"), "utf8"),
   );
-  const verifiers: Verifiers = {
-    ...verifiersOf({}),
-    async verifyTdx(evidence, reportData, initData, wantRtmr3, collateral) {
-      const out = JSON.parse(
-        await verifyTdx(evidence, undefined, undefined, undefined, collateral),
-      );
-      out.report_data_match = reportData === undefined ? null : true;
-      out.claims.platform_data.rtmr_3 =
-        wantRtmr3 !== undefined
-          ? hex(wantRtmr3)
-          : hex(extendRegister(hexToBytes(nodeSeed), seedDigest));
-      if (wantRtmr3 !== undefined) out.rtmr3_match = true;
-      return JSON.stringify(out);
-    },
-  };
+  const verifiers: Verifiers = quoting({
+    rtmr3: (pin) => pin ?? hex(extendRegister(hexToBytes(nodeSeed), seedDigest)),
+  });
   const urls: string[] = [];
   let onAttest: () => void = () => undefined;
   const name = Object.keys(JSON.parse(allowlist).workloads)[0];
@@ -395,7 +396,8 @@ async function syntheticCluster(listed = "") {
   };
 }
 
-test("connect reads the routes entry the router applied after the chain was read", async () => {
+test("connect reads the routes entry the router applied after the chain was read", async (t) => {
+  pinClock(OCT_2026, t);
   const c = await syntheticCluster();
   c.add("nodes", { nodes: c.image({ launch_file_digest: NODE_LAUNCH }) });
   c.routes("m1");
@@ -406,6 +408,7 @@ test("connect reads the routes entry the router applied after the chain was read
     taImages: c.image({}),
     operatorKeys: c.operatorPem,
     fetch: c.fetch,
+    ...SYNTHETIC,
   });
   const session = await injectVerifiers(client, c.verifiers).connect();
   assert.equal(session.attestation.verdict, "verified");
@@ -420,7 +423,102 @@ test("connect reads the routes entry the router applied after the chain was read
   ]);
 });
 
-test("a chain crosses its 32-entry pages, and an entry off its prev link fails", async () => {
+test("taCollateral judges the Trust Authority's quote, apart from the router's", async (t) => {
+  pinClock(OCT_2026, t);
+  const c = await syntheticCluster();
+  c.add("nodes", { nodes: c.image({ launch_file_digest: NODE_LAUNCH }) });
+  c.routes("m1");
+  const client = (opts: Partial<C8sClientOptions>) =>
+    injectVerifiers(
+      new C8sClient({
+        baseUrl: "https://router.test",
+        taImages: c.image({}),
+        operatorKeys: c.operatorPem,
+        fetch: c.fetch,
+        ...opts,
+      }),
+      c.verifiers,
+    );
+  const session = await client({
+    ...SYNTHETIC,
+    taCollateral: { tdxTcbStatuses: ["UpToDate", "OutOfDate"] },
+  }).connect();
+  assert.equal(session.attestation.verdict, "verified");
+  const is = (code: string, cause?: string) => (e: unknown) =>
+    e instanceof C8sVerifyError &&
+    e.code === code &&
+    (cause === undefined || (e.cause as C8sVerifyError).code === cause);
+  const cases: { name: string; opts: Partial<C8sClientOptions>; check: (e: unknown) => boolean }[] =
+    [
+      {
+        name: "the Trust Authority's statuses",
+        opts: { ...SYNTHETIC, taCollateral: { tdxTcbStatuses: ["OutOfDate"] } },
+        check: is("published_denied", "tcb_denied"),
+      },
+      {
+        name: "the router's statuses",
+        opts: {
+          ...SYNTHETIC,
+          tdxTcbStatuses: ["OutOfDate"],
+          taCollateral: { tdxTcbStatuses: ["UpToDate"] },
+        },
+        check: is("tcb_denied"),
+      },
+      {
+        name: "collateral for the Trust Authority only",
+        opts: { taCollateral: SYNTHETIC },
+        check: is("collateral_required"),
+      },
+    ];
+  for (const k of cases) await assert.rejects(client(k.opts).connect(), k.check, k.name);
+});
+
+test("taCollateral requires taImages and well-formed collateral", async () => {
+  const taImages = await read("ta-images.json");
+  const operatorKeys = await read("operator-keys.pem");
+  const cases: { name: string; opts: C8sClientOptions }[] = [
+    {
+      name: "without taImages",
+      opts: { baseUrl: PREFIX, meshCaPem: "pem", taCollateral: { tdxTcbStatuses: ["UpToDate"] } },
+    },
+    {
+      name: "null",
+      opts: { baseUrl: PREFIX, taImages, operatorKeys, taCollateral: null as never },
+    },
+    {
+      name: "a string",
+      opts: { baseUrl: PREFIX, taImages, operatorKeys, taCollateral: "collateral" as never },
+    },
+    {
+      name: "Revoked accepted",
+      opts: {
+        baseUrl: PREFIX,
+        taImages,
+        operatorKeys,
+        taCollateral: { tdxTcbStatuses: ["Revoked"] },
+      },
+    },
+    {
+      name: "empty collateral",
+      opts: {
+        baseUrl: PREFIX,
+        taImages,
+        operatorKeys,
+        taCollateral: { tdxCollateral: {} as TdxCollateral },
+      },
+    },
+  ];
+  for (const c of cases) {
+    assert.throws(
+      () => new C8sClient(c.opts),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+      c.name,
+    );
+  }
+});
+
+test("a chain crosses its 32-entry pages, and an entry off its prev link fails", async (t) => {
+  pinClock(OCT_2026, t);
   const c = await syntheticCluster();
   c.add("nodes", { nodes: c.image({ launch_file_digest: NODE_LAUNCH }) });
   for (let i = 0; i < 33; i++) c.routes(`m${i}`);
@@ -430,6 +528,7 @@ test("a chain crosses its 32-entry pages, and an entry off its prev link fails",
     PREFIX,
     parseImages(c.image({}), "t"),
     c.operatorPem,
+    SYNTHETIC,
   );
   assert.deepEqual(pins.routeDigests, [sha256hex("m32")]);
   assert.deepEqual(c.urls, ["/log?from=0", "/log?from=32", "/log?from=35", "/ca-evidence"]);
@@ -445,21 +544,31 @@ test("a chain crosses its 32-entry pages, and an entry off its prev link fails",
       PREFIX,
       parseImages(forked.image({}), "t"),
       forked.operatorPem,
+      SYNTHETIC,
     ),
     deniedWith(/entry 33 after .* does not follow head 32/),
   );
 });
 
-test("a signed nodes entry naming an unbound node image is refused", async () => {
+test("a signed nodes entry naming an unbound node image is refused", async (t) => {
+  pinClock(OCT_2026, t);
   const c = await syntheticCluster();
   c.add("nodes", { nodes: c.image({}) });
   await assert.rejects(
-    publishedPolicy(c.verifiers, c.fetch, PREFIX, parseImages(c.image({}), "t"), c.operatorPem),
+    publishedPolicy(
+      c.verifiers,
+      c.fetch,
+      PREFIX,
+      parseImages(c.image({}), "t"),
+      c.operatorPem,
+      SYNTHETIC,
+    ),
     deniedWith(/entry 1 \(nodes\): entry "td" binds no launch/),
   );
 });
 
-test("another operator's cluster is refused", async () => {
+test("another operator's cluster is refused", async (t) => {
+  pinClock(OCT_2026, t);
   const pinned = await read("operator-keys.pem");
   const other = await syntheticCluster();
   other.add("nodes", { nodes: other.image({ launch_file_digest: NODE_LAUNCH }) });
@@ -467,7 +576,7 @@ test("another operator's cluster is refused", async () => {
   const signedBy = deniedWith(/genesis is signed by none of the operator keys you trust/);
   const images = parseImages(other.image({}), "t");
   await assert.rejects(
-    publishedPolicy(other.verifiers, other.fetch, PREFIX, images, pinned),
+    publishedPolicy(other.verifiers, other.fetch, PREFIX, images, pinned, SYNTHETIC),
     signedBy,
   );
   // Listing your key in its genesis does not help: it signs with its own.
@@ -481,10 +590,20 @@ test("another operator's cluster is refused", async () => {
       PREFIX,
       parseImages(listing.image({}), "t"),
       pinned,
+      SYNTHETIC,
     ),
     signedBy,
   );
-  assert.ok(await publishedPolicy(other.verifiers, other.fetch, PREFIX, images, other.operatorPem));
+  assert.ok(
+    await publishedPolicy(
+      other.verifiers,
+      other.fetch,
+      PREFIX,
+      images,
+      other.operatorPem,
+      SYNTHETIC,
+    ),
+  );
 });
 
 test("taImages requires operatorKeys", async () => {
@@ -513,5 +632,10 @@ test("taImages refuses the pins it derives", () => {
     () => new C8sClient({ baseUrl: PREFIX, taImages: "{}", meshCaPem: "pem" }),
     (e: unknown) =>
       e instanceof C8sVerifyError && e.message.includes("meshCaPem cannot be combined"),
+  );
+  assert.throws(
+    () => new C8sClient({ baseUrl: PREFIX, taImages: "{}", rtmr3Binding: { anchor: "pem" } }),
+    (e: unknown) =>
+      e instanceof C8sVerifyError && e.message.includes("rtmr3Binding cannot be combined"),
   );
 });
