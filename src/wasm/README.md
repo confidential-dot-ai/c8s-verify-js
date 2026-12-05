@@ -23,7 +23,7 @@ rather than shipped as an opaque binary in git history:
 | | |
 |---|---|
 | Source | `vendor/attestation-rs` submodule (`confidential-dot-ai/attestation-rs`), `crates/attestation-wasm` |
-| Pinned commit | `5cd691d77697f6a8ac7fc7ed27dc8df6c680b419` (`parity-integration`, unmerged) |
+| Pinned commit | `9e29d1af995018ae5e96fb0376e88efc2352eaaf` (`v0.10.0`) |
 | Build | `wasm-pack build --target web` |
 | Entry points | `collateral_needed`, `verify`, `evaluate`; the runtime-measurement helpers `canonical_digest`, `rtmr3_expected`, `host_data`, `launch_file_digest`, `parse_journal`, `match_binding_prefix`, `match_launch_file_digest_prefix` (`src/binding.ts`) |
 
@@ -38,15 +38,6 @@ npm run build:wasm && npm test    # rebuild + verify
 ```
 
 Update the table above in the same change.
-
-> **Unmerged pin.** The pin is the head of attestation-rs's
-> `parity-integration` branch
-> ([#223](https://github.com/confidential-dot-ai/attestation-rs/pull/223)),
-> which merges the fail-closed verifier
-> ([#221](https://github.com/confidential-dot-ai/attestation-rs/pull/221)) and
-> the RTMR[3] runtime measurement
-> ([#222](https://github.com/confidential-dot-ai/attestation-rs/pull/222)).
-> Re-pin to attestation-rs `main` once both are merged.
 
 > **Contract note.** `verify` throws `policy_rejected`, with `failures` and
 > `result`, on genuine evidence that broke a rule; the policy layer
