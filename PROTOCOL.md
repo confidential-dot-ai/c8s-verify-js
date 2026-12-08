@@ -63,7 +63,9 @@ transcript and signed by the mesh leaf. With no pin, the client selects from the
 served chain (`ta_cert_pem` blocks after the leaf) the certificate whose SHA-256
 equals the commitment, and anchors the chain check to exactly that one. Selection
 alone trusts nothing; the transcript verification that follows is what
-authenticates the choice.
+authenticates the choice. That verification rests on the freshness binding
+(report_data over the transcript), so the policy refuses `requireFreshness: false`
+unless `meshCaPem` is pinned.
 
 The chain check itself asks more than "does this signature verify". The
 responder writes every byte of `ta_cert_pem`, so the selected anchor must also
@@ -791,11 +793,12 @@ carried the stamp, which is a lifecycle state rather than an attack.
 
 Any failure aborts before the over-encryption channel is established. The policy
 rejects an empty measurement allowlist, the absence of both anchors (a mesh-CA
-pin and pinned allowlist bytes), or any version other than `c8s/attest-pq/v1` —
-including `c8s/attest-lb/v1` and the retired `c8s-verify/v1`. Freshness
-enforcement defaults to true. The recorded-evidence demo sets
-`requireFreshness: false`. The client verifies the mesh leaf’s signature over
-the new transcript hash and uses that hash as the HKDF salt. The recorded
+pin and pinned allowlist bytes), `requireFreshness: false` without a mesh-CA
+pin, or any version other than `c8s/attest-pq/v1` — including `c8s/attest-lb/v1`
+and the retired `c8s-verify/v1`. Freshness enforcement defaults to true. The
+recorded-evidence demo pins `meshCaPem` and sets `requireFreshness: false`. The
+client verifies the mesh leaf’s signature over the new transcript hash and uses
+that hash as the HKDF salt. The recorded
 hardware report predates the exchange, so the result carries a freshness
 warning and `identityBound: false`. The encrypted echo demonstrates that the
 two endpoints derived matching keys.
