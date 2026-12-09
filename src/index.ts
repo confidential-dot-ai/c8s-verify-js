@@ -15,6 +15,7 @@ import {
   requireVerified,
   validateCollateralPolicy,
   validatePins,
+  validatePlatform,
   validateRouteDigests,
   verifiersOf,
   verifyAttestationWith,
@@ -456,6 +457,7 @@ export class C8sClient {
     };
     if (this.taImages === undefined) validatePins(this.policy);
     const platform = this.policy.platform ?? (this.taImages === undefined ? "snp" : "tdx");
+    validatePlatform(platform);
     validateCollateralPolicy(platform, this.policy);
   }
 

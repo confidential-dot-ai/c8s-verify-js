@@ -142,6 +142,7 @@ test("the constructor refuses a collateral policy it could not enforce", () => {
       name: "minTcb out of range",
       options: { minTcb: { bootloader: 256, tee: 0, snp: 0, microcode: 0 } },
     },
+    { name: "a platform that is not a string", options: { platform: 5 as never } },
     {
       name: "minTcb on TDX",
       options: { platform: "tdx", minTcb: { bootloader: 0, tee: 0, snp: 0, microcode: 0 } },

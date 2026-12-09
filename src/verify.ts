@@ -578,7 +578,8 @@ function isSnpPlatform(platform: string): boolean {
 /** The platform tags this library verifies, compared exactly. */
 const ROUTED_PLATFORMS = new Set(["snp", "az-snp", "tdx", "az-tdx"]);
 
-function validatePlatform(platform: string): void {
+/** Refuse a platform this library does not route, typed `invalid_request`. */
+export function validatePlatform(platform: string): void {
   if (!ROUTED_PLATFORMS.has(platform)) {
     fail(
       "invalid_request",
