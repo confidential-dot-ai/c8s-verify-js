@@ -215,6 +215,8 @@ export interface C8sClientOptions {
    * the VEK's chain against it. See `VerifyPolicy.snpCrl`.
    */
   snpCrl?: Uint8Array;
+  /** DER AMD KDS VLEK CRL, for a VLEK-signed report. See `VerifyPolicy.snpVlekCrl`. */
+  snpVlekCrl?: Uint8Array;
   /**
    * Intel PCS collateral for the TDX quote, fetched by the caller. Required
    * on TDX platforms: every verdict checks PCK revocation and the TCB status
@@ -376,7 +378,7 @@ export class C8sClient {
         fail("invalid_request", "taCollateral must be an object");
       }
       const { tdxCollateral, tdxTcbStatuses } = opts.taCollateral;
-      validateCollateral(false, true, "tdx", undefined, tdxCollateral);
+      validateCollateral(false, true, "tdx", { tdxCollateral });
       validateTdxTcbPolicy(true, "tdx", tdxTcbStatuses);
       this.taCollateral = {
         tdxCollateral: tdxCollateral ?? opts.tdxCollateral,
@@ -446,6 +448,7 @@ export class C8sClient {
       tdxImage: opts.tdxImage,
       minTcb: opts.minTcb,
       snpCrl: opts.snpCrl,
+      snpVlekCrl: opts.snpVlekCrl,
       tdxCollateral: opts.tdxCollateral,
       tdxTcbStatuses: opts.tdxTcbStatuses,
       routeDigests: opts.routeDigests,

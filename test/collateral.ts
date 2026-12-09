@@ -7,7 +7,12 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { mock, type TestContext } from "node:test";
 
-import { heldCollateral, type HeldResponse, type TdxCollateral } from "../src/collateral.js";
+import {
+  heldCollateral,
+  type CallerCollateral,
+  type HeldResponse,
+  type TdxCollateral,
+} from "../src/collateral.js";
 import { base64ToBytes } from "../src/base64.js";
 import type { WasmVerifyResult } from "../src/verify.js";
 import type { TdxTcbStatus } from "../src/tdx-tcb.js";
@@ -106,11 +111,11 @@ export async function wasmVerify(
   platform: string,
   evidence: unknown,
   params: Record<string, unknown>,
-  collateral: { snpCrl?: Uint8Array; tdxCollateral?: TdxCollateral },
+  collateral: CallerCollateral,
 ): Promise<WasmVerifyResult> {
   const envelope = JSON.stringify({ platform, evidence });
   const needed = JSON.parse(await collateralNeeded(envelope)) as string[];
-  const held = heldCollateral(needed, collateral.snpCrl, collateral.tdxCollateral);
+  const held = heldCollateral(needed, collateral);
   const policies = JSON.stringify({ [platform]: params });
   return JSON.parse(await verifyEnvelope(envelope, policies, JSON.stringify(held)));
 }

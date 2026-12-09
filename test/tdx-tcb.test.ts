@@ -118,7 +118,7 @@ test("the verifier's own default accepts only an UpToDate TCB", async (t) => {
   // evaluate reports the same verdict as a value, for reports only.
   const envelope = JSON.stringify({ platform: "az-tdx", evidence: az });
   const needed = JSON.parse(await collateralNeeded(envelope)) as string[];
-  const held = JSON.stringify(heldCollateral(needed, undefined, collateral.tdxCollateral));
+  const held = JSON.stringify(heldCollateral(needed, collateral));
   const report = JSON.parse(await evaluateEnvelope(envelope, '{"az-tdx":{}}', held));
   assert.equal(report.passed, false);
   assert.equal(report.tcb_status_accepted, false);
@@ -201,6 +201,13 @@ test("TCB policies the verifier could not enforce are refused upfront", async ()
     },
     { platform: "tdx", tdxImage: TDX_IMAGE, tdxCollateral: { ...good, pckCrl: "" } },
     { platform: "tdx", tdxImage: TDX_IMAGE, tdxCollateral: { ...good, pckCrlIssuerChain: "" } },
+    ...(["tcbInfoIssuerChain", "qeIdentityIssuerChain", "pckCrlIssuerChain"] as const).map(
+      (field) => ({
+        platform: "tdx",
+        tdxImage: TDX_IMAGE,
+        tdxCollateral: { ...good, [field]: new TextEncoder().encode(good[field]) as unknown },
+      }),
+    ),
   ]) {
     await assert.rejects(verifyEvidence(ev, opts), code("invalid_request"), JSON.stringify(opts));
   }

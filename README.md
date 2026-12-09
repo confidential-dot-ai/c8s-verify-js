@@ -303,8 +303,10 @@ verification fails with `collateral_required`, naming the vendor URLs in
 each piece against its bundled vendor roots.
 
 - `snpCrl` (SEV-SNP): the DER AMD KDS CRL for the deployment's generation,
-  `https://kdsintf.amd.com/vcek/v1/<product>/crl`. A VLEK-signed report needs
-  the VLEK CRL, which no option supplies: it fails with `collateral_required`.
+  `https://kdsintf.amd.com/vcek/v1/<product>/crl`.
+- `snpVlekCrl` (SEV-SNP, VLEK-signed reports): the DER AMD KDS VLEK CRL,
+  `https://kdsintf.amd.com/vlek/v1/<product>/crl`. The VCEK CRL never answers
+  for it.
 - `tdxCollateral` (TDX, `tdx` and `az-tdx`): the Intel PCS v4 collateral for
   the quote's platform: the TCB Info for its FMSPC, the TD QE Identity, the
   PCK CRL of the CA that issued its PCK certificate (bodies verbatim, issuer

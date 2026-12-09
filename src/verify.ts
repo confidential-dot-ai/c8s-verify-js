@@ -37,7 +37,12 @@ import {
   type TdxTcbStatus,
   type WasmTcbStatus,
 } from "./tdx-tcb.js";
-import { heldCollateral, validateCollateral, type TdxCollateral } from "./collateral.js";
+import {
+  heldCollateral,
+  validateCollateral,
+  type CallerCollateral,
+  type TdxCollateral,
+} from "./collateral.js";
 import {
   matchJournal,
   resolveBinding,
@@ -289,6 +294,13 @@ export interface VerifyPolicy {
    * `collateral_denied`.
    */
   snpCrl?: Uint8Array;
+  /**
+   * DER AMD KDS VLEK CRL (`https://kdsintf.amd.com/vlek/v1/<product>/crl`),
+   * for a report signed by a VLEK instead of a VCEK. Same rules as
+   * {@link snpCrl}; a VLEK-signed report without it fails with
+   * `collateral_required`.
+   */
+  snpVlekCrl?: Uint8Array;
   /**
    * Intel PCS collateral for the quote, fetched by the caller (Intel PCS sends
    * no CORS headers, so the browser cannot fetch it). TDX platforms only, and
@@ -610,10 +622,8 @@ function validateMinTcb(platform: string, minTcb: SnpMinTcb | undefined): void {
 }
 
 /** The collateral policy {@link VerifyPolicy} and {@link VerifyEvidenceOptions} share. */
-interface CollateralOptions {
+interface CollateralOptions extends CallerCollateral {
   minTcb?: SnpMinTcb;
-  snpCrl?: Uint8Array;
-  tdxCollateral?: TdxCollateral;
   tdxTcbStatuses?: TdxTcbStatus[];
 }
 
@@ -623,13 +633,7 @@ function validateCollateralPolicy(
   o: CollateralOptions,
 ): readonly TdxTcbStatus[] | undefined {
   validateMinTcb(platform, o.minTcb);
-  validateCollateral(
-    isSnpPlatform(platform),
-    isTdxPlatform(platform),
-    platform,
-    o.snpCrl,
-    o.tdxCollateral,
-  );
+  validateCollateral(isSnpPlatform(platform), isTdxPlatform(platform), platform, o);
   return validateTdxTcbPolicy(isTdxPlatform(platform), platform, o.tdxTcbStatuses);
 }
 
@@ -697,7 +701,7 @@ async function verifyHardware(
   let result: WasmVerifyResult;
   try {
     const needed = JSON.parse(await verifiers.collateralNeeded(envelope)) as string[];
-    const held = heldCollateral(needed, req.snpCrl, req.tdxCollateral);
+    const held = heldCollateral(needed, req);
     result = JSON.parse(
       await verifiers.verify(envelope, policies, JSON.stringify(held)),
     ) as WasmVerifyResult;
@@ -1883,6 +1887,8 @@ export interface VerifyEvidenceOptions {
    * {@link VerifyPolicy.snpCrl}. SNP only.
    */
   snpCrl?: Uint8Array;
+  /** DER AMD KDS VLEK CRL; see {@link VerifyPolicy.snpVlekCrl}. SNP only. */
+  snpVlekCrl?: Uint8Array;
   /** Intel PCS collateral for the quote; see {@link VerifyPolicy.tdxCollateral}. TDX only. */
   tdxCollateral?: TdxCollateral;
   /** Accepted TDX TCB statuses; see {@link VerifyPolicy.tdxTcbStatuses}. */

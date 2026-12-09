@@ -519,9 +519,9 @@ VLEK-signed report), and the VEK's own URL when the evidence carries no VEK;
 on TDX the Intel PCS v4 TCB
 Info for the quote's FMSPC, the TD QE Identity, the PCK CRL of the PCK
 certificate's issuing CA, and the Intel SGX Root CA CRL. The JS layer answers
-the VCEK CRL from `snpCrl` and the Intel pieces from `tdxCollateral` as
-`collateralJson` (a VLEK CRL or a VEK URL has no answer: c8s evidence carries
-a VCEK),
+the VCEK CRL from `snpCrl`, the VLEK CRL from `snpVlekCrl` and the Intel
+pieces from `tdxCollateral` as `collateralJson` (a VEK URL has no answer: c8s
+evidence carries its VEK),
 `[{ "url", "body" (base64), "issuer_chain" (PEM, URL-decoded header) }]`, and
 fails with `collateral_required` before calling `verify` when one is missing.
 

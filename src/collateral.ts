@@ -39,49 +39,66 @@ export interface HeldResponse {
   issuer_chain?: string;
 }
 
-const TDX_FIELDS = [
-  "tcbInfo",
-  "tcbInfoIssuerChain",
-  "qeIdentity",
-  "qeIdentityIssuerChain",
-  "pckCrl",
-  "pckCrlIssuerChain",
-  "rootCaCrl",
-] as const;
+/** The vendor collateral a caller supplies. */
+export interface CallerCollateral {
+  /** AMD KDS VCEK CRL, DER. */
+  snpCrl?: Uint8Array;
+  /** AMD KDS VLEK CRL, DER. */
+  snpVlekCrl?: Uint8Array;
+  tdxCollateral?: TdxCollateral;
+}
+
+const TDX_BODIES = ["tcbInfo", "qeIdentity", "pckCrl", "rootCaCrl"] as const;
+const TDX_CHAINS = ["tcbInfoIssuerChain", "qeIdentityIssuerChain", "pckCrlIssuerChain"] as const;
+
+function validateAmdCrl(
+  name: string,
+  crl: Uint8Array | undefined,
+  isSnp: boolean,
+  platform: string,
+) {
+  if (crl === undefined) return;
+  if (!isSnp) {
+    fail(
+      "invalid_request",
+      `${name} requires an SNP platform (got ${JSON.stringify(platform)}): the AMD KDS CRL vouches for SNP endorsement keys only`,
+    );
+  }
+  if (!(crl instanceof Uint8Array) || crl.length === 0) {
+    fail("invalid_request", `${name} must be the non-empty DER bytes of the AMD KDS CRL`);
+  }
+}
 
 /** Validate caller collateral before any evidence is read. */
 export function validateCollateral(
   isSnp: boolean,
   isTdx: boolean,
   platform: string,
-  snpCrl: Uint8Array | undefined,
-  tdxCollateral: TdxCollateral | undefined,
+  c: CallerCollateral,
 ): void {
-  if (snpCrl !== undefined) {
-    if (!isSnp) {
-      fail(
-        "invalid_request",
-        `snpCrl requires an SNP platform (got ${JSON.stringify(platform)}): the AMD KDS CRL vouches for SNP endorsement keys only`,
-      );
-    }
-    if (!(snpCrl instanceof Uint8Array) || snpCrl.length === 0) {
-      fail("invalid_request", "snpCrl must be the non-empty DER bytes of the AMD KDS CRL");
-    }
-  }
-  if (tdxCollateral === undefined) return;
+  validateAmdCrl("snpCrl", c.snpCrl, isSnp, platform);
+  validateAmdCrl("snpVlekCrl", c.snpVlekCrl, isSnp, platform);
+  const tdx = c.tdxCollateral;
+  if (tdx === undefined) return;
   if (!isTdx) {
     fail(
       "invalid_request",
       `tdxCollateral requires a TDX platform (got ${JSON.stringify(platform)})`,
     );
   }
-  if (tdxCollateral === null || typeof tdxCollateral !== "object") {
+  if (tdx === null || typeof tdx !== "object") {
     fail("invalid_request", "tdxCollateral must be an object");
   }
-  for (const field of TDX_FIELDS) {
-    const v: unknown = tdxCollateral[field];
+  for (const field of TDX_BODIES) {
+    const v: unknown = tdx[field];
     if (!((typeof v === "string" || v instanceof Uint8Array) && v.length > 0)) {
       fail("invalid_request", `tdxCollateral.${field} must be a non-empty string or byte array`);
+    }
+  }
+  for (const field of TDX_CHAINS) {
+    const v: unknown = tdx[field];
+    if (!(typeof v === "string" && v.length > 0)) {
+      fail("invalid_request", `tdxCollateral.${field} must be a non-empty PEM string`);
     }
   }
 }
@@ -95,15 +112,11 @@ function base64(v: string | Uint8Array): string {
  * matched by URL shape. A needed URL the caller supplied nothing for fails
  * with `collateral_required`: the verdict cannot be reached without it.
  */
-export function heldCollateral(
-  needed: string[],
-  snpCrl: Uint8Array | undefined,
-  tdx: TdxCollateral | undefined,
-): HeldResponse[] {
+export function heldCollateral(needed: string[], c: CallerCollateral): HeldResponse[] {
   const held: HeldResponse[] = [];
   const missing: string[] = [];
   for (const url of needed) {
-    const piece = responseFor(url, snpCrl, tdx);
+    const piece = responseFor(url, c);
     if (piece === undefined) missing.push(url);
     else held.push({ url, ...piece });
   }
@@ -117,14 +130,13 @@ export function heldCollateral(
   return held;
 }
 
-function responseFor(
-  url: string,
-  snpCrl: Uint8Array | undefined,
-  tdx: TdxCollateral | undefined,
-): Omit<HeldResponse, "url"> | undefined {
-  if (/^https:\/\/kdsintf\.amd\.com\/vcek\/v1\/[A-Za-z]+\/crl$/.test(url)) {
-    return snpCrl && { body: bytesToBase64(snpCrl) };
+function responseFor(url: string, c: CallerCollateral): Omit<HeldResponse, "url"> | undefined {
+  const amd = /^https:\/\/kdsintf\.amd\.com\/(vcek|vlek)\/v1\/[A-Za-z]+\/crl$/.exec(url);
+  if (amd) {
+    const crl = amd[1] === "vcek" ? c.snpCrl : c.snpVlekCrl;
+    return crl && { body: bytesToBase64(crl) };
   }
+  const tdx = c.tdxCollateral;
   if (tdx === undefined) return undefined;
   if (/\/tdx\/certification\/v4\/tcb\?fmspc=[0-9a-fA-F]{12}$/.test(url)) {
     return { body: base64(tdx.tcbInfo), issuer_chain: tdx.tcbInfoIssuerChain };

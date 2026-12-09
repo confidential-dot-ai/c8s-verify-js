@@ -135,22 +135,36 @@ test("an snpCrl inside attestation-rs's grace window fails as collateral_denied"
 });
 
 // The two lists are separate collateral: a VCEK CRL must never stand in for
-// the VLEK one.
-test("snpCrl answers the VCEK CRL URL only", () => {
+// the VLEK one, nor the other way round.
+test("snpCrl answers the VCEK CRL URL only, snpVlekCrl the VLEK one", () => {
+  const vcek = "https://kdsintf.amd.com/vcek/v1/Genoa/crl";
+  const vlek = "https://kdsintf.amd.com/vlek/v1/Genoa/crl";
+  const chain = "https://kdsintf.amd.com/vcek/v1/Genoa/cert_chain";
   const crl = snpCrl("genoa");
-  const url = "https://kdsintf.amd.com/vcek/v1/Genoa/crl";
-  assert.deepEqual(heldCollateral([url], crl, undefined), [
-    { url, body: Buffer.from(crl).toString("base64") },
-  ]);
-  for (const other of [
-    "https://kdsintf.amd.com/vlek/v1/Genoa/crl",
-    "https://kdsintf.amd.com/vcek/v1/Genoa/cert_chain",
+  const body = Buffer.from(crl).toString("base64");
+  const cases = [
+    { name: "VCEK CRL from snpCrl", url: vcek, held: { snpCrl: crl }, ok: true },
+    { name: "VLEK CRL from snpVlekCrl", url: vlek, held: { snpVlekCrl: crl }, ok: true },
+    { name: "VLEK CRL from snpCrl", url: vlek, held: { snpCrl: crl }, ok: false },
+    { name: "VCEK CRL from snpVlekCrl", url: vcek, held: { snpVlekCrl: crl }, ok: false },
+    { name: "cert chain", url: chain, held: { snpCrl: crl, snpVlekCrl: crl }, ok: false },
+  ];
+  for (const c of cases) {
+    if (c.ok) {
+      assert.deepEqual(heldCollateral([c.url], c.held), [{ url: c.url, body }], c.name);
+    } else {
+      assert.throws(() => heldCollateral([c.url], c.held), code("collateral_required"), c.name);
+    }
+  }
+});
+
+test("snpVlekCrl is validated like snpCrl", async () => {
+  for (const options of [
+    { ...base, snpVlekCrl: new Uint8Array(0) },
+    { ...base, snpVlekCrl: "crl" as unknown as Uint8Array },
+    { platform: "tdx", snpVlekCrl: MILAN_CRL },
   ]) {
-    assert.throws(
-      () => heldCollateral([other], crl, undefined),
-      code("collateral_required"),
-      other,
-    );
+    await assert.rejects(verifyEvidence(await cocoEvidence(), options), code("invalid_request"));
   }
 });
 
