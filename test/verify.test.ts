@@ -6,21 +6,28 @@ import { dirname, join } from "node:path";
 
 import {
   requireVerified,
-  verifyAttestation,
-  verifyAttestationWith,
-  verifyEvidence,
-  verifyEvidenceWith,
+  verifyAttestation as verifyAttestationAnyTime,
+  verifyAttestationWith as verifyAttestationWithAnyTime,
+  verifyEvidence as verifyEvidenceAnyTime,
+  verifyEvidenceWith as verifyEvidenceWithAnyTime,
   type AttestationBundle,
   type Verifiers,
   type VerifyEvidenceOptions,
   type VerifyPolicy,
 } from "../src/verify.js";
-import { verifyAzSnp, verifyAzTdx, verifySnp, verifyTdx } from "../src/wasm-loader.js";
 import { extendRegister } from "../src/rtmr3.js";
 import { generateNonce } from "../src/nonce.js";
 import { C8sVerifyError } from "../src/errors.js";
 import { DEMO_MEASUREMENTS } from "../demo/config.js";
-import { buildBundle, loadFixtures, TEST_ROUTE_DIGEST } from "./helpers.js";
+import {
+  buildBundle,
+  loadFixtures,
+  quoting as quotingRtmr3,
+  TEST_ROUTE_DIGEST,
+} from "./helpers.js";
+import { fixtureCollateral, OCT_2026, pinClock } from "./collateral.js";
+import { collateralNeeded, verifyEnvelope as verifyEnvelopeWasm } from "../src/wasm-loader.js";
+
 import {
   base64ToBytes,
   bytesToBase64,
@@ -41,6 +48,30 @@ import {
   mintSelfSigned,
   OID_15_DER,
 } from "./mint-cert.js";
+import type { Evidence } from "../src/hcl.js";
+
+pinClock(OCT_2026);
+
+// Every check below runs with the recorded collateral of its fixture.
+const withCollateral = <T extends { platform?: string }>(p: T): T =>
+  p && { ...fixtureCollateral(p.platform), ...p };
+const verifyAttestation = (
+  bundle: AttestationBundle,
+  nonce: Uint8Array,
+  p: VerifyPolicy,
+  ek?: Uint8Array,
+) => verifyAttestationAnyTime(bundle, nonce, withCollateral(p), ek);
+const verifyAttestationWith = (
+  v: Verifiers,
+  bundle: AttestationBundle,
+  nonce: Uint8Array,
+  p: VerifyPolicy,
+  ek?: Uint8Array,
+) => verifyAttestationWithAnyTime(v, bundle, nonce, withCollateral(p), ek);
+const verifyEvidence = (evidence: Evidence, o: VerifyEvidenceOptions) =>
+  verifyEvidenceAnyTime(evidence, withCollateral(o));
+const verifyEvidenceWith = (v: Verifiers, evidence: Evidence, o: VerifyEvidenceOptions) =>
+  verifyEvidenceWithAnyTime(v, evidence, withCollateral(o));
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
 
@@ -256,11 +287,20 @@ test("rejects a measurement not in the allowlist", async () => {
   await assert.rejects(
     () =>
       verifyAttestation(bundle, nonce, {
-        measurements: ["deadbeef"],
+        measurements: ["ab".repeat(48)],
         requireFreshness: false,
         meshCaPem,
       }),
     (e: unknown) => e instanceof C8sVerifyError && e.code === "measurement_denied",
+  );
+});
+
+test("rejects a measurement that is not a SHA-384 hex digest", async () => {
+  const nonce = generateNonce();
+  const { bundle, meshCaPem } = await buildBundle(nonce);
+  await assert.rejects(
+    () => verifyAttestation(bundle, nonce, policy(meshCaPem, { measurements: ["deadbeef"] })),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
   );
 });
 
@@ -293,6 +333,38 @@ test("verifies the mesh proof even when recorded evidence disables freshness", a
   assert.ok(result.warnings.some((w) => w.includes("freshness binding not enforced")));
   // The KDF context is the verified transcript even without hardware freshness.
   assert.deepEqual(result.keyAgreementContext, transcript);
+});
+
+// Soft mode keeps the transcript out of the verifier, which would reject on
+// a mismatch; a bare SNP report that binds it must still read as bound.
+test("soft mode on bare SNP reports a report_data that binds the transcript", async () => {
+  const nonce = generateNonce();
+  const { bundle, meshCaPem, transcript } = await buildBundle(nonce);
+  const padded = new Uint8Array(64);
+  padded.set(transcript);
+  const cases = [
+    { name: "bound", reportData: bytesToHex(padded), want: true },
+    { name: "other transcript", reportData: "ab".repeat(64), want: false },
+    { name: "malformed claim", reportData: "zz", want: false },
+  ];
+  for (const c of cases) {
+    const binding: Verifiers = {
+      collateralNeeded,
+      async verify(envelope, policies, collateral) {
+        const out = JSON.parse(await verifyEnvelopeWasm(envelope, policies, collateral));
+        out.claims.report_data = c.reportData;
+        return JSON.stringify(out);
+      },
+    };
+    const r = await verifyAttestationWith(binding, bundle, nonce, policy(meshCaPem));
+    assert.equal(r.reportDataMatch, c.want, c.name);
+    assert.equal(r.identityBound, c.want, c.name);
+    assert.equal(
+      r.warnings.some((w) => w.includes("freshness binding not enforced")),
+      !c.want,
+      c.name,
+    );
+  }
 });
 
 test("rejects key-exchange substitution after the mesh leaf signs", async () => {
@@ -461,8 +533,24 @@ test("verifyEvidence verifies bare SNP evidence", async () => {
 test("verifyEvidence rejects a measurement not in the allowlist", async () => {
   const { snpEvidence } = await loadFixtures();
   await assert.rejects(
-    () => verifyEvidence(snpEvidence, { generation: "genoa", measurements: ["deadbeef"] }),
+    () => verifyEvidence(snpEvidence, { generation: "genoa", measurements: ["ab".repeat(48)] }),
     (e: unknown) => e instanceof C8sVerifyError && e.code === "measurement_denied",
+  );
+});
+
+test("a policy rejection names the most significant rule and carries every broken one", async () => {
+  const { snpEvidence } = await loadFixtures();
+  await assert.rejects(
+    () =>
+      verifyEvidence(snpEvidence, {
+        measurements: ["ab".repeat(48)],
+        expectedReportData: new Uint8Array(48),
+      }),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "report_data_mismatch" &&
+      (e.details.failures as string[]).join() === "report_data_match,launch_digest_match" &&
+      (e.details.result as { passed: boolean }).passed === false,
   );
 });
 
@@ -491,11 +579,19 @@ test("verifyEvidence enforces an explicit report_data binding", async () => {
   );
 });
 
-test("verifyEvidence requires a generation", async () => {
+test("verifyEvidence takes a generation pin on bare SNP only", async () => {
   const { snpEvidence } = await loadFixtures();
+  const r = await verifyEvidence(snpEvidence, { measurements: DEMO_MEASUREMENTS });
+  assert.equal(r.measurement, DEMO_MEASUREMENTS[0]);
   await assert.rejects(
-    () => verifyEvidence(snpEvidence, { measurements: DEMO_MEASUREMENTS }),
+    () => verifyEvidence(snpEvidence, { platform: "az-snp", generation: "genoa" }),
     (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+  );
+  const pinned = { measurements: DEMO_MEASUREMENTS };
+  assert.equal((await verifyEvidence(snpEvidence, { ...pinned, generation: "genoa" })).ok, true);
+  await assert.rejects(
+    () => verifyEvidence(snpEvidence, { ...pinned, generation: "milan" }),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "verification_failed",
   );
 });
 
@@ -533,20 +629,9 @@ test("rejects a platform the verifier does not dispatch on", async () => {
 test("rejects an at that is not a valid Date", async () => {
   const nonce = generateNonce();
   const { bundle, meshCaPem } = await buildBundle(nonce);
-  const { snpEvidence } = await loadFixtures();
   for (const at of [new Date(Number.NaN), "2026-10-06T00:00:00Z", 1791244800, null]) {
     await assert.rejects(
       () => verifyAttestation(bundle, nonce, policy(meshCaPem, { at: at as Date })),
-      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
-      String(at),
-    );
-    await assert.rejects(
-      () =>
-        verifyEvidence(snpEvidence, {
-          generation: "genoa",
-          measurements: DEMO_MEASUREMENTS,
-          at: at as Date,
-        }),
       (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
       String(at),
     );
@@ -603,25 +688,22 @@ async function stampFor(name: string): Promise<Uint8Array> {
   );
 }
 
-/** Mark report_data as bound to the transcript the check expects, when it expects one. */
-function bound(reportData: Uint8Array | undefined, out: string): string {
-  const result = JSON.parse(out);
-  result.report_data_match = reportData === undefined ? null : true;
-  return JSON.stringify(result);
-}
-
 /**
- * The WASM verifiers, with the SNP and az-tdx reports bound to the check's
- * transcript: the recorded fixtures predate it, and a derived mesh CA needs
- * the binding.
+ * The WASM verifier, with the report bound to the check's transcript: the
+ * recorded fixtures predate it, and a derived mesh CA needs the binding.
  */
 const transcriptBound: Verifiers = {
-  verifySnp: async (evidence, generation, reportData, minTcb, crl) =>
-    bound(reportData, await verifySnp(evidence, generation, undefined, minTcb, crl)),
-  verifyAzSnp,
-  verifyAzTdx: async (evidence, reportData, initData) =>
-    bound(reportData, await verifyAzTdx(evidence, undefined, initData)),
-  verifyTdx,
+  collateralNeeded,
+  async verify(envelope, policiesJson, collateral) {
+    const policies = JSON.parse(policiesJson) as Record<string, Record<string, unknown>>;
+    const [platform] = Object.keys(policies);
+    const { report_data, ...params } = policies[platform];
+    const out = JSON.parse(
+      await verifyEnvelopeWasm(envelope, JSON.stringify({ [platform]: params }), collateral),
+    );
+    out.report_data_match = report_data === undefined ? null : true;
+    return JSON.stringify(out);
+  },
 };
 
 test("requires an anchor: neither meshCaPem nor allowlist is a policy error", async () => {
@@ -870,6 +952,35 @@ async function tdxEvidence() {
   return evidence;
 }
 
+test("reportVersion is the verified SNP report's version, and 0 on TDX", async () => {
+  const { snpEvidence } = await loadFixtures();
+  const bare = await verifyEvidence(snpEvidence, { measurements: DEMO_MEASUREMENTS });
+  assert.equal(bare.reportVersion, 5);
+  const nonce = generateNonce();
+  const { bundle, meshCaPem } = await buildBundle(nonce);
+  assert.equal((await verifyAttestation(bundle, nonce, policy(meshCaPem))).reportVersion, 5);
+
+  const { evidence: azSnp } = JSON.parse(
+    await readFile(join(FIX, "az-snp-coco-bound.json"), "utf8"),
+  );
+  // The SNP report follows the 32-byte HCL header.
+  const want = Buffer.from(azSnp.hcl_report, "base64url").readUInt32LE(32);
+  const az = await verifyEvidence(azSnp, { platform: "az-snp" });
+  assert.equal(az.reportVersion, want);
+  // The HCL header's request type is unauthenticated, and the az-snp verifier
+  // does not read it; reading the version must not either.
+  const hcl = Buffer.from(azSnp.hcl_report, "base64url");
+  hcl.writeUInt32LE(3, 12);
+  const odd = await verifyEvidence(
+    { ...azSnp, hcl_report: hcl.toString("base64url") },
+    { platform: "az-snp" },
+  );
+  assert.equal(odd.reportVersion, want);
+
+  const tdx = await verifyEvidence(await tdxEvidence(), { platform: "tdx", tdxImage: TDX_IMAGE });
+  assert.equal(tdx.reportVersion, 0);
+});
+
 test("TDX deployment-class verdict rejects an MRTD-only measurement policy", async () => {
   const nonce = generateNonce();
   const leaf = await stampedLeaf(await stampFor("sglang-dev"));
@@ -1074,15 +1185,58 @@ test("the declared generation is accepted when it matches the pin, and refused w
   );
 });
 
-// A responder that rewrites the field cannot pick a chain that verifies, so an
-// unpinned generation is authenticated rather than believed. Pinned, it is the
-// pin that decides — the swapped value never reaches the verifier.
-test("a swapped generation fails the VCEK chain even with no pin", async () => {
+// The verifier picks the VEK chain from the report, so the declared value
+// must name the chain it used: a rewritten or absent field fails even with no
+// pin, as it did when the field selected the chain.
+test("a swapped or absent declared generation fails even with no pin", async () => {
   const nonce = generateNonce();
   const { bundle, meshCaPem } = await buildBundle(nonce);
-  bundle.generation = "milan";
+  for (const generation of ["milan", "turin", "genoa vlek", "", undefined, 42]) {
+    await assert.rejects(
+      () =>
+        verifyAttestation(
+          { ...bundle, generation: generation as string },
+          nonce,
+          policy(meshCaPem),
+        ),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "verification_failed",
+      String(generation),
+    );
+  }
+  const r = await verifyAttestation({ ...bundle, generation: "Genoa" }, nonce, policy(meshCaPem));
+  assert.equal(r.ok, true);
+});
+
+// A VLEK chain of the declared generation is that generation's chain.
+test("the declared generation accepts its VLEK chain", async () => {
+  const nonce = generateNonce();
+  const { bundle, meshCaPem } = await buildBundle(nonce);
+  const listing = (names: string[]): Verifiers => ({
+    collateralNeeded,
+    async verify(envelope, policies, collateral) {
+      const out = JSON.parse(await verifyEnvelopeWasm(envelope, policies, collateral));
+      out.collateral = names.map((name) => ({ name, current: true }));
+      return JSON.stringify(out);
+    },
+  });
+  for (const pin of [undefined, "genoa"]) {
+    const p = policy(meshCaPem, pin === undefined ? {} : { generation: pin });
+    const r = await verifyAttestationWith(listing(["amd-crl genoa vlek"]), bundle, nonce, p);
+    assert.equal(r.ok, true);
+    await assert.rejects(
+      () => verifyAttestationWith(listing(["amd-crl milan vlek"]), bundle, nonce, p),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "verification_failed",
+    );
+  }
+  // The suffix is the verifier's, never the declaration's.
   await assert.rejects(
-    () => verifyAttestation(bundle, nonce, policy(meshCaPem)),
+    () =>
+      verifyAttestationWith(
+        listing(["amd-crl genoa vlek"]),
+        { ...bundle, generation: "genoa vlek" },
+        nonce,
+        policy(meshCaPem),
+      ),
     (e: unknown) => e instanceof C8sVerifyError && e.code === "verification_failed",
   );
 });
@@ -1097,6 +1251,14 @@ test("a generation pin on a platform that has no generation is refused", async (
       () => verifyAttestation(bundle, nonce, policy(meshCaPem, { platform, generation: "genoa" })),
       (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
       `platform ${platform} must refuse the generation pin`,
+    );
+  }
+  for (const generation of [42, "genao", "Genoa"]) {
+    await assert.rejects(
+      () =>
+        verifyAttestation(bundle, nonce, policy(meshCaPem, { generation: generation as string })),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+      `generation ${JSON.stringify(generation)} must be refused`,
     );
   }
 });
@@ -1328,11 +1490,12 @@ test("verifyAttestation pins the mesh leaf's sandbox ID under a pinned mesh CA",
   await assert.rejects(
     () =>
       verifyAttestation(plain.bundle, nonce, {
-        ...policy(plain.meshCaPem, { sandboxId: "pod-1" }),
+        ...policy(plain.meshCaPem, { sandboxId: "pod-1", requireFreshness: true }),
         meshCaPem: undefined,
         allowlist,
       }),
-    isCode("invalid_request"),
+    (e: unknown) =>
+      isCode("invalid_request")(e) && (e as Error).message.includes("sandboxId requires meshCaPem"),
   );
 });
 
@@ -1416,31 +1579,16 @@ test("verifyAttestation accepts allowlist documents as policy pins", async () =>
 interface Quoted {
   history?: string[];
   initDataMatch?: boolean | null;
-  /** A message the verifier throws instead of verifying. */
-  throws?: string;
 }
 
 function quoting(q: Quoted): Verifiers {
   const rtmr3 = bytesToHex(
     (q.history ?? []).reduce((reg, d) => extendRegister(reg, d), hexToBytes(TDX_RTMR3)),
   );
-  return {
-    verifySnp,
-    verifyAzSnp,
-    verifyAzTdx,
-    async verifyTdx(evidence, reportData, initData, wantRtmr3, collateral) {
-      if (q.throws !== undefined) throw new Error(q.throws);
-      const out = JSON.parse(
-        await verifyTdx(evidence, undefined, undefined, undefined, collateral),
-      );
-      out.claims.platform_data.rtmr_3 = rtmr3;
-      out.report_data_match = reportData === undefined ? null : true;
-      if (wantRtmr3 !== undefined) out.rtmr3_match = bytesToHex(wantRtmr3) === rtmr3;
-      if (initData !== undefined)
-        out.init_data_match = "initDataMatch" in q ? q.initDataMatch : true;
-      return JSON.stringify(out);
-    },
-  };
+  return quotingRtmr3({
+    rtmr3: () => rtmr3,
+    ...("initDataMatch" in q ? { initDataMatch: q.initDataMatch } : {}),
+  });
 }
 
 const allowlistPin = async () => `sha256:${await allowlistDigestHex(await readAllowlistBytes())}`;
@@ -1631,18 +1779,4 @@ test("an init-data mismatch the verifier reports without throwing fails", async 
       String(initDataMatch),
     );
   }
-});
-
-test("an init-data pin the vTPM verifier could not compare fails as init_data_denied", async () => {
-  await assert.rejects(
-    verifyEvidenceWith(
-      quoting({
-        throws:
-          "init_data check requires PCR[8], but it is not in the quote's signed PCR selection",
-      }),
-      await tdxEvidence(),
-      { platform: "tdx", tdxImage: TDX_IMAGE, initDataHash: "00".repeat(32) },
-    ),
-    isCode("init_data_denied"),
-  );
 });

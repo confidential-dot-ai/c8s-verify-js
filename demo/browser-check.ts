@@ -8,6 +8,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { chromium, type Page } from "playwright";
+import { DEMO_CLOCK } from "./config.js";
 
 const PORT = 8855;
 // Run from source via tsx; the mock LB server is the TypeScript source alongside
@@ -17,7 +18,7 @@ const SERVER = join(dirname(fileURLToPath(import.meta.url)), "server.ts");
 
 function startServer(): Promise<ChildProcess> {
   const child = spawn(process.execPath, ["--import", "tsx", SERVER], {
-    env: { ...process.env, PORT: String(PORT) },
+    env: { ...process.env, PORT: String(PORT), DEMO_RECORDED_CRL: "1" },
     stdio: ["ignore", "pipe", "inherit"],
   });
   return new Promise((resolve, reject) => {
@@ -79,6 +80,8 @@ const expect = (cond: boolean, msg: string): void => {
 try {
   const browser = await chromium.launch();
   const page = await browser.newPage();
+  // The server serves the recorded CRL, current at DEMO_CLOCK.
+  await page.clock.setFixedTime(new Date(DEMO_CLOCK));
   page.on("console", (m) => {
     if (m.type() === "error") console.error("   [browser]", m.text());
   });

@@ -7,8 +7,8 @@
 // etc.). The layout matches Microsoft's az-cvm-vtpm crate and the c8s Go
 // extractor (c8s/pkg/attestclient/snpreport.go).
 //
-// This unwrap supports the *degraded* az-snp path: the WASM `verify_snp` entry
-// understands only a bare SNP report (`attestation_report` + `cert_chain.vcek`)
+// This unwrap supports the *degraded* az-snp path: the WASM verifier's `snp`
+// platform understands only a bare SNP report (`attestation_report` + `cert_chain.vcek`)
 // and has no notion of the HCL envelope, so we unwrap the HCL report down to the
 // raw SNP report it expects. The (host-controlled, untrusted) header is only used
 // to *locate* bytes, with bounds checks so we never read out of range —
@@ -19,14 +19,13 @@
 // (evidence.tpm_quote) to the SNP report, so it verifies hardware + measurement
 // but not freshness/key-binding. For full az-snp verification — which also
 // verifies the TPM quote against the AK and checks the quote's extraData against
-// the session nonce — use the WASM `verify_az_snp` entry (exposed as
-// `verifyAzSnp`, selected by `platform: "az-snp"`). This unwrap remains for
+// the session nonce — use `platform: "az-snp"`. This unwrap remains for
 // callers that opt into the degraded `platform: "snp"` mode over az-snp evidence.
 
 import { base64ToBytes, base64UrlToBytes, bytesToBase64 } from "./base64.js";
 import { fail } from "./errors.js";
 
-/** Bare SEV-SNP evidence: the shape the WASM `verify_snp` entry consumes. */
+/** Bare SEV-SNP evidence: the shape the WASM verifier's `snp` platform consumes. */
 export interface SnpEvidence {
   attestation_report: string;
   cert_chain: { vcek: string };
@@ -114,6 +113,19 @@ export function hclEvidenceToSnp(evidence: AzSnpEvidence): SnpEvidence {
     attestation_report: bytesToBase64(snp),
     cert_chain: { vcek: bytesToBase64(decodeB64(evidence.vcek)) },
   };
+}
+
+/**
+ * The version (u32 LE at offset 0) of the SNP report in evidence the verifier
+ * accepted, bare or az-snp. It reads the HCL report at its fixed offset and
+ * adds no header check the verifier did not make.
+ */
+export function snpReportVersion(evidence: Evidence): number {
+  const hcl = (evidence as AzSnpEvidence).hcl_report;
+  const bytes = hcl ? decodeB64(hcl) : decodeB64((evidence as SnpEvidence).attestation_report);
+  const at = hcl ? HCL_HEADER_SIZE : 0;
+  if (bytes.length < at + 4) fail("verification_failed", "SNP report too short");
+  return new DataView(bytes.buffer, bytes.byteOffset + at, 4).getUint32(0, true);
 }
 
 /**

@@ -124,14 +124,12 @@ measurement already covers the whole image, and the platform has no
 runtime-register equivalent by design, so `tdxImage` is TDX-family-only (see
 above) and rejected on the SNP platforms.
 
-On SEV-SNP the response also declares its own processor `generation`. That is
-the one responder-supplied field reaching a verification decision, and it is
-authenticated rather than believed: it selects the VCEK/ASK/ARK chain the
-report is verified against, so a wrong value fails that chain instead of
-weakening anything. Pin it with `generation: "milan" | "genoa" | "turin"` when
-you want a disagreement reported as a policy decision rather than inferred from
-a chain failure. `platform: "snp"` only — az-snp detects it from the report
-CPUID and TDX has no generation, so a pin elsewhere is rejected rather than
+On SEV-SNP the response also declares its own processor `generation`. The
+verifier picks the VCEK/ASK/ARK chain from the report itself, and the
+declared value must name that chain: a wrong or missing one fails with
+`verification_failed`. Pin `generation: "milan" | "genoa" | "turin"` to
+require that chain, and the declared value, to be the one you expect. `platform: "snp"` only — az-snp and
+TDX have no declared generation, so a pin elsewhere is rejected rather than
 dropped.
 
 The protocol closes the copied-public-chain gap in two ways:
@@ -153,7 +151,8 @@ post-quantum as long as ML-KEM-768 remains secure.
 of the LB's hardware evidence runs in your browser via the
 [`attestation-rs`](https://github.com/confidential-dot-ai/attestation-rs) TEE
 verifier compiled to WebAssembly — AMD SEV-SNP and Intel TDX, bare metal or
-Azure vTPM-wrapped (bundled AMD/Intel trust roots, no network). The runtime
+Azure vTPM-wrapped (bundled AMD/Intel trust roots, no network; you supply the
+vendor revocation collateral, see below). The runtime
 dependencies are [`mlkem-wasm`](https://github.com/dchest/mlkem-wasm) for
 ML-KEM-768 and [`@noble/hashes`](https://github.com/paulmillr/noble-hashes)
 for the SHA-3 primitives the X-Wing combiner needs. The exact wire formats are
@@ -185,6 +184,8 @@ const client = new C8sClient({
   // deployment-class verdict (no meshCaPem). On SEV-SNP, pin the launch
   // digest instead: measurements: ["<expected hex SHA-384 launch digest>"].
   tdxImage: parseImageManifest(imageManifestBytes),
+  // Required: Intel PCS collateral for the node's platform (snpCrl on SEV-SNP).
+  tdxCollateral,
   // Optional. Accepted route digests (`c8s routes digest` output); any one
   // must match. Pass the old and the new digest while a manifest rolls over.
   routeDigests: ["<64 lowercase hex route digest>"],
@@ -272,52 +273,77 @@ and keeping a floor are then yours. Without either option, `routePolicy` is
 
 What is verified, and in what order: nonce + `xwing_ek` echo → response version
 is exactly `c8s/attest-pq/v1` → served leaf chains to the pinned or
-transcript-derived mesh CA → hardware signature + certificate chain (WASM;
-SEV-SNP VCEK or TDX DCAP, per the policy `platform`) → launch measurement ∈ a
-non-empty allowlist → `report_data` commits the key exchange, session id,
-nonce, leaf, CA, and route digest → leaf proof-of-possession signature →
-route digest in `routeDigests` (only when pinned) → matched-workload stamp (only when
-`workloadName`/`allowlist` is pinned, and only after the checks before it passed) →
-route digest equal to the operator-signed published manifest's (only with
-`routeOperatorKeys`).
+transcript-derived mesh CA → in WASM, every hardware rule at once: signature,
+certificate chain and revocation collateral (SEV-SNP VCEK or TDX DCAP, per the
+policy `platform`), launch measurement ∈ a non-empty allowlist, register and
+binding pins, TCB policy, and `report_data` committing the key exchange,
+session id, nonce, leaf, CA, and route digest → leaf proof-of-possession
+signature → route digest in `routeDigests` (only when pinned) →
+matched-workload stamp (only when `workloadName`/`allowlist` is pinned, and
+only after the checks before it passed) → route digest equal to the
+operator-signed published manifest's (only with `routeOperatorKeys`).
 The same transcript is the HKDF context. Any failure throws a typed
 `C8sVerifyError` and no channel is established.
 
-**Platform TCB and revocation policy (SEV-SNP).** The hardware verification
-enforces the full endorsement-key policy — VEK chain to the bundled AMD
-roots, VEK validity period, VMPL/debug rejection, and the VEK's chip-id/TCB
-cross-validation against the report — but two checks need caller input,
-because measurement pinning cannot provide them:
+**Fail-closed verification.** The WASM verifier accepts evidence only when
+every rule held; genuine evidence that broke one is rejected, not reported.
+The error's code names the most significant rule (`report_data_mismatch`,
+`measurement_denied`, `rtmr_denied`, `rtmr3_denied`, `init_data_denied`,
+`tcb_denied`, `collateral_denied`), `details.failures` lists every rule the
+verifier names (`report_data_match`, `tcb_status_accepted`,
+`collateral amd-crl genoa`, ...), and `details.result` is its whole verdict.
+`connect` fails the same way, before any channel exists. For a report rather
+than a decision, `evaluateEnvelope` returns the verdict with `passed: false`.
 
-- `minTcb` pins a minimum SNP TCB (SPLs from AMD security bulletins). Without
-  it, a genuine, correctly-measured guest on unpatched platform firmware
-  verifies. Below the floor fails with `tcb_denied`.
-- `snpCrl` supplies the DER AMD KDS CRL for the deployment's generation
-  (`https://kdsintf.amd.com/vcek/v1/<product>/crl`) — the browser cannot
-  fetch it itself. The verifier authenticates the CRL against the bundled AMD
-  root and rejects stale lists, then requires the VEK to not be revoked
-  (`collateral_denied` otherwise). Without it, revocation is not checked: the
-  result says so (`collateralVerified: false` plus a warning), and
-  `requireCollateral: true` turns that into a `collateral_required` failure
-  for production policy.
+**Revocation collateral.** WASM does no network I/O, and neither AMD KDS nor
+Intel PCS sends CORS headers, so the caller fetches the collateral (server-side
+or through a cache) and passes the bytes. Every verdict needs it: without it,
+verification fails with `collateral_required`, naming the vendor URLs in
+`details.missing`. The bytes need no transport trust; the verifier checks
+each piece against its bundled vendor roots.
 
-**Platform TCB and revocation policy (bare-metal TDX).** `tdxCollateral`
-supplies the Intel PCS v4 collateral for the quote's platform: the TCB Info
-for its FMSPC and the TD QE Identity (bodies verbatim, with their issuer-chain
-headers URL-decoded to PEM), the PCK CRL of the CA that issued its PCK
-certificate, and the Intel SGX Root CA CRL. Intel PCS sends no CORS headers,
-so fetch it server-side and pass the bytes. The verifier checks Intel's
-signature on every item, that the TCB Info is the TDX one for the quote's
-FMSPC, and that the TCB Info, QE Identity and both CRLs are current at `at`
-(default now; Intel certificate validity is always checked against the
-current time); it then requires the PCK chain to not be revoked and
-evaluates the TCB status (`collateral_denied` if any of that fails). `tdxTcbStatuses` lists the
-statuses to accept (default `["UpToDate"]`; others fail with `tcb_denied`,
-and `Revoked` always fails). The evaluated status is on the result as
-`tdxTcb: { status, fmspc, advisoryIds }`; without `tdxCollateral` it is
-absent and `collateralVerified` is `false`. `requireCollateral: true` makes
-the collateral mandatory. `platform: "tdx"` only: the az-tdx entry point has
-no collateral input.
+- `snpCrl` (SEV-SNP): the DER AMD KDS CRL for the deployment's generation,
+  `https://kdsintf.amd.com/vcek/v1/<product>/crl`.
+- `snpVlekCrl` (SEV-SNP, VLEK-signed reports): the DER AMD KDS VLEK CRL,
+  `https://kdsintf.amd.com/vlek/v1/<product>/crl`. The VCEK CRL never answers
+  for it.
+- `tdxCollateral` (TDX, `tdx` and `az-tdx`): the Intel PCS v4 collateral for
+  the quote's platform: the TCB Info for its FMSPC, the TD QE Identity, the
+  PCK CRL of the CA that issued its PCK certificate (bodies verbatim, issuer
+  chain headers URL-decoded to PEM), and the Intel SGX Root CA CRL.
+
+A revoked certificate in the endorsement chain (on SEV-SNP, the AMD CRL
+lists the VEK's issuing ASK or ASVK; on TDX, Intel's CRLs list the PCK
+certificate or its CA), or collateral past its nextUpdate or below the
+verifier's version floor, fails with `collateral_denied`. attestation-rs
+passes collateral up to 7 days past its nextUpdate; this library allows no
+such grace, so fetch fresh collateral before nextUpdate;
+collateral that is not the vendor's fails with `verification_failed`. The
+verifier judges collateral and vendor certificates at the current clock: `at`
+applies to the mesh certificate chain only.
+
+**TCB policy.** On SEV-SNP, `minTcb` pins a minimum TCB (SPLs from AMD
+security bulletins): the reported, committed and launch TCB must each meet
+it (`tcb_denied` otherwise). Without it, a genuine, correctly-measured guest
+on unpatched platform firmware verifies. On TDX, the verifier grades the
+quote against Intel's TCB Info and accepts only an `UpToDate` TCB by default;
+`tdxTcbStatuses` lists the statuses to accept (`Revoked` and
+`NoMatchingLevel`, a TCB below every level Intel lists, never are). The
+evaluated status is on the result as `tdxTcb: { status, fmspc, advisoryIds }`.
+
+**Runtime-measurement binding pins.** `rtmr3Binding` pins RTMR[3] as
+attestation-go's `runtimemeasure` binds it: the seed of a launch file
+(`anchor`, its exact bytes, or `anchorDigest`, its SHA-384 in hex), extended
+with each workload digest the guest measured. Pass `extends`, the exact list,
+or `journal`, the guest's own journal, which may run ahead of the quote: a
+prefix of it must then be what RTMR[3] holds. The result lists the proven
+workloads as `rtmr3Extends`; a mismatch fails with `rtmr3_denied`. It is
+TDX-only, excludes the other RTMR[3] pins, and requires `tdxImage`: RTMR[3]
+is guest-extendable, so it proves what ran only in a pinned image. `hostDataBinding` pins bare SEV-SNP HOSTDATA
+to SHA-256 of a launch file (`anchor` or `anchorDigest`); a mismatch fails
+with `init_data_denied`. The helpers `parseJournal`, `rtmr3Expected`,
+`hostData`, `launchFileDigest` and `canonicalDigest` compute the same values
+offline.
 
 ### Lower-level: verifying bare evidence
 
@@ -327,14 +353,17 @@ rather than a c8s-verify challenge-response bundle, use `verifyEvidence`
 It runs the same hardware verification + measurement/platform checks, and — when
 you pass `expectedReportData` — the `report_data` binding, but requires no bundle,
 nonce, session key, or TA-issued certificate (do any cluster-identity / mesh-CA chaining
-yourself). The raw WASM entrypoints (`verifySnp`, `verifyAzSnp`, `verifyAzTdx`,
-`verifyTdx`) are also exported for full control.
+yourself). The raw WASM entry points are exported too: `collateralNeeded`
+lists the vendor URLs an envelope needs, `verifyEnvelope` accepts it under
+attestation-rs `Policies` or throws, and `evaluateEnvelope` returns the
+verdict for reports. They apply attestation-rs's rules as they are, 7-day
+collateral grace included; check `collateral[].current` yourself.
 
 ```js
 import { verifyEvidence } from "c8s-verify";
 
 const r = await verifyEvidence(evidence /* { attestation_report, cert_chain:{ vcek } } */, {
-  generation: "genoa",                 // "milan" | "genoa" | "turin"
+  snpCrl,                              // DER AMD KDS CRL for the generation
   measurements: ["<expected hex SHA-384 launch digest>"],
   expectedReportData,                  // optional Uint8Array; e.g. SHA-384(cert_spki ‖ challenge)
 });
@@ -355,6 +384,7 @@ const client = new C8sClient({
   baseUrl: "https://lb.example.com",
   taImages: taImagesJson, // a TDX measurements document naming the Trust Authority images
   operatorKeys: operatorKeysPem, // required: the keys your operator signs the chain with
+  tdxCollateral, // required: see Revocation collateral
 });
 const session = await client.connect();
 ```
@@ -379,6 +409,11 @@ authenticates the route manifest: `routeOperatorKeys` is not needed and, like
 every option `taImages` derives, is refused beside it. Any failure in the chain
 or the evidence throws `published_denied`.
 
+The Trust Authority's quote is checked with the router's `tdxCollateral` and
+`tdxTcbStatuses`. When it runs on another platform, such as one with another
+FMSPC, pass its own in `taCollateral: { tdxCollateral, tdxTcbStatuses }`; a
+field left unset is the router's.
+
 The client keeps the verified chain and evidence. Each `connect` reads only
 the entries after the kept head, and fails, keeping the old chain, on a page
 that does not extend it. It verifies the evidence again once it is 20
@@ -388,9 +423,7 @@ the new entries once and checks the same evidence again.
 
 Limits: TDX only; the chain must pin exactly one node image; allowlist digests
 are taken over the bytes as published, which match c8s's canonical digests
-when the bytes are canonical, as `c8s ta` writes them. The Trust Authority's
-quote takes the client's `tdxCollateral`, `tdxTcbStatuses`, `requireCollateral`
-and `at`, so the collateral must cover the Trust Authority's platform too. A browser needs the router's TLS
+when the bytes are canonical, as `c8s ta` writes them. A browser needs the router's TLS
 certificate to be publicly trusted and CORS on `/.well-known/c8s/`.
 
 ## Judging the node's policy history
@@ -408,6 +441,7 @@ const client = new C8sClient({
   tdxImage: parseImageManifest(imageManifestBytes),
   operatorPublicKeyPem, // or expectedRtmr3: the bare seed
   pinPolicies: [allowlistBytes, "sha256:<64 lowercase hex>"],
+  tdxCollateral, // required: see Revocation collateral
 });
 const session = await client.connect();
 ```
@@ -441,6 +475,8 @@ is not supported yet: pin the documents you reviewed.
 | Option | `c8s verify` flag | Checks |
 |---|---|---|
 | `operatorPublicKeyPem` | `--operator-pkey` | RTMR[3] seed derived from the PEM; requires `tdxImage`, excludes `expectedRtmr3` |
+| `rtmr3Binding` | — | RTMR[3] as `runtimemeasure` binds it, above; requires `tdxImage`, excludes the other RTMR[3] pins |
+| `hostDataBinding` | — | SEV-SNP HOSTDATA as `runtimemeasure` binds it; excludes `initDataHash` |
 | `rtmrs: { 1, 2, 3 }` | `--rtmr` | Registers by hand; 1 and 2 exclude `tdxImage`, 3 requires it (1 and 2 do not stand in for it, as in `c8s verify`) |
 | `pinPolicies` | `--pin-policy` | The node's policy history, above; requires `tdxImage` and one of `expectedRtmr3`, `operatorPublicKeyPem` or `rtmrs[3]` |
 | `initDataHash` | `--init-data` | SHA-256 of the init-data document: HOST_DATA, MRCONFIGID or vTPM PCR[8] |
@@ -467,6 +503,7 @@ const client = new C8sClient({
   measurements: ["<expected hex launch digest>"],
   allowlist,                       // deployment-class anchor + policy pin
   workloadName: "sglang-kimi-k3",  // optional: exactly this entry
+  snpCrl,                          // required: see Revocation collateral
 });
 const session = await client.connect();
 console.log(session.attestation.trustClass);     // "deployment-class"
@@ -506,7 +543,11 @@ and the *Tamper with evidence* toggle flips a byte of the signed report to show
 verification failing closed. The recorded evidence is real hardware-signed SNP
 evidence, so the signature, measurement, certificate chain and post-quantum channel
 are all genuine; only the live `report_data` key-binding is necessarily simulated
-(it requires a real TEE LB to mint a fresh report — see PROTOCOL.md).
+(it requires a real TEE LB to mint a fresh report — see PROTOCOL.md). The mock
+serves AMD KDS's current Genoa CRL for the VEK check, or offline the one
+recorded in `vendor/attestation-rs`, which is current until 2026-11-16: past
+that, an offline demo fails with `collateral_denied`. `npm run browser-check`
+serves the recorded CRL and pins the page clock.
 
 ## Tests
 

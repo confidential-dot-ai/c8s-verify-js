@@ -6,9 +6,16 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 import { generateXWingKeyPair, xwingEncapsulate, type XWingKeyPair } from "../src/keyagreement.js";
-import { bytesToBase64Url, base64ToBytes, bytesToBase64, hexToBytes } from "../src/base64.js";
+import {
+  bytesToBase64Url,
+  base64ToBytes,
+  bytesToBase64,
+  bytesToHex,
+  hexToBytes,
+} from "../src/base64.js";
 import { DEMO_ROUTE_DIGEST } from "../demo/config.js";
-import type { AttestationBundle } from "../src/verify.js";
+import type { AttestationBundle, Verifiers } from "../src/verify.js";
+import { collateralNeeded, verifyEnvelope } from "../src/wasm-loader.js";
 import type { Evidence } from "../src/hcl.js";
 import { decodePEM } from "../src/pem.js";
 import { mintIdentityProof } from "./mint-identity.js";
@@ -152,5 +159,43 @@ export async function buildBundle(
     sessionId,
     meshCaPem,
     transcript: minted.transcript,
+  };
+}
+
+/** How {@link quoting} reports the checks it stands in for. */
+export interface Quoted {
+  /** RTMR[3] the quote reports, given the pinned value (hex) if any. */
+  rtmr3: (pin?: string) => string;
+  /** The init-data comparison, when pinned; default true. */
+  initDataMatch?: boolean | null;
+}
+
+/**
+ * The WASM verifier over a real TDX quote that reports RTMR[3] as
+ * `q.rtmr3` and the freshness and init-data checks as `q` says, for a node
+ * that measures policies or binds a live nonce. It returns its verdict even
+ * when a check it reports broke, as a faulty verifier build would.
+ */
+export function quoting(q: Quoted): Verifiers {
+  return {
+    collateralNeeded,
+    async verify(envelope, policiesJson, collateral) {
+      const policies = JSON.parse(policiesJson) as Record<string, Record<string, unknown>>;
+      const [platform] = Object.keys(policies);
+      const { report_data, init_data, rtmr3, ...params } = policies[platform];
+      const out = JSON.parse(
+        await verifyEnvelope(envelope, JSON.stringify({ [platform]: params }), collateral),
+      );
+      const pin =
+        rtmr3 === undefined ? undefined : bytesToHex(base64ToBytes((rtmr3 as string[])[0]));
+      const got = q.rtmr3(pin);
+      out.claims.platform_data.rtmr_3 = got;
+      out.rtmr_match[3] = pin === undefined ? null : pin === got;
+      out.report_data_match = report_data === undefined ? null : true;
+      if (init_data !== undefined) {
+        out.init_data_match = "initDataMatch" in q ? q.initDataMatch : true;
+      }
+      return JSON.stringify(out);
+    },
   };
 }
