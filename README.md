@@ -311,8 +311,10 @@ each piece against its bundled vendor roots.
 
 A revoked certificate in the endorsement chain (on SEV-SNP, the AMD CRL
 lists the VEK's issuing ASK or ASVK; on TDX, Intel's CRLs list the PCK
-certificate or its CA), or collateral past its nextUpdate plus a 7-day
-grace or below the verifier's version floor, fails with `collateral_denied`;
+certificate or its CA), or collateral past its nextUpdate or below the
+verifier's version floor, fails with `collateral_denied`. attestation-rs
+passes collateral up to 7 days past its nextUpdate; this library allows no
+such grace, so fetch fresh collateral before nextUpdate;
 collateral that is not the vendor's fails with `verification_failed`. The
 verifier judges collateral and vendor certificates at the current clock: `at`
 applies to the mesh certificate chain only.

@@ -32,9 +32,10 @@ export type C8sErrorCode =
   | "tcb_denied"
   // The revocation collateral check ran and rejected: a certificate in the
   // endorsement chain (SNP: the VEK's ASK/ASVK; TDX: the PCK chain) is
-  // revoked, or a piece of collateral is past its nextUpdate and grace, or
-  // below its version floor. Collateral that is not the vendor's fails as
-  // verification_failed. details.failures names the rules broken.
+  // revoked, or a piece of collateral is outside its thisUpdate..nextUpdate
+  // window (no grace), or below its version floor. Collateral that is not
+  // the vendor's fails as verification_failed. details.failures names the
+  // rules broken.
   | "collateral_denied"
   // The verifier needs collateral the caller did not supply (snpCrl,
   // tdxCollateral); details.missing lists the vendor URLs.

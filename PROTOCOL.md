@@ -575,13 +575,19 @@ returns the verdict only when every rule held, with `passed: true`:
 
 It throws an `Error` with a `kind`: `policy_rejected` for genuine evidence
 that broke a rule — a param mismatch, a revoked key, a TCB status not
-accepted, or collateral past its nextUpdate (plus 7 days' grace) or below its
+accepted, or collateral past its nextUpdate plus 7 days' grace or below its
 version floor — with `failures`, the rules broken, and `result`, the verdict
 above with `passed: false`; `collateral_unavailable` for a missing piece;
 `bad_request` for params it cannot apply; `platform_not_allowed`; and
 `verification_failed` for evidence or collateral that is not genuine.
 `evaluate` returns the `policy_rejected` verdict instead of throwing, for
 reports; it is not an acceptance decision. Both judge time at the JS clock.
+
+The JS layer accepts a verdict only if it lists the collateral it used and
+every piece has `current: true`. attestation-rs passes a piece up to 7 days
+past its nextUpdate (`stale: true`); the JS layer refuses it with
+`collateral_denied` and `collateral <name> not current` in
+`details.failures`.
 
 The JS policy layer accepts the evidence iff `verify` returned and every check
 it asked for reads `true` (a field left `null` by a verifier build that

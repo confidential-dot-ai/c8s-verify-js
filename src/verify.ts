@@ -285,7 +285,7 @@ export interface VerifyPolicy {
    * against it, and without it verification fails with
    * `collateral_required`. The bytes need no transport trust: the verifier
    * checks the CRL's signature against the bundled AMD root. A revoked ASK
-   * or ASVK, or a CRL past its nextUpdate (plus a 7-day grace), fails with
+   * or ASVK, or a CRL outside its thisUpdate..nextUpdate window, fails with
    * `collateral_denied`.
    */
   snpCrl?: Uint8Array;
@@ -372,8 +372,23 @@ export interface WasmVerifyResult {
   tcb_status?: WasmTcbStatus | null;
   tcb_status_accepted?: boolean | null;
   /** Every piece of collateral the verdict used, e.g. `amd-crl genoa`. */
-  collateral?: { name: string }[];
+  collateral?: WasmCollateralUsed[];
   claims: WasmClaims;
+}
+
+/** A piece of vendor collateral a verdict used. */
+export interface WasmCollateralUsed {
+  /** For example `amd-crl genoa`, `amd-crl genoa vlek`, `tcb-info 70a06d070000`. */
+  name: string;
+  from?: string;
+  version?: number | null;
+  /** Unix seconds. */
+  next_update?: number | null;
+  /** Inside its thisUpdate..nextUpdate window at the verifier's clock. */
+  current: boolean;
+  /** Past nextUpdate but inside attestation-rs's 7-day grace, which this library refuses. */
+  stale?: boolean;
+  floor?: number;
 }
 
 export interface CertInfo {
@@ -696,6 +711,8 @@ async function verifyHardware(
   if (result.passed !== true || unchecked.length > 0) {
     rejectWith(unchecked.length > 0 ? unchecked : ["passed"], result, req);
   }
+  const outdated = outdatedCollateral(result);
+  if (outdated.length > 0) rejectWith(outdated, result, req);
   if (req.generation !== undefined) {
     const crl = `amd-crl ${req.generation.toLowerCase()}`;
     if (!result.collateral?.some((c) => c.name === crl)) {
@@ -707,6 +724,19 @@ async function verifyHardware(
     }
   }
   return result;
+}
+
+/**
+ * The collateral the verdict used outside its validity window. attestation-rs
+ * passes a piece up to 7 days past its nextUpdate; this library does not. A
+ * verdict that lists no collateral fails too: every route needs some.
+ */
+function outdatedCollateral(result: WasmVerifyResult): string[] {
+  const used: unknown = result.collateral;
+  if (!Array.isArray(used) || used.length === 0) return ["collateral none listed"];
+  return (used as Partial<WasmCollateralUsed>[])
+    .filter((c) => c?.current !== true)
+    .map((c) => `collateral ${String(c?.name)} not current`);
 }
 
 /** The verdict fields that must be `true` for `req`. */

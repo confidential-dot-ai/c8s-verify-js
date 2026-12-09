@@ -138,6 +138,24 @@ test("expired collateral fails with collateral_denied", async (t) => {
   );
 });
 
+// Every Intel piece is past its nextUpdate (2026-11-14 at the latest) but
+// inside attestation-rs's 7-day grace, which this library refuses.
+test("collateral inside attestation-rs's grace window fails with collateral_denied", async (t) => {
+  pinClock(new Date("2026-11-15T00:00:00Z"), t);
+  await assert.rejects(
+    verifyEvidence(await evidence(), {
+      platform: "tdx",
+      tdxImage: TDX_IMAGE,
+      tdxCollateral: collateral(),
+    }),
+    (e: unknown) =>
+      code("collateral_denied")(e) &&
+      ((e as C8sVerifyError).details.failures as string[]).includes(
+        "collateral tcb-info 00a06d080000 not current",
+      ),
+  );
+});
+
 test("forged collateral fails as not genuine", async (t) => {
   pinClock(OCT_2026, t);
   const good = collateral();

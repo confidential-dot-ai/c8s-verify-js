@@ -120,6 +120,20 @@ test("an expired snpCrl fails as collateral_denied", async (t) => {
   );
 });
 
+// attestation-rs passes a CRL up to 7 days past its nextUpdate; this library
+// does not. The Milan CRL's nextUpdate is 2026-11-09T01:00Z.
+test("an snpCrl inside attestation-rs's grace window fails as collateral_denied", async (t) => {
+  pinClock(new Date("2026-11-10T00:00:00Z"), t);
+  await assert.rejects(
+    verifyEvidence(await cocoEvidence(), base),
+    (e: unknown) =>
+      code("collateral_denied")(e) &&
+      ((e as C8sVerifyError).details.failures as string[]).includes(
+        "collateral amd-crl milan not current",
+      ),
+  );
+});
+
 // The two lists are separate collateral: a VCEK CRL must never stand in for
 // the VLEK one.
 test("snpCrl answers the VCEK CRL URL only", () => {
