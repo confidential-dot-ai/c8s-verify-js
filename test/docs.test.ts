@@ -6,9 +6,11 @@ import { dirname, join } from "node:path";
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 
-async function markdownCode(file: string): Promise<string[]> {
+// Every fenced block, whatever its language: examples also live in shell
+// heredocs.
+async function markdownCode(file: string): Promise<string> {
   const text = await readFile(join(ROOT, file), "utf8");
-  return [...text.matchAll(/^```js\n([\s\S]*?)^```/gm)].map((m) => m[1]);
+  return [...text.matchAll(/^```\w*\n([\s\S]*?)^```/gm)].map((m) => m[1]).join("\n");
 }
 
 // The usage sketch in the module's leading comment.
@@ -41,18 +43,17 @@ function calls(code: string): string[] {
 
 test("every documented client and verifyEvidence call passes its platform's collateral", async () => {
   const sources = {
-    "README.md": (await markdownCode("README.md")).join("\n"),
-    "TEST.md": (await markdownCode("TEST.md")).join("\n"),
+    "README.md": await markdownCode("README.md"),
+    "TEST.md": await markdownCode("TEST.md"),
     "src/index.ts": await headerCode("src/index.ts"),
   };
-  let checked = 0;
   for (const [file, code] of Object.entries(sources)) {
-    for (const call of calls(code)) {
+    const found = calls(code);
+    assert.ok(found.length > 0, `${file}: no calls found`);
+    for (const call of found) {
       const tdx = /platform: "(az-)?tdx"|taImages/.test(call);
       const key = tdx ? "tdxCollateral" : "snpCrl";
       assert.match(call, new RegExp(`\\b${key}\\b`), `${file}: ${call}`);
-      checked++;
     }
   }
-  assert.ok(checked >= 6, `checked ${checked} calls`);
 });
