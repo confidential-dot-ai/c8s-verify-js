@@ -13,6 +13,7 @@
 import { generateNonce } from "./nonce.js";
 import {
   requireVerified,
+  validateCollateralPolicy,
   validatePins,
   validateRouteDigests,
   verifiersOf,
@@ -454,6 +455,8 @@ export class C8sClient {
       routeDigests: opts.routeDigests,
     };
     if (this.taImages === undefined) validatePins(this.policy);
+    const platform = this.policy.platform ?? (this.taImages === undefined ? "snp" : "tdx");
+    validateCollateralPolicy(platform, this.policy);
   }
 
   private _url(path: string): string {

@@ -127,6 +127,36 @@ test("requireFreshness:false needs a pinned mesh CA", async () => {
   assert.equal(pinned.policy.requireFreshness, false);
 });
 
+// A collateral policy the verifier could not enforce surfaces at
+// construction, not at the first connection.
+test("the constructor refuses a collateral policy it could not enforce", () => {
+  const base = { baseUrl: "http://lb.test", meshCaPem: "pinned CA", fetch: captureFetch([]) };
+  const { snpCrl } = fixtureCollateral("snp");
+  const { tdxCollateral } = fixtureCollateral("tdx");
+  const cases: { name: string; options: Partial<C8sClientOptions> }[] = [
+    { name: "snpCrl on TDX", options: { platform: "tdx", snpCrl } },
+    { name: "snpVlekCrl on TDX", options: { platform: "tdx", snpVlekCrl: snpCrl } },
+    { name: "tdxCollateral on SNP", options: { platform: "snp", tdxCollateral } },
+    { name: "empty tdxTcbStatuses", options: { platform: "tdx", tdxTcbStatuses: [] } },
+    {
+      name: "minTcb out of range",
+      options: { minTcb: { bootloader: 256, tee: 0, snp: 0, microcode: 0 } },
+    },
+    {
+      name: "minTcb on TDX",
+      options: { platform: "tdx", minTcb: { bootloader: 0, tee: 0, snp: 0, microcode: 0 } },
+    },
+  ];
+  for (const c of cases) {
+    assert.throws(
+      () => new Client({ ...base, ...c.options }),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+      c.name,
+    );
+  }
+  assert.ok(new Client({ ...base, snpCrl }));
+});
+
 test("both anchors together are accepted", async () => {
   const client = new C8sClient({
     baseUrl: "http://lb.test",

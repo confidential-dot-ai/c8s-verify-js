@@ -628,7 +628,7 @@ interface CollateralOptions extends CallerCollateral {
 }
 
 /** Validate the collateral policy; returns the TDX TCB statuses to accept. */
-function validateCollateralPolicy(
+export function validateCollateralPolicy(
   platform: string,
   o: CollateralOptions,
 ): readonly TdxTcbStatus[] | undefined {
