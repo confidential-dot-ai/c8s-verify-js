@@ -23,7 +23,7 @@ rather than shipped as an opaque binary in git history:
 | | |
 |---|---|
 | Source | `vendor/attestation-rs` submodule (`confidential-dot-ai/attestation-rs`), `crates/attestation-wasm` |
-| Pinned commit | `9e29d1af995018ae5e96fb0376e88efc2352eaaf` (`v0.10.0`) |
+| Pinned commit | `f88c9eda28167ae3daae6fa94ff2313e2be49c65` (main after `v0.10.0`) |
 | Build | `wasm-pack build --target web` |
 | Entry points | `collateral_needed`, `verify`, `evaluate`; the runtime-measurement helpers `canonical_digest`, `rtmr3_expected`, `host_data`, `launch_file_digest`, `parse_journal`, `match_binding_prefix`, `match_launch_file_digest_prefix` (`src/binding.ts`) |
 
