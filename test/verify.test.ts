@@ -1228,6 +1228,17 @@ test("the declared generation accepts its VLEK chain", async () => {
       (e: unknown) => e instanceof C8sVerifyError && e.code === "verification_failed",
     );
   }
+  // The suffix is the verifier's, never the declaration's.
+  await assert.rejects(
+    () =>
+      verifyAttestationWith(
+        listing(["amd-crl genoa vlek"]),
+        { ...bundle, generation: "genoa vlek" },
+        nonce,
+        policy(meshCaPem),
+      ),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "verification_failed",
+  );
 });
 
 // Same rule as the register pins: a pin the verifier could not enforce is
