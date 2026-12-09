@@ -5,18 +5,19 @@
 
 import { sign } from "node:crypto";
 
-import { bytesToBase64Url } from "../src/base64.js";
+import { bytesToBase64Url, bytesToHex } from "../src/base64.js";
 import {
   certificateHashBase64Url,
   IDENTITY_PROOF_ALGORITHM,
-  PROTOCOL_VERSION,
+  BINDING_ATTEST_PQ,
   identityTranscriptHash,
   type MeshIdentityProof,
 } from "../src/identity.js";
-import type { PublicHalves } from "../src/keyagreement.js";
 
 export interface IdentityBundleFields {
   version: string;
+  front_door_mode: string;
+  route_digest: string;
   identity_proof: MeshIdentityProof;
 }
 
@@ -32,13 +33,26 @@ export interface MintedIdentityProof {
  * stamp, so the mock LB and test fixtures cannot drift apart.
  */
 export async function mintIdentityProof(
-  pub: PublicHalves,
+  frontDoorMode: string,
+  xwingEk: Uint8Array,
+  xwingCt: Uint8Array,
+  sessionId: Uint8Array,
   nonce: Uint8Array,
   leafDer: Uint8Array,
   caDer: Uint8Array,
+  routeDigest: Uint8Array,
   leafKeyPem: string,
 ): Promise<MintedIdentityProof> {
-  const transcript = await identityTranscriptHash(pub, nonce, leafDer, caDer);
+  const transcript = await identityTranscriptHash(
+    frontDoorMode,
+    xwingEk,
+    xwingCt,
+    sessionId,
+    nonce,
+    leafDer,
+    caDer,
+    routeDigest,
+  );
   const proof: MeshIdentityProof = {
     algorithm: IDENTITY_PROOF_ALGORITHM,
     leaf_sha256: await certificateHashBase64Url(leafDer),
@@ -54,7 +68,9 @@ export async function mintIdentityProof(
     transcript,
     proof,
     bundleFields: {
-      version: PROTOCOL_VERSION,
+      version: BINDING_ATTEST_PQ,
+      front_door_mode: frontDoorMode,
+      route_digest: bytesToHex(routeDigest),
       identity_proof: proof,
     },
   };

@@ -1,14 +1,14 @@
 // Portable loader for the attestation-rs WASM verifier (wasm-bindgen --target web).
 // Works in the browser (fetch the .wasm by URL) and in Node (read the file bytes,
 // since Node's fetch does not support file:// URLs). Initialised once and cached.
-//
-// All verification goes through the single generic `verify` export: platform
-// dispatch, quote/chain cryptography, debug-policy enforcement, and the
-// per-platform freshness semantics (hardware quote report_data vs vTPM
-// extraData) all live in the Rust core. This module is a thin transport shim;
-// the per-platform helpers below are legacy conveniences over the same call.
 
-import initWasm, { verify, type InitInput } from "./wasm/attestation_wasm.js";
+import initWasm, {
+  verify_snp,
+  verify_az_snp,
+  verify_az_tdx,
+  verify_tdx,
+  type InitInput,
+} from "./wasm/attestation_wasm.js";
 import { toWasmEvidence, type Evidence } from "./hcl.js";
 
 const WASM_URL = new URL("./wasm/attestation_wasm_bg.wasm", import.meta.url);
@@ -40,116 +40,148 @@ export function initVerifier(input?: InitInput): Promise<void> {
 }
 
 /**
- * Verify attestation evidence for a caller-asserted platform — the one entry
- * point every platform goes through.
+ * Call the SNP verifier. Initialises the module on first use. Accepts both
+ * bare SNP evidence and az-snp (Azure HCL-wrapped) evidence; the latter is
+ * unwrapped to the raw SNP report the WASM verifier understands.
  *
- * Builds the core's self-describing `{ platform, evidence }` envelope and calls
- * the WASM `verify` export, which dispatches to the matching platform verifier
- * in Rust: quote/report signature, cert chain to the bundled AMD/Intel roots,
- * debug-guest rejection (never an opt-in here), and — where the evidence
- * carries one — CC event log replay. Collateral checks (CRL, TCB status, QE
- * identity) need network access and are skipped in WASM: `collateral_verified`
- * is always `false` in the result.
+ * The verifier enforces the full endorsement-key policy (ARK → ASK/ASVK → VEK
+ * chain against the bundled AMD roots, VEK validity period, VEK chip-id/TCB
+ * cross-validation against the report) plus VMPL and debug policy. When
+ * `minTcbJson` is supplied, a reported TCB below the floor fails closed. When
+ * `crlDer` carries the AMD KDS CRL for the generation, its ARK signature and
+ * freshness are verified and the VEK is checked against it — the result's
+ * `collateral_verified` reports whether that ran.
  *
- * `platform` MUST be the platform the caller expects, never a value read from
- * the server's response — the platform tag selects the verification path, so
- * letting the peer choose it would let a malicious peer pick the weakest one.
- * Callers should additionally compare the result's `platform` field against
- * the same expectation.
- *
- * The freshness anchor (`expectedReportData`) is bound where each platform
- * defines it — the hardware quote's `report_data` for bare-metal platforms
- * (`snp`, `tdx`, `gcp-snp`, `gcp-tdx`), the vTPM quote's `extraData` for the
- * Azure vTPM platforms (`az-snp`, `az-tdx`) — and a supplied-but-mismatched
- * anchor fails closed (throws) in the core, uniformly across platforms.
- *
- * @param platform caller-asserted platform tag ("snp" | "tdx" | "az-snp" |
- *   "az-tdx" | "gcp-snp" | "gcp-tdx")
- * @param evidence that platform's evidence payload, verbatim
- * @param expectedReportData raw bytes the platform's freshness anchor must equal
- * @param expectedInitDataHash bytes bound against the platform's init-data
- *   field (SNP HOST_DATA / TDX MRCONFIGID / vTPM PCR[8])
- * @returns verification result JSON (or throws on any failure)
- */
-export async function verifyEnvelope(
-  platform: string,
-  evidence: Evidence,
-  expectedReportData?: Uint8Array,
-  expectedInitDataHash?: Uint8Array,
-): Promise<string> {
-  await initVerifier();
-  return verify(JSON.stringify({ platform, evidence }), expectedReportData, expectedInitDataHash);
-}
-
-/**
- * Verify bare SEV-SNP evidence. Accepts both bare SNP evidence and az-snp
- * (Azure HCL-wrapped) evidence; the latter is unwrapped to the raw SNP report.
- *
- * @deprecated Use {@link verifyEnvelope} with platform `"snp"`. The
- * `generation` argument is ignored: the core auto-detects the processor
- * generation from the report's CPUID fields (v3+ reports).
+ * @param evidence bare SNP or az-snp evidence
+ * @param generation "milan" | "genoa" | "turin"
+ * @param expectedReportData raw bytes report_data must equal (reported, not fatal)
+ * @param minTcbJson minimum TCB floor as SnpTcb JSON
+ * @param crlDer DER AMD KDS CRL for the generation
+ * @returns verification result JSON (or throws on HW/chain/policy failure)
  */
 export async function verifySnp(
   evidence: Evidence,
-  _generation: string,
+  generation: string,
   expectedReportData?: Uint8Array,
+  minTcbJson?: string,
+  crlDer?: Uint8Array,
 ): Promise<string> {
-  return verifyEnvelope("snp", toWasmEvidence(evidence), expectedReportData);
+  await initVerifier();
+  return verify_snp(
+    JSON.stringify(toWasmEvidence(evidence)),
+    generation,
+    expectedReportData,
+    minTcbJson,
+    crlDer,
+  );
 }
 
 /**
- * Verify Azure SEV-SNP (az-snp) vTPM evidence (HCL report + vTPM quote + SNP
- * report, verified together; the anchor binds the vTPM quote's extraData).
+ * Call the az-snp verifier: full Azure SEV-SNP verification including the vTPM
+ * quote. Unlike {@link verifySnp}, the evidence is NOT unwrapped to a bare SNP
+ * report — the HCL report, VCEK, and TPM quote are all verified together. The
+ * freshness anchor (`expectedReportData`) is checked against the TPM quote's
+ * extraData, not the SNP report_data (which instead binds the vTPM AK).
  *
- * @deprecated Use {@link verifyEnvelope} with platform `"az-snp"`.
+ * The processor generation is auto-detected from the report CPUID, so no
+ * generation argument is needed.
+ *
+ * `minTcbJson` and `crlDer` behave exactly as on {@link verifySnp}: a reported
+ * TCB below the floor fails closed, and a supplied AMD KDS CRL is
+ * signature- and freshness-verified before the VCEK is checked against it
+ * (`collateral_verified` in the result says whether that ran).
+ *
+ * @param evidenceJson az-snp evidence: { version, tpm_quote, hcl_report, vcek }
+ * @param expectedReportData raw bytes the TPM quote extraData must equal
+ * @param expectedInitDataHash 32-byte hash to bind against PCR[8]
+ * @param minTcbJson minimum TCB floor as SnpTcb JSON
+ * @param crlDer DER AMD KDS CRL for the report's generation
+ * @returns verification result JSON (or throws on any failure)
  */
 export async function verifyAzSnp(
   evidenceJson: string,
   expectedReportData?: Uint8Array,
   expectedInitDataHash?: Uint8Array,
+  minTcbJson?: string,
+  crlDer?: Uint8Array,
 ): Promise<string> {
-  return verifyEnvelope(
-    "az-snp",
-    JSON.parse(evidenceJson) as Evidence,
-    expectedReportData,
-    expectedInitDataHash,
-  );
+  await initVerifier();
+  return verify_az_snp(evidenceJson, expectedReportData, expectedInitDataHash, minTcbJson, crlDer);
 }
 
 /**
- * Verify Azure TDX (az-tdx) vTPM evidence (HCL report + vTPM quote + TD quote,
- * verified together; the anchor binds the vTPM quote's extraData).
+ * Call the az-tdx verifier: full Azure TDX verification. Like {@link verifyAzSnp},
+ * the evidence is passed through unwrapped — the HCL report, TD quote, and vTPM
+ * quote are verified together. The freshness anchor (`expectedReportData`) is
+ * checked against the TPM quote's extraData (the TD quote's report_data instead
+ * binds the vTPM AK). The measurement surfaces as `claims.launch_digest` = hex(MRTD).
  *
- * @deprecated Use {@link verifyEnvelope} with platform `"az-tdx"`.
+ * The underlying WASM export is async (the shared az-tdx core is async for its
+ * optional DCAP collateral provider, which is skipped here), so this awaits it.
+ *
+ * @param evidenceJson az-tdx evidence: { version, tpm_quote, hcl_report, td_quote }
+ * @param expectedReportData raw bytes the TPM quote extraData must equal
+ * @param expectedInitDataHash 32-byte hash to bind against PCR[8]
+ * @returns verification result JSON (or throws on any failure)
  */
 export async function verifyAzTdx(
   evidenceJson: string,
   expectedReportData?: Uint8Array,
   expectedInitDataHash?: Uint8Array,
 ): Promise<string> {
-  return verifyEnvelope(
-    "az-tdx",
-    JSON.parse(evidenceJson) as Evidence,
-    expectedReportData,
-    expectedInitDataHash,
-  );
+  await initVerifier();
+  return verify_az_tdx(evidenceJson, expectedReportData, expectedInitDataHash);
 }
 
 /**
- * Verify bare-metal Intel TDX (tdx) DCAP evidence (TD quote + optional CC
- * event log replayed against RTMR0-3; the anchor binds the quote's report_data).
+ * Call the bare-metal tdx verifier: direct Intel TDX DCAP verification with no
+ * vTPM in the path. The TD quote signature and the full DCAP chain (PCK chain
+ * to the pinned Intel SGX Root CA, QE report signature and binding) are
+ * verified in WASM, debug TDs are rejected, and — when the evidence carries a
+ * `cc_eventlog` — the CCEL is replayed against RTMR0–3, failing closed on any
+ * divergence. Unlike the vTPM platforms, the freshness anchor
+ * (`expectedReportData`) is checked directly against the TD quote's 64-byte
+ * `report_data` (zero-padded, constant-time). The measurement surfaces as
+ * `claims.launch_digest` = hex(MRTD).
  *
- * @deprecated Use {@link verifyEnvelope} with platform `"tdx"`.
+ * The processor generation is irrelevant for TDX, so no generation argument is
+ * needed. DCAP collateral checks (PCK CRL, TCB status, TD-QE identity) run
+ * only on caller-supplied collateral (`collateralJson`): every item is
+ * signature-checked and the collateral freshness-checked at `at`,
+ * `collateral_verified` becomes `true` and the result carries `tcb_status`; a collateral failure throws with a
+ * `TDX collateral:` prefix. Without it the checks are skipped and
+ * `collateral_verified` stays `false`.
+ *
+ * When `expectedRtmr3` is supplied the verifier additionally requires the TD's
+ * RTMR[3] to equal it, and **throws** on a mismatch. RTMR[3] is extended after
+ * launch (on a c8s node: the operator key bound at boot, plus any per-workload
+ * measurements chained on), so unlike MRTD it identifies a specific deployment
+ * rather than a build. It is not replayable from the CCEL by construction,
+ * which is why it must be supplied rather than derived.
+ *
+ * @param evidenceJson tdx evidence: { quote, cc_eventlog? } (base64 std)
+ * @param expectedReportData raw bytes the TD quote report_data must equal
+ * @param expectedInitDataHash bytes to bind against MRCONFIGID
+ * @param expectedRtmr3 48 raw bytes the TD's RTMR[3] must equal
+ * @param collateralJson Intel PCS collateral: { tcb_info, tcb_info_issuer_chain,
+ *   qe_identity, qe_identity_issuer_chain, pck_crl, root_ca_crl, at } — JSON
+ *   bodies verbatim, issuer chains as URL-decoded PEM, CRLs base64, `at` in
+ *   Unix seconds
+ * @returns verification result JSON (or throws on any failure)
  */
 export async function verifyTdx(
   evidenceJson: string,
   expectedReportData?: Uint8Array,
   expectedInitDataHash?: Uint8Array,
+  expectedRtmr3?: Uint8Array,
+  collateralJson?: string,
 ): Promise<string> {
-  return verifyEnvelope(
-    "tdx",
-    JSON.parse(evidenceJson) as Evidence,
+  await initVerifier();
+  return verify_tdx(
+    evidenceJson,
     expectedReportData,
     expectedInitDataHash,
+    expectedRtmr3,
+    collateralJson,
   );
 }

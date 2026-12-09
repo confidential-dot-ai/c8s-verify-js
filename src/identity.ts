@@ -9,14 +9,30 @@ import {
 import { C8sVerifyError, fail } from "./errors.js";
 import { NONCE_BYTES } from "./nonce.js";
 import { verifyECDSASignature, type Certificate } from "./x509.js";
-import type { PublicHalves } from "./keyagreement.js";
+import { XWING_CT_BYTES, XWING_EK_BYTES } from "./xwing.js";
+import { SESSION_ID_BYTES } from "./channel.js";
 
-export const PROTOCOL_VERSION = "c8s-verify/v1";
+/**
+ * Binding identifier of the `attest-pq` response bundle. Each endpoint's
+ * response carries its own identifier and a client requires the one selected
+ * by its endpoint — `c8s/attest-lb/v1` (a native-client sibling protocol this
+ * browser library cannot implement) and the retired `c8s-verify/v1` bundle
+ * are rejected even when their evidence is otherwise valid.
+ */
+export const BINDING_ATTEST_PQ = "c8s/attest-pq/v1";
+/**
+ * Identity-transcript domain tag, shared with c8s pkg/overenc. Deliberately
+ * NOT the bundle binding id above: the domain tag (and the HKDF info labels
+ * sharing it) predates the endpoint and its bundle version.
+ */
+export const TRANSCRIPT_DOMAIN_TAG = "c8s-verify/v1";
 export const IDENTITY_PROOF_ALGORITHM = "ecdsa-sha384";
 /** SHA-384 transcript hash length; also the v1 HKDF context length. */
 export const IDENTITY_TRANSCRIPT_BYTES = 48;
+/** Route digest length: SHA-256 of the route manifest the router applied. */
+export const ROUTE_DIGEST_BYTES = 32;
 
-const TRANSCRIPT_DOMAIN = utf8ToBytes(PROTOCOL_VERSION);
+const TRANSCRIPT_DOMAIN = utf8ToBytes(TRANSCRIPT_DOMAIN_TAG);
 
 export interface MeshIdentityProof {
   algorithm: string;
@@ -37,24 +53,40 @@ async function sha256(input: Uint8Array): Promise<Uint8Array> {
 }
 
 /**
- * Compute the v1 report_data transcript shared with c8s/pkg/overenc.
+ * Compute the v1 report_data transcript shared with c8s/pkg/overenc. It
+ * commits the front-door mode and the complete key exchange — the client's
+ * X-Wing encapsulation key, the server's ciphertext, the session id, and the
+ * nonce — plus the exact mesh leaf, the issuing mesh CA, and the route digest.
  */
 export async function identityTranscriptHash(
-  pub: PublicHalves,
+  frontDoorMode: string,
+  xwingEk: Uint8Array,
+  xwingCt: Uint8Array,
+  sessionId: Uint8Array,
   nonce: Uint8Array,
   leafDer: Uint8Array,
   caDer: Uint8Array,
+  routeDigest: Uint8Array,
 ): Promise<Uint8Array> {
-  if (pub.x25519.length !== 32) {
+  if (frontDoorMode === "") {
+    fail("identity_binding", "identity transcript requires a front-door mode");
+  }
+  if (xwingEk.length !== XWING_EK_BYTES) {
     fail(
       "key_binding",
-      `identity transcript X25519 key must be 32 bytes, got ${pub.x25519.length}`,
+      `identity transcript X-Wing key must be ${XWING_EK_BYTES} bytes, got ${xwingEk.length}`,
     );
   }
-  if (pub.mlkem768.length !== 1184) {
+  if (xwingCt.length !== XWING_CT_BYTES) {
     fail(
       "key_binding",
-      `identity transcript ML-KEM key must be 1184 bytes, got ${pub.mlkem768.length}`,
+      `identity transcript X-Wing ciphertext must be ${XWING_CT_BYTES} bytes, got ${xwingCt.length}`,
+    );
+  }
+  if (sessionId.length !== SESSION_ID_BYTES) {
+    fail(
+      "key_binding",
+      `identity transcript session id must be ${SESSION_ID_BYTES} bytes, got ${sessionId.length}`,
     );
   }
   if (nonce.length !== NONCE_BYTES) {
@@ -66,15 +98,24 @@ export async function identityTranscriptHash(
   if (leafDer.length === 0 || caDer.length === 0) {
     fail("identity_binding", "identity transcript requires leaf and CA certificates");
   }
+  if (routeDigest.length !== ROUTE_DIGEST_BYTES) {
+    fail(
+      "identity_binding",
+      `identity transcript route digest must be ${ROUTE_DIGEST_BYTES} bytes, got ${routeDigest.length}`,
+    );
+  }
 
   // Most-stable fields first so a signer can reuse the hash state across sessions.
   const encoded = concatBytes(
     lengthPrefixed(TRANSCRIPT_DOMAIN),
+    lengthPrefixed(utf8ToBytes(frontDoorMode)),
     lengthPrefixed(await sha256(caDer)),
     lengthPrefixed(await sha256(leafDer)),
-    lengthPrefixed(pub.x25519),
-    lengthPrefixed(pub.mlkem768),
+    lengthPrefixed(xwingEk),
+    lengthPrefixed(xwingCt),
+    lengthPrefixed(sessionId),
     lengthPrefixed(nonce),
+    lengthPrefixed(routeDigest),
   );
   return new Uint8Array(await subtle().digest("SHA-384", encoded));
 }

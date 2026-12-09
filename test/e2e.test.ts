@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 import { C8sClient } from "../src/index.js";
-import { DEMO_MEASUREMENTS, DEMO_REQUIRE_FRESHNESS } from "../demo/config.js";
+import { DEMO_MEASUREMENTS, DEMO_REQUIRE_FRESHNESS, DEMO_ROUTE_DIGEST } from "../demo/config.js";
 import { loadFixtures } from "./helpers.js";
 
 // Run from source via tsx; the repo root is one directory up (test/ -> root),
@@ -43,6 +43,7 @@ test("end-to-end: identity-bound attestation and transcript-keyed channel", asyn
       measurements: DEMO_MEASUREMENTS,
       requireFreshness: DEMO_REQUIRE_FRESHNESS,
       meshCaPem,
+      routeDigests: [DEMO_ROUTE_DIGEST],
     });
     const session = await client.connect();
     assert.equal(session.attestation.platform, "snp");
@@ -50,12 +51,43 @@ test("end-to-end: identity-bound attestation and transcript-keyed channel", asyn
     assert.equal(session.attestation.identityBound, false); // recorded evidence
     assert.equal(session.attestation.keyAgreementContext.length, 48);
     assert.equal(session.attestation.cert.subjectCN, "lb.demo.c8s.local");
+    assert.equal(session.attestation.trustClass, "specific-cluster"); // meshCaPem pinned
+    assert.equal(session.attestation.routeDigest, DEMO_ROUTE_DIGEST);
 
     const msg = "round-trip over the post-quantum channel";
     const res = await session.fetch("/v1/echo", { method: "POST", body: msg });
     assert.equal(res.status, 200);
     assert.match(res.text(), /over-encrypted channel/);
     assert.ok(res.text().includes(JSON.stringify(msg)));
+    assert.equal(res.headers["content-type"], "text/plain; charset=utf-8");
+
+    // Duplicate header fields survive the tunnel in both directions: the
+    // mock echoes the request's pairs into the response.
+    const dup = await session.fetch("/v1/echo", {
+      method: "POST",
+      headers: [
+        ["cookie", "a=1"],
+        ["cookie", "b=2"],
+      ],
+      body: "dup",
+    });
+    assert.deepEqual(
+      dup.headersList.filter(([name]) => name === "cookie"),
+      [
+        ["cookie", "a=1"],
+        ["cookie", "b=2"],
+      ],
+    );
+    assert.equal(dup.headers.cookie, "a=1"); // collapsed view keeps the first value
+
+    // The retired endpoint and the query selectors are explicit 400s — no
+    // alias, no downgrade.
+    const retired = await fetch(`http://localhost:${port}/.well-known/c8s/attestation?nonce=x`);
+    assert.equal(retired.status, 400);
+    const selector = await fetch(
+      `http://localhost:${port}/.well-known/c8s/attest-pq?nonce=x&pq=false`,
+    );
+    assert.equal(selector.status, 400);
   } finally {
     server.kill();
   }

@@ -1,6 +1,6 @@
 {
   "name": "c8s-verify",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Verify that a remote API is running in a C8s TEE-attested cluster, and establish a post-quantum over-encrypted channel to the attested Load Balancer.",
   "type": "module",
   "license": "Apache-2.0",
@@ -55,7 +55,9 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "mlkem-wasm": "^0.0.7"
+    "@noble/hashes": "^2.4.0",
+    "mlkem-wasm": "^0.0.7",
+    "yaml": "^2.9.1"
   },
   "engines": {
     "node": ">=20"

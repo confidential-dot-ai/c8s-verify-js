@@ -4,7 +4,7 @@
 
 import { randomBytes } from "./crypto-env.js";
 
-/** Default nonce length in bytes. 32 matches the c8s CDS challenge size. */
+/** Default nonce length in bytes. 32 matches the c8s attestation nonce size. */
 export const NONCE_BYTES = 32;
 
 /**

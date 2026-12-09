@@ -13,6 +13,13 @@ on:
 # is not committed. Build it once here and share it with the test jobs as an artifact.
 # NOTE: release.yml downloads the `wasm` artifact by name — keep them in sync.
 
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-wasm:
     name: Build WASM verifier
@@ -27,6 +34,10 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          # Pin it: the action's "latest" lookup can fall back to wasm-pack
+          # 0.9.1, whose wasm-opt cannot parse what current rustc emits.
+          version: v0.15.0
       - name: Build src/wasm/
         run: npm run build:wasm
       - uses: actions/upload-artifact@v4
@@ -82,7 +93,7 @@ jobs:
   browser:
     name: Browser smoke test
     needs: build-wasm
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4

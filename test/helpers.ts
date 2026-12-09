@@ -5,12 +5,9 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
-import {
-  generateServerHybridKey,
-  type ServerKeys,
-  type PublicHalves,
-} from "../src/keyagreement.js";
-import { bytesToBase64Url, base64ToBytes, bytesToBase64 } from "../src/base64.js";
+import { generateXWingKeyPair, xwingEncapsulate, type XWingKeyPair } from "../src/keyagreement.js";
+import { bytesToBase64Url, base64ToBytes, bytesToBase64, hexToBytes } from "../src/base64.js";
+import { DEMO_ROUTE_DIGEST } from "../demo/config.js";
 import type { AttestationBundle } from "../src/verify.js";
 import type { Evidence } from "../src/hcl.js";
 import { decodePEM } from "../src/pem.js";
@@ -23,6 +20,7 @@ const FIX = join(dirname(fileURLToPath(import.meta.url)), "..", "demo", "fixture
 export interface Fixtures {
   snpEvidence: Evidence;
   meshCaPem: string;
+  caKeyPem: string;
   leafPem: string;
   leafKeyPem: string;
   leafDer: Uint8Array;
@@ -39,16 +37,18 @@ let fixturesPromise: Promise<Fixtures> | undefined;
  */
 export function loadFixtures(): Promise<Fixtures> {
   fixturesPromise ??= (async () => {
-    const [evidenceJson, meshCaPem, leafPem, leafKeyPem] = await Promise.all([
+    const [evidenceJson, meshCaPem, caKeyPem, leafPem, leafKeyPem] = await Promise.all([
       readFile(join(FIX, "snp-evidence-genoa.json"), "utf8"),
       readFile(join(FIX, "mesh-ca.crt"), "utf8"),
-      readFile(join(FIX, "cds-leaf.crt"), "utf8"),
-      readFile(join(FIX, "cds-leaf.key"), "utf8"),
+      readFile(join(FIX, "mesh-ca.key"), "utf8"),
+      readFile(join(FIX, "ta-leaf.crt"), "utf8"),
+      readFile(join(FIX, "ta-leaf.key"), "utf8"),
     ]);
     const evidence = JSON.parse(evidenceJson);
     return {
       snpEvidence: (evidence.evidence ?? evidence) as Evidence,
       meshCaPem,
+      caKeyPem,
       leafPem,
       leafKeyPem,
       leafDer: decodePEM(leafPem, "CERTIFICATE")[0],
@@ -61,43 +61,96 @@ export function loadFixtures(): Promise<Fixtures> {
   return fixturesPromise;
 }
 
+/** The route digest {@link buildBundle} commits unless told otherwise. */
+export const TEST_ROUTE_DIGEST = hexToBytes(DEMO_ROUTE_DIGEST);
+
 export interface BuiltBundle {
   bundle: AttestationBundle;
-  priv: ServerKeys;
-  pub: PublicHalves;
+  /** The client keypair whose ek the bundle echoes. */
+  clientKeyPair: XWingKeyPair;
+  /** The shared secret the server derived when encapsulating. */
+  serverSharedSecret: Uint8Array;
+  sessionId: Uint8Array;
   meshCaPem: string;
   transcript: Uint8Array;
 }
 
 /**
- * Build an attestation bundle bound to `nonce`, mirroring the mock LB.
+ * Build an attestation bundle for a client-first exchange bound to `nonce`,
+ * mirroring the mock LB: generate the client keypair (unless given),
+ * encapsulate to it, mint a session id, and commit everything in the
+ * transcript. `opts.leaf` substitutes a different mesh leaf (e.g. one minted
+ * with a matched-workload stamp via mint-cert.ts) for the fixture leaf; the
+ * identity proof is minted with its key so the bundle stays internally
+ * consistent. `opts.ca` likewise substitutes the mesh CA the proof commits and
+ * the chain serves.
  */
 export async function buildBundle(
   nonce: Uint8Array,
-  opts: { tamperReport?: boolean } = {},
+  opts: {
+    tamperReport?: boolean;
+    leaf?: { leafPem: string; leafKeyPem: string };
+    ca?: { pem: string; der: Uint8Array };
+    evidence?: Evidence;
+    platform?: string;
+    clientKeyPair?: XWingKeyPair;
+    // frontDoorMode is the mode the response advertises (default "ta");
+    // transcriptFrontDoorMode overrides what the proof/evidence commit, so a
+    // test can serve a bundle whose advertised and committed modes disagree.
+    frontDoorMode?: string;
+    transcriptFrontDoorMode?: string;
+    // routeDigest is the digest the transcript commits (default TEST_ROUTE_DIGEST).
+    routeDigest?: Uint8Array;
+  } = {},
 ): Promise<BuiltBundle> {
-  const { snpEvidence, meshCaPem, leafPem, leafKeyPem, leafDer, caDer } = await loadFixtures();
-  const { priv, pub } = await generateServerHybridKey();
+  const fixtures = await loadFixtures();
+  const { snpEvidence } = fixtures;
+  const meshCaPem = opts.ca?.pem ?? fixtures.meshCaPem;
+  const caDer = opts.ca?.der ?? fixtures.caDer;
+  const leafPem = opts.leaf?.leafPem ?? fixtures.leafPem;
+  const leafKeyPem = opts.leaf?.leafKeyPem ?? fixtures.leafKeyPem;
+  const leafDer = opts.leaf ? decodePEM(leafPem, "CERTIFICATE")[0] : fixtures.leafDer;
+  const clientKeyPair = opts.clientKeyPair ?? (await generateXWingKeyPair());
+  const { ct, sharedSecret } = await xwingEncapsulate(clientKeyPair.ek);
+  const sessionId = crypto.getRandomValues(new Uint8Array(16));
 
-  const evidence = JSON.parse(JSON.stringify(snpEvidence));
+  const evidence = JSON.parse(JSON.stringify(opts.evidence ?? snpEvidence));
   if (opts.tamperReport) {
     const rep = base64ToBytes(evidence.attestation_report);
     rep[200] ^= 0x01;
     evidence.attestation_report = bytesToBase64(rep);
   }
 
-  const minted = await mintIdentityProof(pub, nonce, leafDer, caDer, leafKeyPem);
+  const frontDoorMode = opts.frontDoorMode ?? "ta";
+  const minted = await mintIdentityProof(
+    opts.transcriptFrontDoorMode ?? frontDoorMode,
+    clientKeyPair.ek,
+    ct,
+    sessionId,
+    nonce,
+    leafDer,
+    caDer,
+    opts.routeDigest ?? TEST_ROUTE_DIGEST,
+    leafKeyPem,
+  );
   const bundle: AttestationBundle = {
     ...minted.bundleFields,
-    platform: "snp",
+    front_door_mode: frontDoorMode,
+    platform: opts.platform ?? "snp",
     generation: "genoa",
     nonce: bytesToBase64Url(nonce),
     evidence,
-    cds_cert_pem: leafPem.trim() + "\n" + meshCaPem.trim() + "\n",
-    session_pubkey: {
-      x25519: bytesToBase64Url(pub.x25519),
-      mlkem768: bytesToBase64Url(pub.mlkem768),
-    },
+    ta_cert_pem: leafPem.trim() + "\n" + meshCaPem.trim() + "\n",
+    xwing_ek: bytesToBase64Url(clientKeyPair.ek),
+    xwing_ct: bytesToBase64Url(ct),
+    session_id: bytesToBase64Url(sessionId),
   };
-  return { bundle, priv, pub, meshCaPem, transcript: minted.transcript };
+  return {
+    bundle,
+    clientKeyPair,
+    serverSharedSecret: sharedSecret,
+    sessionId,
+    meshCaPem,
+    transcript: minted.transcript,
+  };
 }
