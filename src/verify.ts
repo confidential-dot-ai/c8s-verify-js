@@ -802,6 +802,11 @@ function verifierFailure(e: unknown, req: HardwareRequest): never {
   if (kind === "bad_request") {
     fail("invalid_request", `the verifier refused the policy: ${errMessage(e)}`, { cause: e });
   }
+  if (kind === "platform_not_allowed") {
+    fail("verification_failed", `the evidence is not ${req.platform}: ${errMessage(e)}`, {
+      cause: e,
+    });
+  }
   fail("verification_failed", `hardware attestation failed: ${errMessage(e)}`, { cause: e });
 }
 
@@ -907,6 +912,20 @@ function rtmrFromClaims(result: WasmVerifyResult, idx: number): unknown {
 
 /** The exact register encoding the claims carry: 96 lowercase hex chars. */
 const CLAIM_REGISTER_HEX = /^[0-9a-f]{96}$/;
+
+/**
+ * The `rtmrsPinned` entry an `rtmr3Binding` pin proves: the verified RTMR[3].
+ * A claim that is absent or malformed fails closed.
+ */
+function boundRtmr3(result: WasmVerifyResult): string {
+  const got = rtmrFromClaims(result, 3);
+  if (typeof got !== "string" || !CLAIM_REGISTER_HEX.test(got)) {
+    fail("rtmr3_denied", "the verifier held the RTMR[3] binding but reported no RTMR[3]", {
+      details: { register: "rtmr_3", got },
+    });
+  }
+  return `3:${got}`;
+}
 
 /**
  * Enforce the RTMR[1]/RTMR[2] half of a TDX image pin against the VERIFIED
@@ -1700,7 +1719,7 @@ export async function verifyAttestationWith(
   }
   rtmrsPinned.push(...enforceManualRegisterPins(result, pins.registers));
   if (rtmr3 !== undefined) rtmrsPinned.push(`3:${rtmr3}`);
-  if (rtmr3Extends !== undefined) rtmrsPinned.push(`3:${String(rtmrFromClaims(result, 3))}`);
+  if (rtmr3Extends !== undefined) rtmrsPinned.push(boundRtmr3(result));
   const reportDataMatch =
     !requireFreshness && wantPlatform === "snp"
       ? reportDataBinds(result, identity.transcript)
@@ -2031,7 +2050,7 @@ export async function verifyEvidenceWith(
   if (registers.rtmr3 !== undefined) {
     rtmrsPinned.push(`3:${registers.rtmr3}`);
   }
-  if (rtmr3Extends !== undefined) rtmrsPinned.push(`3:${String(rtmrFromClaims(result, 3))}`);
+  if (rtmr3Extends !== undefined) rtmrsPinned.push(boundRtmr3(result));
   if (isTdxPlatform(wantPlatform) && allow.length > 0 && !imageComplete(opts.tdxImage, registers)) {
     warnings.push(
       "TDX measurement policy is not platform-complete: only MRTD (and optionally RTMR[3]) " +
