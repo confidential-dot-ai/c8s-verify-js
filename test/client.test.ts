@@ -144,6 +144,10 @@ test("the constructor refuses a collateral policy it could not enforce", () => {
     },
     { name: "a platform that is not a string", options: { platform: 5 as never } },
     {
+      name: "a platform that is not a string, beside a register pin",
+      options: { platform: 5 as never, expectedRtmr3: "00".repeat(48) },
+    },
+    {
       name: "minTcb on TDX",
       options: { platform: "tdx", minTcb: { bootloader: 0, tee: 0, snp: 0, microcode: 0 } },
     },

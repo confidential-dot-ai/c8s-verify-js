@@ -455,9 +455,9 @@ export class C8sClient {
       tdxTcbStatuses: opts.tdxTcbStatuses,
       routeDigests: opts.routeDigests,
     };
-    if (this.taImages === undefined) validatePins(this.policy);
     const platform = this.policy.platform ?? (this.taImages === undefined ? "snp" : "tdx");
     validatePlatform(platform);
+    if (this.taImages === undefined) validatePins(this.policy);
     validateCollateralPolicy(platform, this.policy);
   }
 
