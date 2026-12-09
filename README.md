@@ -327,7 +327,8 @@ security bulletins): the reported, committed and launch TCB must each meet
 it (`tcb_denied` otherwise). Without it, a genuine, correctly-measured guest
 on unpatched platform firmware verifies. On TDX, the verifier grades the
 quote against Intel's TCB Info and accepts only an `UpToDate` TCB by default;
-`tdxTcbStatuses` lists the statuses to accept (`Revoked` never is). The
+`tdxTcbStatuses` lists the statuses to accept (`Revoked` and
+`NoMatchingLevel`, a TCB below every level Intel lists, never are). The
 evaluated status is on the result as `tdxTcb: { status, fmspc, advisoryIds }`.
 
 **Runtime-measurement binding pins.** `rtmr3Binding` pins RTMR[3] as

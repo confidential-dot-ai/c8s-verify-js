@@ -3,7 +3,10 @@
 
 import { fail } from "./errors.js";
 
-/** Intel's TDX TCB status levels, as Intel PCS names them. */
+/**
+ * Intel's TDX TCB status levels, as Intel PCS names them, and
+ * `NoMatchingLevel`: the quote's TCB is below every level Intel lists.
+ */
 export type TdxTcbStatus =
   | "UpToDate"
   | "SWHardeningNeeded"
@@ -11,7 +14,8 @@ export type TdxTcbStatus =
   | "ConfigurationAndSWHardeningNeeded"
   | "OutOfDate"
   | "OutOfDateConfigurationNeeded"
-  | "Revoked";
+  | "Revoked"
+  | "NoMatchingLevel";
 
 const TCB_STATUSES: readonly TdxTcbStatus[] = [
   "UpToDate",
@@ -21,7 +25,11 @@ const TCB_STATUSES: readonly TdxTcbStatus[] = [
   "OutOfDate",
   "OutOfDateConfigurationNeeded",
   "Revoked",
+  "NoMatchingLevel",
 ];
+
+/** Statuses no policy may accept. */
+const REFUSED: readonly TdxTcbStatus[] = ["Revoked", "NoMatchingLevel"];
 
 /** Accepted when the caller names no levels. */
 const DEFAULT_ACCEPTED: readonly TdxTcbStatus[] = ["UpToDate"];
@@ -66,7 +74,7 @@ export function validateTdxTcbPolicy(
     fail("invalid_request", "tdxTcbStatuses must list at least one TCB status");
   }
   for (const status of accepted) {
-    if (!TCB_STATUSES.includes(status) || status === "Revoked") {
+    if (!TCB_STATUSES.includes(status) || REFUSED.includes(status)) {
       fail(
         "invalid_request",
         `tdxTcbStatuses: ${JSON.stringify(status)} is not an acceptable TDX TCB status`,

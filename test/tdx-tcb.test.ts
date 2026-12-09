@@ -193,12 +193,12 @@ test("TCB policies the verifier could not enforce are refused upfront", async ()
     { platform: "snp", generation: "genoa", tdxCollateral: good },
     { platform: "snp", generation: "genoa", tdxTcbStatuses: ["UpToDate" as const] },
     { platform: "tdx", tdxImage: TDX_IMAGE, tdxCollateral: good, tdxTcbStatuses: [] },
-    {
+    ...(["Revoked", "NoMatchingLevel"] as const).map((status) => ({
       platform: "tdx",
       tdxImage: TDX_IMAGE,
       tdxCollateral: good,
-      tdxTcbStatuses: ["Revoked" as const],
-    },
+      tdxTcbStatuses: [status],
+    })),
     { platform: "tdx", tdxImage: TDX_IMAGE, tdxCollateral: { ...good, pckCrl: "" } },
     { platform: "tdx", tdxImage: TDX_IMAGE, tdxCollateral: { ...good, pckCrlIssuerChain: "" } },
     ...(["tcbInfoIssuerChain", "qeIdentityIssuerChain", "pckCrlIssuerChain"] as const).map(
@@ -286,6 +286,12 @@ test("enforceTdxTcb refuses a status outside the accepted set and a missing one"
     advisoryIds: ["INTEL-SA-1"],
   });
   assert.throws(() => enforceTdxTcb(tcb, ["UpToDate"]), code("tcb_denied"));
+  const below = { ...tcb, tcb_status: "NoMatchingLevel" };
+  assert.throws(
+    () => enforceTdxTcb(below, ["UpToDate", "OutOfDate"]),
+    (e: unknown) =>
+      code("tcb_denied")(e) && (e as C8sVerifyError).details.status === "NoMatchingLevel",
+  );
   assert.throws(() => enforceTdxTcb(null, ["UpToDate"]), code("collateral_denied"));
   assert.throws(() => enforceTdxTcb(undefined, ["UpToDate"]), code("collateral_denied"));
 });
