@@ -13,7 +13,7 @@ import {
   hexToBytes,
 } from "./base64.js";
 import { C8sVerifyError, fail } from "./errors.js";
-import { toWasmEvidence, type Evidence } from "./hcl.js";
+import { snpReportVersion, toWasmEvidence, type Evidence } from "./hcl.js";
 import {
   BINDING_ATTEST_PQ,
   ROUTE_DIGEST_BYTES,
@@ -426,6 +426,8 @@ export interface AttestationResult {
   ok: true;
   platform: string;
   measurement: string;
+  /** The SEV-SNP report's version (e.g. 5); 0 on TDX. */
+  reportVersion: number;
   /**
    * Whether report_data binds the session transcript. With
    * `requireFreshness: false` it is compared only on bare `snp`, and is
@@ -748,6 +750,11 @@ function outdatedCollateral(result: WasmVerifyResult): string[] {
   return (used as Partial<WasmCollateralUsed>[])
     .filter((c) => c?.current !== true)
     .map((c) => `collateral ${String(c?.name)} not current`);
+}
+
+/** The verified report's version: the SNP report's, 0 on TDX. */
+function reportVersionOf(platform: string, evidence: Evidence): number {
+  return isSnpPlatform(platform) ? snpReportVersion(evidence) : 0;
 }
 
 /** The verdict fields that must be `true` for `req`. */
@@ -1757,6 +1764,7 @@ export async function verifyAttestationWith(
     ok: true,
     platform: result.platform,
     measurement,
+    reportVersion: reportVersionOf(wantPlatform, bundle.evidence),
     reportDataMatch,
     identityBound: reportDataMatch === true,
     ...(tdxTcb !== undefined ? { tdxTcb } : {}),
@@ -1899,6 +1907,8 @@ export interface EvidenceResult {
   ok: true;
   platform: string;
   measurement: string;
+  /** See {@link AttestationResult.reportVersion}. */
+  reportVersion: number;
   reportDataMatch: boolean | null;
   /** The evaluated TDX TCB status; see {@link AttestationResult.tdxTcb}. */
   tdxTcb?: TdxTcbResult;
@@ -2060,6 +2070,7 @@ export async function verifyEvidenceWith(
     ok: true,
     platform: result.platform,
     measurement,
+    reportVersion: reportVersionOf(wantPlatform, evidence),
     reportDataMatch: result.report_data_match,
     ...(tdxTcb !== undefined ? { tdxTcb } : {}),
     claims: result.claims,

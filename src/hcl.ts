@@ -115,6 +115,16 @@ export function hclEvidenceToSnp(evidence: AzSnpEvidence): SnpEvidence {
   };
 }
 
+/** The version (u32 LE at offset 0) of the SNP report in bare or az-snp evidence. */
+export function snpReportVersion(evidence: Evidence): number {
+  const hcl = (evidence as AzSnpEvidence).hcl_report;
+  const report = hcl
+    ? snpReportFromHcl(decodeB64(hcl))
+    : decodeB64((evidence as SnpEvidence).attestation_report);
+  if (report.length < 4) fail("verification_failed", "SNP report too short");
+  return new DataView(report.buffer, report.byteOffset, 4).getUint32(0, true);
+}
+
 /**
  * Normalize an evidence object to the bare-SNP shape the WASM verifier accepts.
  * az-snp evidence (carries `hcl_report`) is unwrapped; bare SNP evidence

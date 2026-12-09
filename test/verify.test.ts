@@ -952,6 +952,26 @@ async function tdxEvidence() {
   return evidence;
 }
 
+test("reportVersion is the verified SNP report's version, and 0 on TDX", async () => {
+  const { snpEvidence } = await loadFixtures();
+  const bare = await verifyEvidence(snpEvidence, { measurements: DEMO_MEASUREMENTS });
+  assert.equal(bare.reportVersion, 5);
+  const nonce = generateNonce();
+  const { bundle, meshCaPem } = await buildBundle(nonce);
+  assert.equal((await verifyAttestation(bundle, nonce, policy(meshCaPem))).reportVersion, 5);
+
+  const { evidence: azSnp } = JSON.parse(
+    await readFile(join(FIX, "az-snp-coco-bound.json"), "utf8"),
+  );
+  // The SNP report follows the 32-byte HCL header.
+  const want = Buffer.from(azSnp.hcl_report, "base64url").readUInt32LE(32);
+  const az = await verifyEvidence(azSnp, { platform: "az-snp" });
+  assert.equal(az.reportVersion, want);
+
+  const tdx = await verifyEvidence(await tdxEvidence(), { platform: "tdx", tdxImage: TDX_IMAGE });
+  assert.equal(tdx.reportVersion, 0);
+});
+
 test("TDX deployment-class verdict rejects an MRTD-only measurement policy", async () => {
   const nonce = generateNonce();
   const leaf = await stampedLeaf(await stampFor("sglang-dev"));

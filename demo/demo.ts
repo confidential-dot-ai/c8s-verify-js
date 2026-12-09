@@ -174,7 +174,11 @@ async function run(): Promise<void> {
       throw e;
     }
 
-    set("wasm", "ok", `genuine, VEK chain not revoked · platform=${result.platform}`);
+    set(
+      "wasm",
+      "ok",
+      `genuine, VEK chain not revoked · report v${result.reportVersion} · platform=${result.platform}`,
+    );
     set("measure", "ok", `launch_digest ∈ allowlist\n${result.measurement}`);
 
     if (result.reportDataMatch === true) {
