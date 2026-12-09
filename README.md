@@ -356,7 +356,8 @@ nonce, session key, or TA-issued certificate (do any cluster-identity / mesh-CA 
 yourself). The raw WASM entry points are exported too: `collateralNeeded`
 lists the vendor URLs an envelope needs, `verifyEnvelope` accepts it under
 attestation-rs `Policies` or throws, and `evaluateEnvelope` returns the
-verdict for reports.
+verdict for reports. They apply attestation-rs's rules as they are, 7-day
+collateral grace included; check `collateral[].current` yourself.
 
 ```js
 import { verifyEvidence } from "c8s-verify";
