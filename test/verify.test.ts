@@ -1182,7 +1182,7 @@ test("the declared generation is accepted when it matches the pin, and refused w
 test("a swapped or absent declared generation fails even with no pin", async () => {
   const nonce = generateNonce();
   const { bundle, meshCaPem } = await buildBundle(nonce);
-  for (const generation of ["milan", "turin", "", undefined, 42]) {
+  for (const generation of ["milan", "turin", "genoa vlek", "", undefined, 42]) {
     await assert.rejects(
       () =>
         verifyAttestation(

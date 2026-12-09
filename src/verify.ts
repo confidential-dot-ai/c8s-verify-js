@@ -1685,8 +1685,16 @@ export async function verifyAttestationWith(
   const measured = rtmr3 === undefined ? [] : validateMeasuredPolicies(bundle.measured_policies);
   // With an image tuple its MRTD is the only accepted launch digest.
   const accepted = acceptedMeasurements(policy.measurements, policy.tdxImage);
-  if (wantPlatform === "snp" && !(typeof bundle.generation === "string" && bundle.generation)) {
-    fail("verification_failed", "attestation bundle declares no SNP generation");
+  if (
+    wantPlatform === "snp" &&
+    !(
+      typeof bundle.generation === "string" && GENERATIONS.includes(bundle.generation.toLowerCase())
+    )
+  ) {
+    fail(
+      "verification_failed",
+      `attestation bundle declares no SNP generation: ${JSON.stringify(bundle.generation)}`,
+    );
   }
   const result = await verifyHardware(verifiers, {
     ...policy,
