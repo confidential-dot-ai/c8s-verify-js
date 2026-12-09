@@ -16,7 +16,12 @@ import {
   utf8ToBytes,
   bytesToUtf8,
 } from "../src/base64.js";
-import { DEMO_MEASUREMENTS, DEMO_REQUIRE_FRESHNESS, DEMO_ROUTE_DIGEST } from "./config.js";
+import {
+  DEMO_MEASUREMENTS,
+  DEMO_REQUIRE_FRESHNESS,
+  DEMO_ROUTE_DIGEST,
+  DEMO_SNP_CRL,
+} from "./config.js";
 
 const stepsEl = document.getElementById("steps")!;
 const runBtn = document.getElementById("run") as HTMLButtonElement;
@@ -62,6 +67,13 @@ async function fetchPinnedMeshCa(): Promise<string> {
   return res.text();
 }
 
+async function fetchSnpCrl(): Promise<Uint8Array> {
+  // Fetched or stapled by the caller in production: AMD KDS sends no CORS headers.
+  const res = await fetch(DEMO_SNP_CRL);
+  if (!res.ok) throw new Error(`AMD CRL: HTTP ${res.status}`);
+  return new Uint8Array(await res.arrayBuffer());
+}
+
 async function run(): Promise<void> {
   render();
   runBtn.disabled = true;
@@ -103,6 +115,7 @@ async function run(): Promise<void> {
     }
 
     const pinnedCa = await fetchPinnedMeshCa();
+    const snpCrl = await fetchSnpCrl();
 
     // 3–6: verifyAttestation runs WASM verify + measurement + binding + cert chain.
     // We surface the sub-results by inspecting the returned object / thrown error.
@@ -117,21 +130,35 @@ async function run(): Promise<void> {
           requireFreshness: DEMO_REQUIRE_FRESHNESS,
           meshCaPem: pinnedCa,
           routeDigests: [DEMO_ROUTE_DIGEST],
+          snpCrl,
         },
         keyPair.ek,
       );
     } catch (e) {
       // Attribute the failure to the right step.
-      const err = e as { code?: string; message?: string; details?: { field?: unknown } };
+      const err = e as {
+        code?: string;
+        message?: string;
+        details?: { field?: unknown; failures?: string[] };
+      };
       const code = err.code ?? "verification_failed";
-      if (code === "verification_failed") set("wasm", "bad", `✗ ${err.message}`);
-      else if (code === "measurement_denied") {
+      // The verifier names every rule a rejected verdict broke.
+      const broken = err.details?.failures
+        ? `\nbroken rules: ${err.details.failures.join(", ")}`
+        : "";
+      if (
+        code === "verification_failed" ||
+        code === "tcb_denied" ||
+        code.startsWith("collateral_")
+      ) {
+        set("wasm", "bad", `✗ ${err.message}${broken}`);
+      } else if (code === "measurement_denied") {
         set("wasm", "ok", "signature OK");
-        set("measure", "bad", `✗ ${err.message}`);
+        set("measure", "bad", `✗ ${err.message}${broken}`);
       } else if (code === "report_data_mismatch" || code === "route_denied") {
         set("wasm", "ok");
         set("measure", "ok");
-        set("binding", "bad", `✗ ${err.message}`);
+        set("binding", "bad", `✗ ${err.message}${broken}`);
       } else if (
         code === "nonce_mismatch" ||
         (code === "identity_binding" && err.details?.field === "route_digest")
@@ -147,11 +174,7 @@ async function run(): Promise<void> {
       throw e;
     }
 
-    set(
-      "wasm",
-      "ok",
-      `signature_valid=true · report v${result.reportVersion} · platform=${result.platform}`,
-    );
+    set("wasm", "ok", `genuine, VEK chain not revoked · platform=${result.platform}`);
     set("measure", "ok", `launch_digest ∈ allowlist\n${result.measurement}`);
 
     if (result.reportDataMatch === true) {

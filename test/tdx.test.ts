@@ -5,18 +5,27 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
-import { verifyTdx } from "../src/wasm-loader.js";
 import {
   enforceRtmr3Pin,
   enforceTdxImagePins,
-  verifyEvidence,
+  verifyEvidence as verifyEvidenceAnyTime,
   type VerifyEvidenceOptions,
   type WasmVerifyResult,
 } from "../src/verify.js";
 import { C8sVerifyError } from "../src/errors.js";
 import { base64UrlToBytes, bytesToHex, utf8ToBytes } from "../src/base64.js";
 import { extendRegister, MAX_MEASURED_POLICIES } from "../src/rtmr3.js";
-import type { TdxEvidence } from "../src/hcl.js";
+import type { Evidence, TdxEvidence } from "../src/hcl.js";
+import { OCT_2026, pinClock, tdxCollateral, wasmVerify as wasmVerifyWith } from "./collateral.js";
+
+pinClock(OCT_2026);
+const TDX_COLLATERAL = tdxCollateral("00a06d080000");
+
+/** verifyEvidence with the fixture's recorded Intel collateral on TDX. */
+function verifyEvidence(evidence: Evidence, opts: VerifyEvidenceOptions) {
+  const tdx = ["tdx", "az-tdx"].includes(opts.platform ?? "snp");
+  return verifyEvidenceAnyTime(evidence, tdx ? { tdxCollateral: TDX_COLLATERAL, ...opts } : opts);
+}
 
 // Run from source via tsx; fixtures live alongside this file in test/fixtures.
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
@@ -56,40 +65,51 @@ async function tlsCertAnchor(): Promise<Uint8Array> {
   return new Uint8Array(h.digest());
 }
 
-// --- First-class bare tdx: direct DCAP verification, no vTPM in the path ---
+// --- The WASM verifier on bare TDX: direct DCAP verification, no vTPM ---
 //
-// verify_tdx (exposed as verifyTdx / platform:"tdx") verifies the TD quote's
-// ECDSA signature and the full DCAP chain to the pinned Intel SGX Root CA,
-// rejects debug TDs, replays the CC event log against RTMR0-3, and binds the
-// freshness anchor directly against the quote's 64-byte report_data.
+// It verifies the TD quote's ECDSA signature, the DCAP chain to the pinned
+// Intel SGX Root CA and Intel's collateral, rejects debug TDs, replays the CC
+// event log against RTMR0-3, and binds report_data directly.
 
-test("verify_tdx verifies a live-captured bare-metal TDX bundle", async () => {
+/** Run the WASM verifier on bare TDX evidence with the fixture's collateral. */
+function wasmVerify(evidence: TdxEvidence, params: Record<string, unknown> = {}) {
+  return wasmVerifyWith(
+    "tdx",
+    evidence,
+    { accepted_tcb_statuses: ["UpToDate"], ...params },
+    { tdxCollateral: TDX_COLLATERAL },
+  );
+}
+
+test("the WASM verifier verifies a live-captured bare-metal TDX bundle", async () => {
   const { evidence } = await tdxBundle();
-  const out = JSON.parse(await verifyTdx(JSON.stringify(evidence)));
+  const out = await wasmVerify(evidence);
   assert.equal(out.platform, "tdx");
-  assert.equal(out.signature_valid, true, "TD quote signature + DCAP chain must verify");
+  assert.equal(out.passed, true, "TD quote signature + DCAP chain + collateral must verify");
   assert.equal(out.report_data_match, null, "no expected anchor → freshness not enforced, null");
-  // collateral_verified is false: no Intel PCS collateral (PCK CRL, TCB
-  // status, TD-QE identity) was supplied; see tdx-tcb.test.ts.
-  assert.equal(out.collateral_verified, false);
+  assert.equal(out.crl_ok, true);
   assert.equal(out.claims.launch_digest, TDX_MRTD, "MRTD surfaces as claims.launch_digest");
 });
 
-test("verify_tdx binds report_data to the tls-cert anchor (SPKI ‖ nonce)", async () => {
+test("the WASM verifier binds report_data to the tls-cert anchor (SPKI ‖ nonce)", async () => {
   const { evidence } = await tdxBundle();
-  const out = JSON.parse(await verifyTdx(JSON.stringify(evidence), await tlsCertAnchor()));
+  const out = await wasmVerify(evidence, {
+    report_data: Buffer.from(await tlsCertAnchor()).toString("base64"),
+  });
   assert.equal(out.report_data_match, true, "SHA-384(SPKI ‖ nonce) must match report_data");
 });
 
-test("verify_tdx fails closed (throws) on a freshness mismatch", async () => {
+test("the WASM verifier fails closed (throws) on a freshness mismatch", async () => {
   const { evidence } = await tdxBundle();
   await assert.rejects(
-    verifyTdx(JSON.stringify(evidence), new Uint8Array(48)),
-    /report_data mismatch/i,
+    wasmVerify(evidence, { report_data: Buffer.alloc(48).toString("base64") }),
+    (e: unknown) =>
+      (e as { kind?: unknown }).kind === "policy_rejected" &&
+      (e as { failures: string[] }).failures.includes("report_data_match"),
   );
 });
 
-test("verify_tdx fails closed on a tampered CC event log", async () => {
+test("the WASM verifier fails closed on a tampered CC event log", async () => {
   const { evidence } = await tdxBundle();
   // Truncate the event log deep into the measured events: the replay of what
   // remains against RTMR0-3 must fail, even though the quote itself is
@@ -100,8 +120,10 @@ test("verify_tdx fails closed on a tampered CC event log", async () => {
   const raw = Buffer.from(evidence.cc_eventlog!, "base64");
   const truncated = raw.subarray(0, 1024).toString("base64");
   await assert.rejects(
-    verifyTdx(JSON.stringify({ ...evidence, cc_eventlog: truncated })),
-    /eventlog integrity/i,
+    wasmVerify({ ...evidence, cc_eventlog: truncated }),
+    (e: unknown) =>
+      (e as { kind?: unknown }).kind === "verification_failed" &&
+      /eventlog integrity/i.test((e as Error).message),
   );
 });
 
@@ -332,11 +354,7 @@ test("a partial or malformed tuple is refused with invalid_request", async () =>
 // Real evidence always carries them, so the fail-closed paths are exercised
 // directly on hand-built results.
 test("enforceTdxImagePins fails closed on absent or malformed register claims", () => {
-  const base = {
-    signature_valid: true,
-    platform: "tdx",
-    report_data_match: null,
-  };
+  const base = { platform: "tdx", passed: true, report_data_match: null };
   for (const claims of [
     { launch_digest: TDX_MRTD }, // no platform_data at all
     { launch_digest: TDX_MRTD, platform_data: {} }, // registers absent
@@ -418,12 +436,11 @@ test("measured-policy replay matches the Go golden vector", async () => {
   }
 });
 
-function rtmr3Result(rtmr3: string, rtmr3Match?: boolean): WasmVerifyResult {
+function rtmr3Result(rtmr3: string): WasmVerifyResult {
   return {
-    signature_valid: true,
     platform: "tdx",
+    passed: true,
     report_data_match: null,
-    ...(rtmr3Match === undefined ? {} : { rtmr3_match: rtmr3Match }),
     claims: { launch_digest: TDX_MRTD, platform_data: { rtmr_3: rtmr3 } },
   };
 }
@@ -453,10 +470,7 @@ test("enforceRtmr3Pin replays the measured policies from the pinned seed", async
     },
   ];
   for (const c of cases) {
-    for (const isTdx of [true, false]) {
-      const got = enforceRtmr3Pin(rtmr3Result(c.register), isTdx, seed, c.measured);
-      assert.deepEqual(got, c.want, `${c.name} (isTdx=${isTdx})`);
-    }
+    assert.deepEqual(enforceRtmr3Pin(rtmr3Result(c.register), seed, c.measured), c.want, c.name);
   }
 });
 
@@ -475,23 +489,25 @@ test("enforceRtmr3Pin denies a register the measured policies do not replay to",
   ];
   for (const c of cases) {
     assert.throws(
-      () => enforceRtmr3Pin(rtmr3Result(c.register), true, seed, c.measured),
+      () => enforceRtmr3Pin(rtmr3Result(c.register), seed, c.measured),
       (e: unknown) => e instanceof C8sVerifyError && e.code === "rtmr3_denied",
       c.name,
     );
   }
 });
 
-// With no list the WASM comparison must have run: bare TDX requires an
-// explicit rtmr3_match even when the claim equals the pin.
-test("enforceRtmr3Pin without measured policies requires the WASM comparison on bare TDX", async () => {
+// With no list the claim must equal the pin exactly, even past the verifier.
+test("enforceRtmr3Pin without measured policies compares the claim exactly", async () => {
   const v = await measuredVector();
   const seed = hexToBytes(v.seed_hex);
-  assert.deepEqual(enforceRtmr3Pin(rtmr3Result(v.seed_hex, true), true, seed, []), []);
-  assert.throws(
-    () => enforceRtmr3Pin(rtmr3Result(v.seed_hex), true, seed, []),
-    (e: unknown) => e instanceof C8sVerifyError && e.code === "rtmr3_denied",
-  );
+  assert.deepEqual(enforceRtmr3Pin(rtmr3Result(v.seed_hex), seed, []), []);
+  for (const register of [v.rtmr3_after_hex[0], "zz".repeat(48)]) {
+    assert.throws(
+      () => enforceRtmr3Pin(rtmr3Result(register), seed, []),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "rtmr3_denied",
+      register,
+    );
+  }
 });
 
 const D1 = "sha256:" + "1".repeat(64);
@@ -586,7 +602,7 @@ test("a wrong RTMR[3] pin goes through WASM without a list and through the repla
     (e: unknown) =>
       e instanceof C8sVerifyError &&
       e.code === "rtmr3_denied" &&
-      String((e.cause as Error)?.message).includes("RTMR[3] does not match"),
+      (e.details.failures as string[]).includes("rtmr_match[3]"),
   );
   await assert.rejects(
     verifyEvidence(evidence, { ...base, measuredPolicies: [D1] }),

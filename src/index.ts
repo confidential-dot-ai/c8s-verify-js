@@ -34,8 +34,16 @@ import { bytesToBase64Url, bytesToUtf8, utf8ToBytes } from "./base64.js";
 import { C8sVerifyError, fail } from "./errors.js";
 import type { TdxImage } from "./manifest.js";
 import type { RtmrPins } from "./pins.js";
-import type { TdxCollateral, TdxTcbStatus } from "./tdx-tcb.js";
-import { parseImages, publishedPolicy, type ImagePin, type PublishedCache } from "./published.js";
+import type { BindingPin, Rtmr3Binding } from "./binding.js";
+import { validateCollateral, type TdxCollateral } from "./collateral.js";
+import { validateTdxTcbPolicy, type TdxTcbStatus } from "./tdx-tcb.js";
+import {
+  parseImages,
+  publishedPolicy,
+  type CollateralPolicy,
+  type ImagePin,
+  type PublishedCache,
+} from "./published.js";
 import {
   MAX_ROUTE_PUBLICATION_BYTES,
   checkRouteFloor,
@@ -64,6 +72,15 @@ export type {
   Verdict,
 } from "./verify.js";
 export { operatorSeed } from "./pins.js";
+export {
+  canonicalDigest,
+  hostData,
+  launchFileDigest,
+  parseJournal,
+  rtmr3Expected,
+  MAX_EXTENDS,
+} from "./binding.js";
+export type { BindingPin, Rtmr3Binding } from "./binding.js";
 export type { RtmrPins } from "./pins.js";
 // The matched-workload stamp: parse the mesh leaf's .1.5 extension and the
 // allowlist document it pins. verifyAttestation applies these automatically
@@ -81,13 +98,15 @@ export type { MatchedWorkload, AllowlistDocument, AllowlistWorkload } from "./wo
 // mrtd+rtmr1+rtmr2 tuple `tdxImage` enforces.
 export { parseImageManifest } from "./manifest.js";
 export type { TdxImage } from "./manifest.js";
-export type { TdxCollateral, TdxTcbResult, TdxTcbStatus } from "./tdx-tcb.js";
+export type { TdxCollateral } from "./collateral.js";
+export type { CollateralPolicy } from "./published.js";
+export type { TdxTcbResult, TdxTcbStatus } from "./tdx-tcb.js";
 // Signed route manifests: verify a /.well-known/c8s/routes body yourself.
 export { verifyPublishedRoutes } from "./routes.js";
 export type { PublishedRoutes, RouteFloor } from "./routes.js";
 export { decodePEM, decodeOnePEM, encodePEM } from "./pem.js";
 export { generateNonce } from "./nonce.js";
-export { initVerifier, verifySnp, verifyAzSnp, verifyAzTdx, verifyTdx } from "./wasm-loader.js";
+export { initVerifier, collateralNeeded, evaluateEnvelope, verifyEnvelope } from "./wasm-loader.js";
 export type { Evidence, SnpEvidence, AzSnpEvidence, AzTdxEvidence, TdxEvidence } from "./hcl.js";
 
 const WELL_KNOWN = "/.well-known/c8s";
@@ -99,9 +118,8 @@ export interface C8sClientOptions {
   platform?: string;
   /**
    * SEV-SNP processor generation ("milan" | "genoa" | "turin"), pinned out of
-   * band; `platform: "snp"` only. Optional — the generation selects the VCEK
-   * chain the report is verified against, so an unpinned one is authenticated
-   * by that chain rather than believed. See `VerifyPolicy.generation`.
+   * band; `platform: "snp"` only. Optional: the verifier picks the VEK chain
+   * from the report. See `VerifyPolicy.generation`.
    */
   generation?: string;
   /** See `VerifyPolicy.requireFreshness`; false requires `meshCaPem` or `taImages`. */
@@ -155,6 +173,10 @@ export interface C8sClientOptions {
   operatorPublicKeyPem?: string;
   /** TDX registers pinned by index (1, 2, 3). See `VerifyPolicy.rtmrs`. */
   rtmrs?: RtmrPins;
+  /** RTMR[3] as runtimemeasure binds it; requires `tdxImage`. See `VerifyPolicy.rtmr3Binding`. */
+  rtmr3Binding?: Rtmr3Binding;
+  /** HOSTDATA as runtimemeasure binds it; `platform: "snp"` only. See `VerifyPolicy.hostDataBinding`. */
+  hostDataBinding?: BindingPin;
   /**
    * The allowlists the node may have enforced, as `sha256:<hex>` digests or
    * the documents themselves. Requires an RTMR[3] pin. See
@@ -189,27 +211,19 @@ export interface C8sClientOptions {
   minTcb?: SnpMinTcb;
   /**
    * DER AMD KDS CRL for the deployment's processor generation, fetched or
-   * stapled by the caller. Supplying it makes endorsement-key revocation part
-   * of every connection's verdict. SNP platforms only. See
-   * `VerifyPolicy.snpCrl`.
+   * stapled by the caller. Required on SNP platforms: every verdict checks
+   * the VEK's chain against it. See `VerifyPolicy.snpCrl`.
    */
   snpCrl?: Uint8Array;
   /**
-   * Require the revocation collateral to be verified for the verdict to pass
-   * (production policy). Requires `snpCrl` or `tdxCollateral`. See
-   * `VerifyPolicy.requireCollateral`.
-   */
-  requireCollateral?: boolean;
-  /**
-   * Intel PCS collateral for the TDX quote, fetched by the caller. Supplying
-   * it makes PCK revocation and the TCB status part of every connection's
-   * verdict (`attestation.tdxTcb`). `platform: "tdx"` only. See
-   * `VerifyPolicy.tdxCollateral`.
+   * Intel PCS collateral for the TDX quote, fetched by the caller. Required
+   * on TDX platforms: every verdict checks PCK revocation and the TCB status
+   * (`attestation.tdxTcb`). See `VerifyPolicy.tdxCollateral`.
    */
   tdxCollateral?: TdxCollateral;
   /**
-   * TDX TCB statuses to accept, default `["UpToDate"]`. Requires
-   * `tdxCollateral`. See `VerifyPolicy.tdxTcbStatuses`.
+   * TDX TCB statuses to accept, default `["UpToDate"]`. See
+   * `VerifyPolicy.tdxTcbStatuses`.
    */
   tdxTcbStatuses?: TdxTcbStatus[];
   /**
@@ -255,6 +269,12 @@ export interface C8sClientOptions {
    * for anyone; only your operator's signature makes the chain your cluster's.
    */
   operatorKeys?: string;
+  /**
+   * The Trust Authority quote's `tdxCollateral` and `tdxTcbStatuses`, when
+   * they differ from the router's, such as on a platform with another FMSPC.
+   * A field left unset is the router's. Requires `taImages`.
+   */
+  taCollateral?: CollateralPolicy;
 }
 
 /** The options taImages derives, refused beside it. */
@@ -266,6 +286,7 @@ const DERIVED = [
   "expectedRtmr3",
   "operatorPublicKeyPem",
   "rtmrs",
+  "rtmr3Binding",
   "pinPolicies",
   "routeDigests",
   "routeOperatorKeys",
@@ -322,6 +343,7 @@ export class C8sClient {
   private readonly taImages?: ImagePin[];
   private readonly published: PublishedCache = {};
   private readonly operatorKeys: string = "";
+  private readonly taCollateral?: CollateralPolicy;
   private floor?: RouteFloor;
 
   constructor(opts: C8sClientOptions) {
@@ -347,6 +369,19 @@ export class C8sClient {
       this.operatorKeys = opts.operatorKeys;
     } else if (opts.operatorKeys !== undefined) {
       fail("invalid_request", "operatorKeys requires taImages");
+    }
+    if (opts.taCollateral !== undefined) {
+      if (this.taImages === undefined) fail("invalid_request", "taCollateral requires taImages");
+      if (opts.taCollateral === null || typeof opts.taCollateral !== "object") {
+        fail("invalid_request", "taCollateral must be an object");
+      }
+      const { tdxCollateral, tdxTcbStatuses } = opts.taCollateral;
+      validateCollateral(false, true, "tdx", undefined, tdxCollateral);
+      validateTdxTcbPolicy(true, "tdx", tdxTcbStatuses);
+      this.taCollateral = {
+        tdxCollateral: tdxCollateral ?? opts.tdxCollateral,
+        tdxTcbStatuses: tdxTcbStatuses ?? opts.tdxTcbStatuses,
+      };
     }
     // At least one anchor: a pinned mesh CA (specific-cluster), pinned
     // canonical allowlist bytes enforced against the workload stamp
@@ -403,13 +438,14 @@ export class C8sClient {
       expectedRtmr3: opts.expectedRtmr3,
       operatorPublicKeyPem: opts.operatorPublicKeyPem,
       rtmrs: opts.rtmrs,
+      rtmr3Binding: opts.rtmr3Binding,
+      hostDataBinding: opts.hostDataBinding,
       pinPolicies: opts.pinPolicies,
       initDataHash: opts.initDataHash,
       sandboxId: opts.sandboxId,
       tdxImage: opts.tdxImage,
       minTcb: opts.minTcb,
       snpCrl: opts.snpCrl,
-      requireCollateral: opts.requireCollateral,
       tdxCollateral: opts.tdxCollateral,
       tdxTcbStatuses: opts.tdxTcbStatuses,
       routeDigests: opts.routeDigests,
@@ -560,7 +596,7 @@ export class C8sClient {
               this._url(this.prefix),
               taImages,
               this.operatorKeys,
-              this.policy,
+              this.taCollateral ?? this.policy,
               this.published,
             )),
           };

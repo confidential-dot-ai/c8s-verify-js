@@ -4,12 +4,27 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
-import { verifyAzTdx } from "../src/wasm-loader.js";
-import { verifyAttestation, verifyEvidence } from "../src/verify.js";
+import {
+  verifyAttestation,
+  verifyEvidence as verifyEvidenceAnyTime,
+  type VerifyEvidenceOptions,
+} from "../src/verify.js";
 import { generateNonce } from "../src/nonce.js";
 import { buildBundle } from "./helpers.js";
 import { C8sVerifyError } from "../src/errors.js";
 import type { Evidence, AzTdxEvidence } from "../src/hcl.js";
+import { OCT_2026, pinClock, tdxCollateral, wasmVerify } from "./collateral.js";
+
+pinClock(OCT_2026);
+// Intel grades the fixture's TDX module OutOfDate, so every check accepts it.
+const COLLATERAL = {
+  tdxCollateral: tdxCollateral("00806f050000"),
+  tdxTcbStatuses: ["UpToDate" as const, "OutOfDate" as const],
+};
+
+function verifyEvidence(evidence: Evidence, opts: VerifyEvidenceOptions) {
+  return verifyEvidenceAnyTime(evidence, { ...COLLATERAL, ...opts });
+}
 
 // Run from source via tsx; fixtures live alongside this file in test/fixtures.
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
@@ -27,34 +42,35 @@ async function tdxEvidence(): Promise<Evidence> {
 const TDX_MRTD =
   "024a32b070383331181619fa387cb4d55d1e38879f989933055ccad5bc2db795d1737b66205949d15469dc8c1ba7ab7b";
 
-// --- First-class az-tdx: full verification including the vTPM quote ---
+// --- The WASM verifier on az-tdx: full verification including the vTPM quote ---
 //
-// verify_az_tdx (exposed as verifyAzTdx / platform:"az-tdx") verifies the
-// HCL-wrapped TD report AND the vTPM quote — the TPM signature against the AK in
-// the HCL runtime data, the AK->TEE binding, the TD quote's ECDSA signature and
-// DCAP chain to the pinned Intel SGX Root CA, the TD debug policy, and the
-// freshness anchor in the quote's extraData. This graduates az-tdx from
-// "reserved" (PROTOCOL.md) to "supported".
+// It verifies the HCL-wrapped TD report AND the vTPM quote — the TPM
+// signature against the AK in the HCL runtime data, the AK->TEE binding, the
+// TD quote's ECDSA signature, DCAP chain and Intel collateral, the TD debug
+// policy, and the freshness anchor in the quote's extraData.
 
-test("verify_az_tdx verifies the TD quote + vTPM quote of a recorded az-tdx bundle", async () => {
-  const out = JSON.parse(await verifyAzTdx(JSON.stringify(await tdxEvidence())));
+const wasmParams = { accepted_tcb_statuses: COLLATERAL.tdxTcbStatuses };
+
+test("the WASM verifier verifies the TD quote + vTPM quote of a recorded az-tdx bundle", async () => {
+  const out = await wasmVerify("az-tdx", await tdxEvidence(), wasmParams, COLLATERAL);
   assert.equal(out.platform, "az-tdx");
-  assert.equal(out.signature_valid, true, "TD quote signature + DCAP chain must verify");
+  assert.equal(out.passed, true, "TD quote signature + DCAP chain + collateral must verify");
   assert.equal(out.report_data_match, null, "no expected anchor → freshness not enforced, null");
-  // collateral_verified is false: the WASM path has no async provider for the
-  // Intel PCS collateral (PCK CRL, TCB status, TD-QE identity) — same trade-off
-  // verify_az_snp documents.
-  assert.equal(out.collateral_verified, false);
+  assert.equal(out.tcb_status?.tcb_status, "OutOfDate");
   assert.equal(out.claims.launch_digest, TDX_MRTD, "MRTD surfaces as claims.launch_digest");
 });
 
-test("verify_az_tdx fails closed (throws) on a freshness mismatch", async () => {
-  // Like verify_az_snp, the anchor is bound in the verifier core, which fails
-  // closed on a mismatch rather than returning a non-throwing bool. The JS policy
-  // layer catches this and surfaces the report_data_mismatch code (below).
+test("the WASM verifier fails closed (throws) on an az-tdx freshness mismatch", async () => {
   await assert.rejects(
-    verifyAzTdx(JSON.stringify(await tdxEvidence()), new Uint8Array(48)),
-    /report_data mismatch|TPM nonce/i,
+    wasmVerify(
+      "az-tdx",
+      await tdxEvidence(),
+      { ...wasmParams, report_data: Buffer.alloc(48).toString("base64") },
+      COLLATERAL,
+    ),
+    (e: unknown) =>
+      (e as { kind?: unknown }).kind === "policy_rejected" &&
+      (e as { failures: string[] }).failures.includes("report_data_match"),
   );
 });
 
@@ -241,6 +257,7 @@ test("verifyAttestation(platform:az-tdx) denies an initDataHash PCR[8] does not 
   });
   const zero = "00".repeat(48);
   const policy = {
+    ...COLLATERAL,
     platform: "az-tdx",
     tdxImage: { mrtd: TDX_MRTD, rtmr1: zero, rtmr2: zero },
     requireFreshness: false,

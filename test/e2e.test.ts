@@ -4,9 +4,19 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
-import { C8sClient } from "../src/index.js";
+import { C8sClient as Client, type C8sClientOptions } from "../src/index.js";
 import { DEMO_MEASUREMENTS, DEMO_REQUIRE_FRESHNESS, DEMO_ROUTE_DIGEST } from "../demo/config.js";
 import { loadFixtures } from "./helpers.js";
+import { fixtureCollateral, OCT_2026, pinClock } from "./collateral.js";
+
+/** C8sClient with the recorded collateral of its fixture. */
+class C8sClient extends Client {
+  constructor(o: C8sClientOptions) {
+    super({ ...fixtureCollateral(o.platform), ...o });
+  }
+}
+
+pinClock(OCT_2026);
 
 // Run from source via tsx; the repo root is one directory up (test/ -> root),
 // and the mock LB server is a TypeScript source run through the tsx loader.
