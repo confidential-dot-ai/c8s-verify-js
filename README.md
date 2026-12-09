@@ -384,6 +384,7 @@ const client = new C8sClient({
   baseUrl: "https://lb.example.com",
   taImages: taImagesJson, // a TDX measurements document naming the Trust Authority images
   operatorKeys: operatorKeysPem, // required: the keys your operator signs the chain with
+  tdxCollateral, // required: see Revocation collateral
 });
 const session = await client.connect();
 ```
@@ -440,6 +441,7 @@ const client = new C8sClient({
   tdxImage: parseImageManifest(imageManifestBytes),
   operatorPublicKeyPem, // or expectedRtmr3: the bare seed
   pinPolicies: [allowlistBytes, "sha256:<64 lowercase hex>"],
+  tdxCollateral, // required: see Revocation collateral
 });
 const session = await client.connect();
 ```
@@ -501,6 +503,7 @@ const client = new C8sClient({
   measurements: ["<expected hex launch digest>"],
   allowlist,                       // deployment-class anchor + policy pin
   workloadName: "sglang-kimi-k3",  // optional: exactly this entry
+  snpCrl,                          // required: see Revocation collateral
 });
 const session = await client.connect();
 console.log(session.attestation.trustClass);     // "deployment-class"

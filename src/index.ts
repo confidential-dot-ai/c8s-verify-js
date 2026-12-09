@@ -5,7 +5,7 @@
 // terminates inside the LB's enclave — so a malicious TLS-terminating proxy in
 // front of the LB cannot read or forge application traffic.
 //
-//   const client = new C8sClient({ baseUrl, measurements: [...], meshCaPem });
+//   const client = new C8sClient({ baseUrl, measurements: [...], meshCaPem, snpCrl });
 //   const session = await client.connect();
 //   console.log(session.attestation.measurement);
 //   const res = await session.fetch("/v1/chat", { method: "POST", body: "..." });
