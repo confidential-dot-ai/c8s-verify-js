@@ -1479,11 +1479,12 @@ test("verifyAttestation pins the mesh leaf's sandbox ID under a pinned mesh CA",
   await assert.rejects(
     () =>
       verifyAttestation(plain.bundle, nonce, {
-        ...policy(plain.meshCaPem, { sandboxId: "pod-1" }),
+        ...policy(plain.meshCaPem, { sandboxId: "pod-1", requireFreshness: true }),
         meshCaPem: undefined,
         allowlist,
       }),
-    isCode("invalid_request"),
+    (e: unknown) =>
+      isCode("invalid_request")(e) && (e as Error).message.includes("sandboxId requires meshCaPem"),
   );
 });
 

@@ -313,7 +313,7 @@ export interface VerifyPolicy {
   /**
    * TDX TCB statuses the verdict accepts; any other fails with `tcb_denied`.
    * Default `["UpToDate"]`: list any other status to accept it. `Revoked`
-   * is never accepted. TDX platforms only.
+   * and `NoMatchingLevel` are never accepted. TDX platforms only.
    */
   tdxTcbStatuses?: TdxTcbStatus[];
 }

@@ -38,7 +38,7 @@ export type C8sErrorCode =
   // rules broken.
   | "collateral_denied"
   // The verifier needs collateral the caller did not supply (snpCrl,
-  // tdxCollateral); details.missing lists the vendor URLs.
+  // snpVlekCrl, tdxCollateral); details.missing lists the vendor URLs.
   | "collateral_required"
   | "invalid_cert"
   | "cert_chain"
