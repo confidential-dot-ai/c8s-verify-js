@@ -587,6 +587,12 @@ test("verifyEvidence takes a generation pin on bare SNP only", async () => {
     () => verifyEvidence(snpEvidence, { platform: "az-snp", generation: "genoa" }),
     (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
   );
+  const pinned = { measurements: DEMO_MEASUREMENTS };
+  assert.equal((await verifyEvidence(snpEvidence, { ...pinned, generation: "genoa" })).ok, true);
+  await assert.rejects(
+    () => verifyEvidence(snpEvidence, { ...pinned, generation: "milan" }),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "verification_failed",
+  );
 });
 
 test("verifyEvidence rejects missing options with a typed error", async () => {
@@ -1150,13 +1156,49 @@ test("the declared generation is accepted when it matches the pin, and refused w
   );
 });
 
-// The verifier picks the VCEK chain from the report, so a rewritten field
-// selects nothing: unpinned it is ignored, pinned it is the pin that decides.
-test("a swapped declared generation is ignored without a pin", async () => {
+// The verifier picks the VEK chain from the report, so the declared value
+// must name the chain it used: a rewritten or absent field fails even with no
+// pin, as it did when the field selected the chain.
+test("a swapped or absent declared generation fails even with no pin", async () => {
   const nonce = generateNonce();
   const { bundle, meshCaPem } = await buildBundle(nonce);
-  bundle.generation = "milan";
-  assert.equal((await verifyAttestation(bundle, nonce, policy(meshCaPem))).ok, true);
+  for (const generation of ["milan", "turin", "", undefined, 42]) {
+    await assert.rejects(
+      () =>
+        verifyAttestation(
+          { ...bundle, generation: generation as string },
+          nonce,
+          policy(meshCaPem),
+        ),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "verification_failed",
+      String(generation),
+    );
+  }
+  const r = await verifyAttestation({ ...bundle, generation: "Genoa" }, nonce, policy(meshCaPem));
+  assert.equal(r.ok, true);
+});
+
+// A VLEK chain of the declared generation is that generation's chain.
+test("the declared generation accepts its VLEK chain", async () => {
+  const nonce = generateNonce();
+  const { bundle, meshCaPem } = await buildBundle(nonce);
+  const listing = (names: string[]): Verifiers => ({
+    collateralNeeded,
+    async verify(envelope, policies, collateral) {
+      const out = JSON.parse(await verifyEnvelopeWasm(envelope, policies, collateral));
+      out.collateral = names.map((name) => ({ name, current: true }));
+      return JSON.stringify(out);
+    },
+  });
+  for (const pin of [undefined, "genoa"]) {
+    const p = policy(meshCaPem, pin === undefined ? {} : { generation: pin });
+    const r = await verifyAttestationWith(listing(["amd-crl genoa vlek"]), bundle, nonce, p);
+    assert.equal(r.ok, true);
+    await assert.rejects(
+      () => verifyAttestationWith(listing(["amd-crl milan vlek"]), bundle, nonce, p),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "verification_failed",
+    );
+  }
 });
 
 // Same rule as the register pins: a pin the verifier could not enforce is

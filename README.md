@@ -125,9 +125,10 @@ runtime-register equivalent by design, so `tdxImage` is TDX-family-only (see
 above) and rejected on the SNP platforms.
 
 On SEV-SNP the response also declares its own processor `generation`. The
-verifier ignores it: it picks the VCEK/ASK/ARK chain from the report itself.
-Pin `generation: "milan" | "genoa" | "turin"` to require that chain, and the
-declared value, to be the one you expect. `platform: "snp"` only — az-snp and
+verifier picks the VCEK/ASK/ARK chain from the report itself, and the
+declared value must name that chain: a wrong or missing one fails with
+`verification_failed`. Pin `generation: "milan" | "genoa" | "turin"` to
+require that chain, and the declared value, to be the one you expect. `platform: "snp"` only — az-snp and
 TDX have no declared generation, so a pin elsewhere is rejected rather than
 dropped.
 

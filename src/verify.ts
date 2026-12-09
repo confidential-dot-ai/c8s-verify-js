@@ -311,8 +311,9 @@ export interface AttestationBundle {
   platform: string;
   /**
    * SNP processor generation the responder declares. Not used to verify: the
-   * verifier picks the VEK chain from the report. Read only against a
-   * {@link VerifyPolicy.generation} pin.
+   * verifier picks the VEK chain from the report. On `platform: "snp"` it must
+   * name that chain (case-insensitive) and equal a
+   * {@link VerifyPolicy.generation} pin exactly.
    */
   generation: string;
   nonce: string;
@@ -644,7 +645,7 @@ interface HardwareRequest extends CollateralOptions {
   /** RTMR pins (hex) compared exactly. */
   rtmrs: { 1?: string; 2?: string; 3?: string };
   tcbStatuses?: readonly TdxTcbStatus[];
-  /** The SEV-SNP generation the VEK chain must be AMD's for. */
+  /** The SEV-SNP generation, declared or pinned, the VEK chain must be AMD's for. */
   generation?: string;
   rtmr3Pin?: ResolvedBinding;
   hostDataPin?: ResolvedBinding;
@@ -714,12 +715,18 @@ async function verifyHardware(
   const outdated = outdatedCollateral(result);
   if (outdated.length > 0) rejectWith(outdated, result, req);
   if (req.generation !== undefined) {
+    // VCEK and VLEK chains of one generation share its ARK.
     const crl = `amd-crl ${req.generation.toLowerCase()}`;
-    if (!result.collateral?.some((c) => c.name === crl)) {
+    if (!result.collateral?.some((c) => c.name === crl || c.name === `${crl} vlek`)) {
       fail(
         "verification_failed",
-        `the verifier did not check the VEK against AMD's ${req.generation} chain, the pinned generation`,
-        { details: { pinned: req.generation, collateral: result.collateral?.map((c) => c.name) } },
+        `the verifier did not check the VEK against AMD's ${req.generation} chain, the declared or pinned generation`,
+        {
+          details: {
+            generation: req.generation,
+            collateral: result.collateral?.map((c) => c.name),
+          },
+        },
       );
     }
   }
@@ -1633,8 +1640,9 @@ export async function verifyAttestationWith(
   const keyExchange = decodeKeyExchange(bundle, nonce, expectedXwingEk);
   const identity = await prepareIdentity(bundle, keyExchange, nonce, policy, warnings);
   // `generation` is the one responder-supplied field that reaches a verdict.
-  // It is safe unpinned: the verifier picks the VEK chain from the report
-  // itself. A pin makes a disagreement a stated policy decision.
+  // The verifier picks the VEK chain from the report itself; the declared
+  // generation must name that chain, and a pin makes a disagreement a stated
+  // policy decision.
   if (policy.generation !== undefined && bundle.generation !== policy.generation) {
     fail(
       "verification_failed",
@@ -1647,9 +1655,13 @@ export async function verifyAttestationWith(
   const measured = rtmr3 === undefined ? [] : validateMeasuredPolicies(bundle.measured_policies);
   // With an image tuple its MRTD is the only accepted launch digest.
   const accepted = acceptedMeasurements(policy.measurements, policy.tdxImage);
+  if (wantPlatform === "snp" && !(typeof bundle.generation === "string" && bundle.generation)) {
+    fail("verification_failed", "attestation bundle declares no SNP generation");
+  }
   const result = await verifyHardware(verifiers, {
     ...policy,
     platform: wantPlatform,
+    generation: wantPlatform === "snp" ? bundle.generation : undefined,
     evidence: bundle.evidence,
     reportData: requireFreshness ? identity.transcript : undefined,
     initData: pins.initDataHash,

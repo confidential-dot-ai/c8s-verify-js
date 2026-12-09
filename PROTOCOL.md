@@ -157,7 +157,7 @@ The [historical test captures](test/fixtures/c8s-verify-v1/) use the older
 {
   "version": "c8s/attest-pq/v1",
   "platform": "snp",            // "snp" | "az-snp" | "az-tdx" | "tdx"
-  "generation": "genoa",        // declared AMD gen (milan|genoa|turin), read only against a pin; empty for the other platforms
+  "generation": "genoa",        // declared AMD gen (milan|genoa|turin), must name the VEK chain the verifier used; empty for the other platforms
   "nonce": "<echoed b64url>",   // MUST equal the request nonce
   "evidence": {                 // attestation-rs SnpEvidence shape (std base64 fields)
     "attestation_report": "<base64 of the 1184-byte SNP report>",
