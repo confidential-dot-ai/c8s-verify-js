@@ -115,14 +115,17 @@ export function hclEvidenceToSnp(evidence: AzSnpEvidence): SnpEvidence {
   };
 }
 
-/** The version (u32 LE at offset 0) of the SNP report in bare or az-snp evidence. */
+/**
+ * The version (u32 LE at offset 0) of the SNP report in evidence the verifier
+ * accepted, bare or az-snp. It reads the HCL report at its fixed offset and
+ * adds no header check the verifier did not make.
+ */
 export function snpReportVersion(evidence: Evidence): number {
   const hcl = (evidence as AzSnpEvidence).hcl_report;
-  const report = hcl
-    ? snpReportFromHcl(decodeB64(hcl))
-    : decodeB64((evidence as SnpEvidence).attestation_report);
-  if (report.length < 4) fail("verification_failed", "SNP report too short");
-  return new DataView(report.buffer, report.byteOffset, 4).getUint32(0, true);
+  const bytes = hcl ? decodeB64(hcl) : decodeB64((evidence as SnpEvidence).attestation_report);
+  const at = hcl ? HCL_HEADER_SIZE : 0;
+  if (bytes.length < at + 4) fail("verification_failed", "SNP report too short");
+  return new DataView(bytes.buffer, bytes.byteOffset + at, 4).getUint32(0, true);
 }
 
 /**

@@ -967,6 +967,15 @@ test("reportVersion is the verified SNP report's version, and 0 on TDX", async (
   const want = Buffer.from(azSnp.hcl_report, "base64url").readUInt32LE(32);
   const az = await verifyEvidence(azSnp, { platform: "az-snp" });
   assert.equal(az.reportVersion, want);
+  // The HCL header's request type is unauthenticated, and the az-snp verifier
+  // does not read it; reading the version must not either.
+  const hcl = Buffer.from(azSnp.hcl_report, "base64url");
+  hcl.writeUInt32LE(3, 12);
+  const odd = await verifyEvidence(
+    { ...azSnp, hcl_report: hcl.toString("base64url") },
+    { platform: "az-snp" },
+  );
+  assert.equal(odd.reportVersion, want);
 
   const tdx = await verifyEvidence(await tdxEvidence(), { platform: "tdx", tdxImage: TDX_IMAGE });
   assert.equal(tdx.reportVersion, 0);
