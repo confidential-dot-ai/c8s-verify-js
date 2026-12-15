@@ -449,7 +449,29 @@ const verdict = await client.attestLB(observedLeafSha256); // optional: the leaf
 ```
 
 The verdict is a statement about a leaf hash, not about one connection or
-session, so it can be cached and shared between processes. Without
+session, so it can be cached and shared between processes. A client whose
+transport does not expose the certificate (Workers `fetch()`) can still run
+`attestLB` in the background and send the two `X-C8s-Expect-*` headers on
+plain HTTPS: that verifies the endpoint, and each request fails closed when
+the router's route manifest or allowlist changes since the verdict, but it
+does not bind the TLS connection to the attested leaf.
+
+On Cloudflare Workers, import the WASM verifier as a module and pass it to
+`initVerifier` once; runtime compilation and module-relative URLs are not
+available there. `fetch` needs no injection, and the Worker fetches the Intel
+PCS collateral itself:
+
+```js
+import wasm from "c8s-verify/src/wasm/attestation_wasm_bg.wasm";
+import { C8sClient, initVerifier } from "c8s-verify";
+await initVerifier(wasm);
+const verdict = await new C8sClient({
+  baseUrl: "https://lb.example.com",
+  taImages: taImagesJson,
+  operatorKeys: operatorKeysPem,
+  tdxCollateral,
+}).attestLB();
+``` Without
 `observedLeafSha256` the verdict binds the leaf the response names; that is
 safe because the evidence commits it, and a connection presenting any other
 leaf must be refused. Only front-door modes `ta` and `acme` are accepted:
