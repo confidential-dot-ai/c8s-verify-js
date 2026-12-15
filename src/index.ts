@@ -589,7 +589,6 @@ export class C8sClient {
       attestation.keyAgreementContext,
       attestation.keyExchange.sessionId,
     );
-    if (routes !== undefined) this.raiseRouteFloor(routes);
 
     return new Session({
       baseUrl: this.baseUrl,
@@ -617,7 +616,7 @@ export class C8sClient {
    *   must then name exactly that leaf.
    */
   async attestLB(observedServingLeafSha256?: Uint8Array): Promise<LBAttestationResult> {
-    const { attestation, routes } = await this.attest(
+    const { attestation } = await this.attest(
       (nonce) => this.fetchAttestLB(nonce),
       (bundle, nonce, policy) =>
         verifyAttestLBWith(verifiersOf(this), bundle, nonce, policy, {
@@ -625,7 +624,6 @@ export class C8sClient {
           live: true,
         }),
     );
-    if (routes !== undefined) this.raiseRouteFloor(routes);
     return attestation;
   }
 
@@ -658,7 +656,9 @@ export class C8sClient {
     }
   }
 
-  private async attestOnce<R extends Pick<AttestationResult, "routeDigest" | "verdict" | "notProven">>(
+  private async attestOnce<
+    R extends Pick<AttestationResult, "routeDigest" | "verdict" | "notProven">,
+  >(
     fetchBundle: (nonce: Uint8Array) => Promise<AttestationBundle>,
     verify: (bundle: AttestationBundle, nonce: Uint8Array, policy: VerifyPolicy) => Promise<R>,
   ): Promise<{ attestation: R; routes?: PublishedRoutes; bundle: AttestationBundle }> {
@@ -710,6 +710,7 @@ export class C8sClient {
         routePolicy: "operator-signed",
         routeRevision: routes.revision,
       };
+      this.raiseRouteFloor(routes);
     }
     return { attestation, routes, bundle };
   }

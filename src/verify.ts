@@ -1723,8 +1723,10 @@ export async function verifyAttestationWith(
 }
 
 /** An attest-lb verdict: everything an attest-pq one carries except the key exchange. */
-export interface LBAttestationResult
-  extends Omit<AttestationResult, "keyAgreementContext" | "keyExchange"> {
+export interface LBAttestationResult extends Omit<
+  AttestationResult,
+  "keyAgreementContext" | "keyExchange"
+> {
   /**
    * Lowercase hex SHA-256 of the serving TLS leaf the evidence binds. The
    * verdict speaks only for TLS connections that present exactly this leaf:

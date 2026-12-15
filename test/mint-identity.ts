@@ -103,7 +103,9 @@ export async function mintLBIdentityProof(
     algorithm: IDENTITY_PROOF_ALGORITHM,
     leaf_sha256: await certificateHashBase64Url(leafDer),
     mesh_ca_sha256: await certificateHashBase64Url(caDer),
-    signature: bytesToBase64Url(sign("sha384", transcript, { key: leafKeyPem, dsaEncoding: "der" })),
+    signature: bytesToBase64Url(
+      sign("sha384", transcript, { key: leafKeyPem, dsaEncoding: "der" }),
+    ),
   };
   return {
     transcript,
