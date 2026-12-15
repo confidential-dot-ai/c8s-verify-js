@@ -15,11 +15,18 @@ import { SESSION_ID_BYTES } from "./channel.js";
 /**
  * Binding identifier of the `attest-pq` response bundle. Each endpoint's
  * response carries its own identifier and a client requires the one selected
- * by its endpoint — `c8s/attest-lb/v1` (a native-client sibling protocol this
- * browser library cannot implement) and the retired `c8s-verify/v1` bundle
- * are rejected even when their evidence is otherwise valid.
+ * by its endpoint — an `c8s/attest-lb/v1` bundle is accepted only by the
+ * attest-lb verifier, and the retired `c8s-verify/v1` bundle is rejected even
+ * when its evidence is otherwise valid.
  */
 export const BINDING_ATTEST_PQ = "c8s/attest-pq/v1";
+/**
+ * Binding identifier of the `attest-lb` response bundle, which is also the
+ * domain tag of its transcript (c8s pkg/overenc `LBTranscriptHash`).
+ */
+export const BINDING_ATTEST_LB = "c8s/attest-lb/v1";
+/** SHA-256 length of the serving leaf an attest-lb transcript commits. */
+export const SERVING_LEAF_SHA256_BYTES = 32;
 /**
  * Identity-transcript domain tag, shared with c8s pkg/overenc. Deliberately
  * NOT the bundle binding id above: the domain tag (and the HKDF info labels
@@ -115,6 +122,57 @@ export async function identityTranscriptHash(
     lengthPrefixed(xwingCt),
     lengthPrefixed(sessionId),
     lengthPrefixed(nonce),
+    lengthPrefixed(routeDigest),
+  );
+  return new Uint8Array(await subtle().digest("SHA-384", encoded));
+}
+
+/**
+ * Compute the attest-lb report_data transcript shared with
+ * c8s/pkg/overenc `LBTranscriptHash`. It commits the front-door mode, the
+ * nonce, the serving TLS leaf the router presents (by its SHA-256, which is
+ * all the transcript uses), the exact mesh leaf, the issuing mesh CA, and the
+ * route digest. No key exchange: the client rides ordinary TLS to that leaf.
+ */
+export async function lbTranscriptHash(
+  frontDoorMode: string,
+  nonce: Uint8Array,
+  servingLeafSha256: Uint8Array,
+  leafDer: Uint8Array,
+  caDer: Uint8Array,
+  routeDigest: Uint8Array,
+): Promise<Uint8Array> {
+  if (frontDoorMode === "") {
+    fail("identity_binding", "attest-lb transcript requires a front-door mode");
+  }
+  if (nonce.length !== NONCE_BYTES) {
+    fail(
+      "identity_binding",
+      `attest-lb transcript nonce must be ${NONCE_BYTES} bytes, got ${nonce.length}`,
+    );
+  }
+  if (servingLeafSha256.length !== SERVING_LEAF_SHA256_BYTES) {
+    fail(
+      "identity_binding",
+      `attest-lb serving leaf hash must be ${SERVING_LEAF_SHA256_BYTES} bytes, got ${servingLeafSha256.length}`,
+    );
+  }
+  if (leafDer.length === 0 || caDer.length === 0) {
+    fail("identity_binding", "attest-lb transcript requires leaf and CA certificates");
+  }
+  if (routeDigest.length !== ROUTE_DIGEST_BYTES) {
+    fail(
+      "identity_binding",
+      `attest-lb transcript route digest must be ${ROUTE_DIGEST_BYTES} bytes, got ${routeDigest.length}`,
+    );
+  }
+  const encoded = concatBytes(
+    lengthPrefixed(utf8ToBytes(BINDING_ATTEST_LB)),
+    lengthPrefixed(utf8ToBytes(frontDoorMode)),
+    lengthPrefixed(nonce),
+    lengthPrefixed(servingLeafSha256),
+    lengthPrefixed(await sha256(leafDer)),
+    lengthPrefixed(await sha256(caDer)),
     lengthPrefixed(routeDigest),
   );
   return new Uint8Array(await subtle().digest("SHA-384", encoded));

@@ -19,8 +19,10 @@ import {
   validateRouteDigests,
   verifiersOf,
   verifyAttestationWith,
+  verifyAttestLBWith,
   type AttestationBundle,
   type AttestationResult,
+  type LBAttestationResult,
   type SnpMinTcb,
   type VerifyPolicy,
 } from "./verify.js";
@@ -59,13 +61,15 @@ import {
 
 export { C8sVerifyError } from "./errors.js";
 export type { C8sErrorCode } from "./errors.js";
-export { BINDING_ATTEST_PQ, TRANSCRIPT_DOMAIN_TAG } from "./identity.js";
+export { BINDING_ATTEST_LB, BINDING_ATTEST_PQ, TRANSCRIPT_DOMAIN_TAG } from "./identity.js";
 export type { MeshIdentityProof } from "./identity.js";
-export { requireVerified, verifyAttestation, verifyEvidence } from "./verify.js";
+export { requireVerified, verifyAttestation, verifyAttestLB, verifyEvidence } from "./verify.js";
 export type {
   VerifyPolicy,
   AttestationBundle,
   AttestationResult,
+  AttestLBOptions,
+  LBAttestationResult,
   EvidenceResult,
   VerifyEvidenceOptions,
   CertInfo,
@@ -572,17 +576,92 @@ export class C8sClient {
    * derive the over-encrypted channel. The session is live on return.
    */
   async connect(): Promise<Session> {
+    const keyPair = await generateXWingKeyPair();
+    const { attestation, routes, bundle } = await this.attest(
+      (nonce) => this.fetchAttestation(nonce, keyPair),
+      (bundle, nonce, policy) =>
+        verifyAttestationWith(verifiersOf(this), bundle, nonce, policy, keyPair.ek),
+    );
+    const sharedSecret = await xwingDecapsulate(keyPair, attestation.keyExchange.xwingCt);
+    const channel = await deriveChannel(
+      "client",
+      sharedSecret,
+      attestation.keyAgreementContext,
+      attestation.keyExchange.sessionId,
+    );
+    if (routes !== undefined) this.raiseRouteFloor(routes);
+
+    return new Session({
+      baseUrl: this.baseUrl,
+      prefix: this.prefix,
+      fetch: this.fetch,
+      channel,
+      sessionId: bundle.session_id!,
+      attestation,
+      routes,
+    });
+  }
+
+  /**
+   * Attest the router's serving TLS leaf (attest-lb) under the same policy as
+   * {@link connect}. Nothing is encrypted by this library afterwards: the
+   * verdict's `servingLeafSha256` is what the caller pins on its own TLS
+   * connections, which therefore needs a transport that exposes the server
+   * certificate (not browser or Workers `fetch()`). The verdict may be cached
+   * and shared; send its route digest (and the workload stamp's allowlist
+   * digest) as `X-C8s-Expect-Route` / `X-C8s-Expect-Allowlist` so the router
+   * refuses requests once it no longer matches.
+   *
+   * @param observedServingLeafSha256 the SHA-256 of the leaf the caller saw
+   *   when it fetched the bundle, when its transport exposes it; the bundle
+   *   must then name exactly that leaf.
+   */
+  async attestLB(observedServingLeafSha256?: Uint8Array): Promise<LBAttestationResult> {
+    const { attestation, routes } = await this.attest(
+      (nonce) => this.fetchAttestLB(nonce),
+      (bundle, nonce, policy) =>
+        verifyAttestLBWith(verifiersOf(this), bundle, nonce, policy, {
+          observedServingLeafSha256,
+          live: true,
+        }),
+    );
+    if (routes !== undefined) this.raiseRouteFloor(routes);
+    return attestation;
+  }
+
+  /** GET the attest-lb challenge for `nonce` and return the bundle. */
+  async fetchAttestLB(nonce: Uint8Array): Promise<AttestationBundle> {
+    const res = await this.fetch(
+      `${this._url(this.prefix)}/attest-lb?nonce=${bytesToBase64Url(nonce)}`,
+      { headers: { accept: "application/json" }, cache: "no-store" },
+    );
+    if (!res.ok) {
+      fail("verification_failed", `attestation endpoint returned HTTP ${res.status}`);
+    }
+    return (await res.json()) as AttestationBundle;
+  }
+
+  /**
+   * The policy and route steps both handshakes share, retried once when the
+   * handshake and publication agree on a revision below the floor (most
+   * likely a replica that has not caught up).
+   */
+  private async attest<R extends Pick<AttestationResult, "routeDigest" | "verdict" | "notProven">>(
+    fetchBundle: (nonce: Uint8Array) => Promise<AttestationBundle>,
+    verify: (bundle: AttestationBundle, nonce: Uint8Array, policy: VerifyPolicy) => Promise<R>,
+  ): Promise<{ attestation: R; routes?: PublishedRoutes; bundle: AttestationBundle }> {
     try {
-      return await this.connectOnce();
+      return await this.attestOnce(fetchBundle, verify);
     } catch (e) {
-      // A handshake and publication that agree on a revision below the floor
-      // most likely reached a replica that has not caught up: try once more.
       if (!(e instanceof C8sVerifyError) || e.details.reason !== "below_floor") throw e;
-      return this.connectOnce();
+      return this.attestOnce(fetchBundle, verify);
     }
   }
 
-  private async connectOnce(): Promise<Session> {
+  private async attestOnce<R extends Pick<AttestationResult, "routeDigest" | "verdict" | "notProven">>(
+    fetchBundle: (nonce: Uint8Array) => Promise<AttestationBundle>,
+    verify: (bundle: AttestationBundle, nonce: Uint8Array, policy: VerifyPolicy) => Promise<R>,
+  ): Promise<{ attestation: R; routes?: PublishedRoutes; bundle: AttestationBundle }> {
     const routeKeys = await this.routeKeys;
     // Requested before the handshake, as c8s verify does: a manifest the
     // router applies between this request and admission shows up as a
@@ -610,20 +689,17 @@ export class C8sClient {
           };
     const policy = await derivePolicy();
     const nonce = generateNonce();
-    const keyPair = await generateXWingKeyPair();
-    const bundle = await this.fetchAttestation(nonce, keyPair);
-    const verify = (p: VerifyPolicy) =>
-      verifyAttestationWith(verifiersOf(this), bundle, nonce, p, keyPair.ek);
-    let attestation: AttestationResult;
+    const bundle = await fetchBundle(nonce);
+    let attestation: R;
     try {
-      attestation = await verify(policy);
+      attestation = await verify(bundle, nonce, policy);
     } catch (e) {
       // The router may have applied a routes entry after the chain was read:
       // read the new entries and check the same evidence once more.
       if (taImages === undefined || !(e instanceof C8sVerifyError) || e.code !== "route_denied") {
         throw e;
       }
-      attestation = await verify(await derivePolicy());
+      attestation = await verify(bundle, nonce, await derivePolicy());
     }
     if (!this.allowPartial) requireVerified(attestation);
     let routes: PublishedRoutes | undefined;
@@ -635,25 +711,7 @@ export class C8sClient {
         routeRevision: routes.revision,
       };
     }
-
-    const sharedSecret = await xwingDecapsulate(keyPair, attestation.keyExchange.xwingCt);
-    const channel = await deriveChannel(
-      "client",
-      sharedSecret,
-      attestation.keyAgreementContext,
-      attestation.keyExchange.sessionId,
-    );
-    if (routes !== undefined) this.raiseRouteFloor(routes);
-
-    return new Session({
-      baseUrl: this.baseUrl,
-      prefix: this.prefix,
-      fetch: this.fetch,
-      channel,
-      sessionId: bundle.session_id,
-      attestation,
-      routes,
-    });
+    return { attestation, routes, bundle };
   }
 }
 

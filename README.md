@@ -426,6 +426,36 @@ are taken over the bytes as published, which match c8s's canonical digests
 when the bytes are canonical, as `c8s ta` writes them. A browser needs the router's TLS
 certificate to be publicly trusted and CORS on `/.well-known/c8s/`.
 
+## Attesting a TLS connection (attest-lb)
+
+A client that sees the server certificate on its own TLS connection can use
+attest-lb instead of the over-encrypted channel: the router's evidence binds
+its serving TLS leaf, and the client rides ordinary TLS to that leaf. This
+needs a transport that exposes the peer certificate (Node `tls`, a raw-socket
+TLS client); browser and Workers `fetch()` do not expose it.
+
+```js
+const client = new C8sClient({
+  baseUrl: "https://lb.example.com",
+  taImages: taImagesJson,
+  operatorKeys: operatorKeysPem,
+  tdxCollateral,
+});
+const verdict = await client.attestLB(observedLeafSha256); // optional: the leaf you saw
+// Pin verdict.servingLeafSha256 (hex) on every TLS connection you send requests on.
+// Send verdict.routeDigest as X-C8s-Expect-Route, and the workload stamp's
+// verdict.workload.allowlistDigestHex as X-C8s-Expect-Allowlist, so the router
+// refuses requests once the route manifest or its allowlist changes.
+```
+
+The verdict is a statement about a leaf hash, not about one connection or
+session, so it can be cached and shared between processes. Without
+`observedLeafSha256` the verdict binds the leaf the response names; that is
+safe because the evidence commits it, and a connection presenting any other
+leaf must be refused. Only front-door modes `ta` and `acme` are accepted:
+a WebPKI serving key is visible to the host, which could terminate TLS outside
+the TEE with the same leaf.
+
 ## Judging the node's policy history
 
 The replayed history says which allowlist documents the node enforced since
