@@ -157,8 +157,8 @@ dependencies are [`mlkem-wasm`](https://github.com/dchest/mlkem-wasm) for
 ML-KEM-768, [`@noble/hashes`](https://github.com/paulmillr/noble-hashes)
 for the SHA-3 primitives the X-Wing combiner needs,
 [`yaml`](https://eemeli.org/yaml/) to parse the Trust Authority's launch file,
-and [`zod`](https://zod.dev) (`zod/mini`) to check the `routeFloor` and
-`minTcb` options. The exact wire formats are
+and [`zod`](https://zod.dev) (`zod/mini`) to check `routeFloor`, `minTcb`
+and selected attestation response fields. The exact wire formats are
 specified in [`PROTOCOL.md`](./PROTOCOL.md).
 
 ```sh

@@ -653,7 +653,7 @@ export class C8sClient {
    */
   async connect(): Promise<Session> {
     const keyPair = await generateXWingKeyPair()
-    const { attestation, routes, bundle } = await this.attest(
+    const { attestation, routes } = await this.attest(
       (nonce) => this.fetchAttestation(nonce, keyPair),
       (bundle, nonce, policy) =>
         verifyAttestationWith(verifiersOf(this), bundle, nonce, policy, keyPair.ek),
@@ -671,7 +671,7 @@ export class C8sClient {
       prefix: this.prefix,
       fetch: this.fetch,
       channel,
-      sessionId: bundle.session_id!,
+      sessionId: bytesToBase64Url(attestation.keyExchange.sessionId),
       attestation,
       routes,
     })
@@ -726,7 +726,7 @@ export class C8sClient {
   private async attest<R extends Pick<AttestationResult, "routeDigest" | "verdict" | "notProven">>(
     fetchBundle: (nonce: Uint8Array) => Promise<AttestationBundle>,
     verify: (bundle: AttestationBundle, nonce: Uint8Array, policy: VerifyPolicy) => Promise<R>,
-  ): Promise<{ attestation: R; routes?: PublishedRoutes; bundle: AttestationBundle }> {
+  ): Promise<{ attestation: R; routes?: PublishedRoutes }> {
     try {
       return await this.attestOnce(fetchBundle, verify)
     } catch (e) {
@@ -742,7 +742,7 @@ export class C8sClient {
   >(
     fetchBundle: (nonce: Uint8Array) => Promise<AttestationBundle>,
     verify: (bundle: AttestationBundle, nonce: Uint8Array, policy: VerifyPolicy) => Promise<R>,
-  ): Promise<{ attestation: R; routes?: PublishedRoutes; bundle: AttestationBundle }> {
+  ): Promise<{ attestation: R; routes?: PublishedRoutes }> {
     const routeKeys = await this.routeKeys
     // Requested before the handshake, as c8s verify does: a manifest the
     // router applies between this request and admission shows up as a
@@ -795,7 +795,7 @@ export class C8sClient {
       }
       this.raiseRouteFloor(routes)
     }
-    return { attestation, routes, bundle }
+    return { attestation, routes }
   }
 }
 

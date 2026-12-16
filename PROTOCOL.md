@@ -215,7 +215,9 @@ binding recomputation) is platform-independent.
 The `version`, `ta_cert_pem`, `front_door_mode`, `xwing_ek`, `xwing_ct`,
 `session_id`, `route_digest`, and `identity_proof` fields are mandatory. A
 client MUST refuse a `route_digest` that is not exactly 64 lowercase hex
-characters. A live client MUST check that `nonce`
+characters. `verifyAttestation` fails with `key_binding` on a decoded
+`xwing_ek`, `xwing_ct` or `session_id` other than 1216, 1120 or 16 bytes when it
+builds the transcript, before it checks the evidence. A live client MUST check that `nonce`
 and `xwing_ek` exactly echo the values it sent (`xwing_ek` is echoed so a
 saved bundle stays verifiable offline; in that offline mode the result is not
 a freshness proof). The LB re-reads the TEE-held mesh leaf, private key, and
