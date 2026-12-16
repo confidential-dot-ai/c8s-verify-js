@@ -2262,7 +2262,9 @@ test("verifyAttestation ignores a mesh CA pinned after the check started", async
   )
   assert.equal(r.trustClass, "deployment-class")
   assert.equal(r.verdict, "partial")
-  assert.ok(r.notProven?.[0].includes("meshCaPem"), JSON.stringify(r.notProven))
+  assert.ok(r.notProven, "expected notProven reasons")
+  assert.equal(r.notProven.length, 1, JSON.stringify(r.notProven))
+  assert.match(r.notProven[0], /meshCaPem/)
 })
 
 test("verifyAttestation fails a history or leaf policy that is not pinned", async () => {
@@ -2374,7 +2376,9 @@ test("verifyEvidence ignores nonceBound set after the check started", async () =
     opts,
   )
   assert.equal(r.verdict, "partial")
-  assert.ok(r.notProven?.[0].includes("policy history"), JSON.stringify(r.notProven))
+  assert.ok(r.notProven, "expected notProven reasons")
+  assert.equal(r.notProven.length, 1, JSON.stringify(r.notProven))
+  assert.match(r.notProven[0], /current policy history/)
 })
 
 test("an az-tdx policy history stays partial: the vTPM nonce does not date the TD quote", async () => {
@@ -2413,8 +2417,9 @@ test("an az-tdx policy history stays partial: the vTPM nonce does not date the T
   )
   assert.equal(bundled.reportDataMatch, true)
   assert.equal(bundled.verdict, "partial")
-  assert.equal(bundled.notProven?.length, 1)
-  assert.ok(bundled.notProven?.[0].includes("policy history"), JSON.stringify(bundled.notProven))
+  assert.ok(bundled.notProven, "expected notProven reasons")
+  assert.equal(bundled.notProven.length, 1, JSON.stringify(bundled.notProven))
+  assert.match(bundled.notProven[0], /current policy history/)
 
   const direct = await verifyEvidenceWith(verifiers, evidence, {
     platform: "az-tdx",
@@ -2427,8 +2432,9 @@ test("an az-tdx policy history stays partial: the vTPM nonce does not date the T
   })
   assert.equal(direct.reportDataMatch, true)
   assert.equal(direct.verdict, "partial")
-  assert.equal(direct.notProven?.length, 1)
-  assert.ok(direct.notProven?.[0].includes("policy history"), JSON.stringify(direct.notProven))
+  assert.ok(direct.notProven, "expected notProven reasons")
+  assert.equal(direct.notProven.length, 1, JSON.stringify(direct.notProven))
+  assert.match(direct.notProven[0], /current policy history/)
 })
 
 test("an init-data mismatch the verifier reports without throwing fails", async () => {

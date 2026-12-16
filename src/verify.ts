@@ -42,6 +42,7 @@ import {
   resolveWorkload,
 } from "./workload.js"
 import { requireTdxImage, type TdxImage } from "./manifest.js"
+import { snapshotPolicy } from "./policy-snapshot.js"
 import {
   enforceTdxTcb,
   validateTdxTcbPolicy,
@@ -1758,10 +1759,11 @@ async function verifyBundle(
   verify: VerifyHardware,
   bundle: AttestationBundle,
   nonce: Uint8Array,
-  policy: VerifyPolicy,
+  callerPolicy: VerifyPolicy,
   bind: (sentNonce: Uint8Array) => HandshakeBinding,
   live: boolean,
 ): Promise<{ transcript: Uint8Array; verdict: BundleVerdict }> {
+  const policy = snapshotPolicy(callerPolicy)
   const { pins, generation, routeDigests } = validatePolicy(policy)
   const { registers } = pins
   const { rtmr3 } = registers
