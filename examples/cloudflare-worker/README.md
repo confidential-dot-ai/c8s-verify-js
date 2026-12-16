@@ -1,26 +1,54 @@
 # Cloudflare Worker example (`attest-lb` + KV + streaming `fetch`)
 
 Reference Cloudflare Worker that verifies a C8s cluster in the background on a
-1-minute Cron Trigger using `C8sClient.attestLB()`, caches the verdict in
-Cloudflare KV, and gates normal `fetch()` requests (with native SSE streaming)
-on the cached verdict's TTL.
+1-minute Cron Trigger using `createPublishedClient(...).attestLB()`, caches the
+verdict in Cloudflare KV, and gates normal `fetch()` requests (with native SSE
+streaming) on the cached verdict's TTL.
 
 ## Setup
 
-1. Create a Cloudflare KV namespace and put its ID in `cloudflare.config.ts`.
-2. Export your cluster's two public static pins into `pins.ts` (neither file is
-   secret):
-   - `TA_IMAGES_JSON`: your C8s Trust Authority TDX measurements JSON
-   - `OPERATOR_KEYS_PEM`: your C8s operator public key PEM
-3. Update `UPSTREAM_BASE_URL` and `FMSPC` in `cloudflare.config.ts`.
-4. Deploy on a **Cloudflare Workers Paid** plan (`cf deploy` or `wrangler deploy`).
-   The Workers Free plan caps CPU at 10 ms per invocation, whereas a single
-   `attestLB()` cron run uses ~1–2 s of CPU.
+1. Install the Cloudflare CLI (`npm install -g cf`) and create a KV namespace,
+   then put its ID in `cloudflare.config.ts`.
+2. Create `pins.ts` alongside `worker.ts` exporting your cluster's two public
+   static pins (neither is secret):
+   ```ts
+   export const TA_IMAGES_JSON = `...`;    // contents of ta-images.json
+   export const OPERATOR_KEYS_PEM = `...`; // contents of operator-public-key.pem
+   ```
+3. Set `UPSTREAM_BASE_URL`, `FMSPC`, and `PCK_CA` (`"platform"` or
+   `"processor"`, matching your TDX host's PCK issuing CA) in
+   `cloudflare.config.ts`.
+4. Deploy on a **Cloudflare Workers Paid** plan with `cf deploy`. The Workers
+   Free plan caps CPU at 10 ms per invocation, whereas a single `attestLB()`
+   cron run uses ~1–2 s of CPU.
+
+*(Note: `examples/` is excluded from the root repo's `tsc`/`eslint` and is
+compiled by the Worker's own toolchain during `cf deploy`.)*
+
+## Collateral notes
+
+`createPublishedClient` defaults to TDX and reuses `tdxCollateral` for both the
+router and the Trust Authority. If your Trust Authority runs on a different
+FMSPC than your router, pass `taCollateral: { tdxCollateral: taTdxCollateral }`
+alongside `tdxCollateral`; supplying collateral for the wrong FMSPC fails with
+`collateral_required`.
+
+## Verifying the deployment
+
+- Before the first cron tick, requests return `503 {"error":"verdict_missing"}`.
+- After the cron succeeds, KV key `c8s:verdict` holds
+  `{verdict: "verified", trust_class: "specific-cluster", serving_leaf_sha256, at}`
+  and requests stream through with `200`.
+- A failed cron leaves the previous KV verdict intact until
+  `VERDICT_TTL_SECONDS` expires, so `VERDICT_TTL_SECONDS` bounds maximum
+  staleness across cron failures.
 
 ## Security scope
 
-Workers `fetch()` does not expose the peer TLS certificate, so this pattern
-verifies the endpoint continuously via `attestLB()` and relies on Web PKI for
-the HTTPS leg rather than pinning `verdict.servingLeafSha256` on each
-connection. Callers that need a cryptographically bound channel over `fetch()`
-should use `attest-pq` (`connect()`).
+The cached verdict proves the endpoint's TDX evidence at proof time and
+`VERDICT_TTL_SECONDS` bounds staleness, but Workers `fetch()` cannot inspect
+the peer TLS certificate to pin `verdict.serving_leaf_sha256`. Forwarded
+application traffic therefore relies on Web PKI for the HTTPS leg and is not
+fail-closed against a TLS-terminating MITM. Callers that need a
+cryptographically bound channel over `fetch()` should use `attest-pq`
+(`connect()`).

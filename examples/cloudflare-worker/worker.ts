@@ -1,5 +1,5 @@
 import wasm from "c8s-verify/wasm/attestation_wasm_bg.wasm";
-import { C8sClient, initVerifier, type TdxCollateral } from "c8s-verify";
+import { createPublishedClient, initVerifier, type TdxCollateral } from "c8s-verify";
 import { OPERATOR_KEYS_PEM, TA_IMAGES_JSON } from "./pins";
 
 export interface Env {
@@ -7,6 +7,7 @@ export interface Env {
   UPSTREAM_BASE_URL: string;   // e.g. "https://api.confidential.ai"
   VERDICT_TTL_SECONDS: string; // e.g. "300"
   FMSPC: string;               // e.g. "70a06d070000"
+  PCK_CA?: string;             // "platform" or "processor" (default "platform")
 }
 
 interface CachedVerdict {
@@ -23,11 +24,12 @@ function ensureWasm(): Promise<void> {
   return (wasmReady ??= initVerifier(wasm));
 }
 
-async function fetchIntelTdxCollateral(fmspc: string): Promise<TdxCollateral> {
+async function fetchIntelTdxCollateral(fmspc: string, pckCa: string): Promise<TdxCollateral> {
+  const ca = pckCa === "processor" ? "processor" : "platform";
   const [tcbRes, qeRes, pckCrlRes, rootCrlRes] = await Promise.all([
     fetch(`https://api.trustedservices.intel.com/tdx/certification/v4/tcb?fmspc=${fmspc}`),
     fetch("https://api.trustedservices.intel.com/tdx/certification/v4/qe/identity"),
-    fetch("https://api.trustedservices.intel.com/sgx/certification/v4/pckcrl?ca=platform&encoding=der"),
+    fetch(`https://api.trustedservices.intel.com/sgx/certification/v4/pckcrl?ca=${ca}&encoding=der`),
     fetch("https://certificates.trustedservices.intel.com/IntelSGXRootCA.der"),
   ]);
   for (const res of [tcbRes, qeRes, pckCrlRes, rootCrlRes]) {
@@ -51,13 +53,15 @@ async function fetchIntelTdxCollateral(fmspc: string): Promise<TdxCollateral> {
 }
 
 export default {
-  // Cron Trigger: "* * * * *" (every 1 minute)
+  // Cron Trigger: "* * * * *" (every 1 minute).
+  // Writes KV only on a verified verdict; a failed cron leaves the previous
+  // verdict in place until VERDICT_TTL_SECONDS expires.
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(
       (async () => {
         await ensureWasm();
-        const tdxCollateral = await fetchIntelTdxCollateral(env.FMSPC);
-        const v = await new C8sClient({
+        const tdxCollateral = await fetchIntelTdxCollateral(env.FMSPC, env.PCK_CA ?? "platform");
+        const v = await createPublishedClient({
           baseUrl: env.UPSTREAM_BASE_URL,
           taImages: TA_IMAGES_JSON,
           operatorKeys: OPERATOR_KEYS_PEM,
@@ -78,20 +82,40 @@ export default {
     );
   },
 
-  // Hot path: read KV, fail closed if missing/stale, forward normal fetch() with SSE streaming
+  // Request-time gate: refuses with 503 if KV is missing, unparseable, or older
+  // than VERDICT_TTL_SECONDS. Forwarded HTTPS traffic relies on Web PKI because
+  // Workers fetch() cannot inspect the peer TLS certificate; use connect()
+  // (attest-pq) if you need a cryptographically bound channel over fetch().
   async fetch(request: Request, env: Env): Promise<Response> {
-    const raw = await env.VERDICTS.get(KV_KEY);
-    const maxAgeSec = Number(env.VERDICT_TTL_SECONDS || "300");
+    let raw: string | null;
+    try {
+      raw = await env.VERDICTS.get(KV_KEY);
+    } catch {
+      return Response.json({ error: "verdict_unavailable" }, { status: 503 });
+    }
     if (!raw) {
       return Response.json({ error: "verdict_missing" }, { status: 503 });
     }
-    const cached = JSON.parse(raw) as CachedVerdict;
-    if ((Date.now() - cached.at) / 1000 > maxAgeSec) {
+    let cached: CachedVerdict;
+    try {
+      cached = JSON.parse(raw) as CachedVerdict;
+    } catch {
+      return Response.json({ error: "verdict_invalid" }, { status: 503 });
+    }
+    const maxAgeSec = Number(env.VERDICT_TTL_SECONDS || "300");
+    if (typeof cached.at !== "number" || (Date.now() - cached.at) / 1000 > maxAgeSec) {
       return Response.json({ error: "verdict_stale" }, { status: 503 });
     }
 
-    const url = new URL(request.url);
-    const upstream = new URL(url.pathname + url.search, env.UPSTREAM_BASE_URL);
+    const reqUrl = new URL(request.url);
+    const base = new URL(env.UPSTREAM_BASE_URL);
+    const upstream = new URL(base.toString());
+    upstream.pathname = base.pathname.replace(/\/$/, "") + reqUrl.pathname;
+    upstream.search = reqUrl.search;
+    if (upstream.origin !== base.origin) {
+      return Response.json({ error: "invalid_upstream_path" }, { status: 400 });
+    }
+
     const headers = new Headers(request.headers);
     headers.delete("host");
 

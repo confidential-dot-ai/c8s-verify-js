@@ -162,10 +162,17 @@ specified in [`PROTOCOL.md`](./PROTOCOL.md).
 npm install c8s-verify
 ```
 
-```js
-import { C8sClient, parseImageManifest } from "c8s-verify";
+Choose how to establish trust:
 
-const client = new C8sClient({
+- `createPinnedClient` takes a mesh CA, an allowlist, or both. The default platform is SNP.
+- [`createPublishedClient`](#verifying-from-what-the-router-publishes) takes Trust Authority images and operator keys. The default platform is TDX.
+
+Both return a `C8sClient` with `connect()` and `attestLB()`. Existing calls to `new C8sClient(options)` still work.
+
+```js
+import { createPinnedClient, parseImageManifest } from "c8s-verify";
+
+const client = createPinnedClient({
   baseUrl: "https://lb.example.com", // a relative path needs a page to resolve against
   meshCaPem: pinnedMeshCaPem,                              // specific-cluster anchor
   //   ^ or/and pass `allowlist` (the exact canonical allowlist bytes) for a
@@ -380,7 +387,9 @@ client derives every other pin from them, as `c8s verify --ta-images
 --operator-keys` does:
 
 ```js
-const client = new C8sClient({
+import { createPublishedClient } from "c8s-verify";
+
+const client = createPublishedClient({
   baseUrl: "https://lb.example.com",
   taImages: taImagesJson, // a TDX measurements document naming the Trust Authority images
   operatorKeys: operatorKeysPem, // required: the keys your operator signs the chain with
@@ -435,7 +444,9 @@ needs a transport that exposes the peer certificate (Node `tls`, a raw-socket
 TLS client); browser and Workers `fetch()` do not expose it.
 
 ```js
-const client = new C8sClient({
+import { createPublishedClient } from "c8s-verify";
+
+const client = createPublishedClient({
   baseUrl: "https://lb.example.com",
   taImages: taImagesJson,
   operatorKeys: operatorKeysPem,
@@ -467,9 +478,9 @@ PCS collateral itself:
 
 ```js
 import wasm from "c8s-verify/wasm/attestation_wasm_bg.wasm";
-import { C8sClient, initVerifier } from "c8s-verify";
+import { createPublishedClient, initVerifier } from "c8s-verify";
 await initVerifier(wasm);
-const verdict = await new C8sClient({
+const verdict = await createPublishedClient({
   baseUrl: "https://lb.example.com",
   taImages: taImagesJson,
   operatorKeys: operatorKeysPem,
@@ -477,16 +488,18 @@ const verdict = await new C8sClient({
 }).attestLB(); // pass observedLeafSha256 when your transport exposes the peer cert
 ```
 
-See [`examples/cloudflare-worker/`](examples/cloudflare-worker/) for a complete
-Cloudflare Worker example (1-minute Cron Trigger + KV cache + streaming
-`fetch()`).
-
 When `observedLeafSha256` is omitted, the verdict still commits the leaf the
 evidence names, so the caller MUST compare every subsequent connection's peer
 certificate against `verdict.servingLeafSha256` (and refuse any other leaf) to
-bind application traffic to the attested router. Only front-door modes `ta` and
-`acme` are accepted: a WebPKI serving key is visible to the host, which could
-terminate TLS outside the TEE with the same leaf.
+bind application traffic to the attested router. Only front-door modes `ta` and `acme` are accepted: a WebPKI serving key is
+visible to the host, which could terminate TLS outside the TEE with the same
+leaf.
+
+See [`examples/cloudflare-worker/`](examples/cloudflare-worker/) for a
+Cloudflare Worker example demonstrating the background-cron + KV caching
+pattern over `fetch()` (note: because Workers `fetch()` cannot inspect the peer
+certificate, that example relies on Web PKI for the HTTPS leg and does not
+satisfy the leaf-pinning requirement above).
 
 ## Judging the node's policy history
 
@@ -496,7 +509,9 @@ boot, not that you accept them. Pass `pinPolicies` with the ones you do, as
 `GET /allowlist` served, hashed as is):
 
 ```js
-const client = new C8sClient({
+import { createPinnedClient, parseImageManifest } from "c8s-verify";
+
+const client = createPinnedClient({
   baseUrl: "https://lb.example.com",
   meshCaPem: pinnedMeshCaPem,
   platform: "tdx",
@@ -553,14 +568,14 @@ the allowlist store version, and SHA-256 of the canonical allowlist document
 the match was decided under.
 
 ```js
-import { C8sClient } from "c8s-verify";
+import { createPinnedClient } from "c8s-verify";
 
 // The exact canonical allowlist bytes, obtained out of band (or from
 // `GET /allowlist`, which serves canonical bytes). Hash-exact: never
 // re-serialize the JSON before pinning it.
 const allowlist = new Uint8Array(await (await fetch(allowlistUrl)).arrayBuffer());
 
-const client = new C8sClient({
+const client = createPinnedClient({
   baseUrl: "https://lb.example.com",
   measurements: ["<expected hex launch digest>"],
   allowlist,                       // deployment-class anchor + policy pin
