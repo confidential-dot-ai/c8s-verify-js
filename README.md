@@ -511,9 +511,15 @@ const verdict = await createPublishedClient({
 When `observedLeafSha256` is omitted, the verdict still commits the leaf the
 evidence names, so the caller MUST compare every subsequent connection's peer
 certificate against `verdict.servingLeafSha256` (and refuse any other leaf) to
-bind application traffic to the attested router. Only front-door modes `ta` and
-`acme` are accepted: a WebPKI serving key is visible to the host, which could
-terminate TLS outside the TEE with the same leaf.
+bind application traffic to the attested router. Only front-door modes `ta` and `acme` are accepted: a WebPKI serving key is
+visible to the host, which could terminate TLS outside the TEE with the same
+leaf.
+
+See [`examples/cloudflare-worker/`](examples/cloudflare-worker/) for a
+Cloudflare Worker example demonstrating the background-cron + KV caching
+pattern over `fetch()` (note: because Workers `fetch()` cannot inspect the peer
+certificate, that example relies on Web PKI for the HTTPS leg and does not
+satisfy the leaf-pinning requirement above).
 
 ## Judging the node's policy history
 
