@@ -20,15 +20,20 @@ import { CANONICAL_REGISTER_HEX } from "./formats.js"
 import type { TdxImage } from "./manifest.js"
 import { encodePEM } from "./pem.js"
 import { launchSeed } from "./pins.js"
-import { base64, decoding, denied, hash, int, object, strings } from "./published-wire.js"
 import {
+  base64,
+  decoding,
+  denied,
   goBase64,
-  importRouteOperatorKeys,
+  hash,
+  int,
   members,
-  parseRouteOperatorKeys,
+  object,
   STD_ALPHABET,
   stringValue as str,
-} from "./routes.js"
+  strings,
+} from "./published-wire.js"
+import { importRouteOperatorKeys, parseRouteOperatorKeys } from "./routes.js"
 import { parseStrictJson, type JsonValue } from "./strict-json.js"
 import {
   checkEvidence,
