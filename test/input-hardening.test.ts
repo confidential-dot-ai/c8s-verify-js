@@ -1,5 +1,5 @@
-// Caller policy (routeFloor, minTcb) is read once: a value that changes after
-// it was checked must not reach a decision.
+// Caller policy (routeFloor, minTcb) and attestation response fields are read
+// once: a value that changes after it was checked must not reach a decision.
 
 import { test } from "node:test"
 import assert from "node:assert/strict"
@@ -10,23 +10,32 @@ import { dirname, join } from "node:path"
 import { C8sClient, type C8sClientOptions, type SnpMinTcb } from "../src/index.js"
 import {
   verifyAttestation,
+  verifyAttestLB,
   verifyEvidence,
   verifyEvidenceWith,
+  type AttestationBundle,
   type VerifyPolicy,
 } from "../src/verify.js"
 import { C8sVerifyError, type C8sErrorCode } from "../src/errors.js"
+import { base64UrlToBytes, bytesToBase64Url, bytesToHex } from "../src/base64.js"
 import { generateNonce } from "../src/nonce.js"
 import type { Evidence } from "../src/hcl.js"
+import type { XWingKeyPair } from "../src/keyagreement.js"
 import { collateralNeeded, verifyEnvelope } from "../src/wasm-loader.js"
 import { DEMO_MEASUREMENTS } from "../demo/config.js"
-import { buildBundle, loadFixtures } from "./helpers.js"
+import { buildBundle, buildLBBundle, loadFixtures, TEST_ROUTE_DIGEST } from "./helpers.js"
 import { fixtureCollateral, OCT_2026, pinClock, snpCrl } from "./collateral.js"
 
 pinClock(OCT_2026)
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures")
 const VECTORS = join(dirname(fileURLToPath(import.meta.url)), "..", "test-vectors")
+const LEAF = new Uint8Array(32).fill(0xa7)
 const DIGEST = "ab".repeat(32)
+const FLOOR = {
+  revision: 5,
+  digest: DIGEST,
+}
 const ZERO_TCB = {
   bootloader: 0,
   tee: 0,
@@ -36,6 +45,14 @@ const ZERO_TCB = {
 const HIGH_TCB = {
   ...ZERO_TCB,
   microcode: 255,
+}
+const TDX_MRTD =
+  "9309eaae9c151e766de0f97b1d1aaeb76b8c8c366080803943fb566521c8f0cf00a142d8b7b0683ed1d42c5a27198ba1"
+const TDX = {
+  ...fixtureCollateral("tdx"),
+  snpCrl: undefined,
+  platform: "tdx",
+  measurements: [TDX_MRTD],
 }
 // The CoCo az-snp fixture's launch measurement (see snp-policy.test.ts).
 const COCO = {
@@ -78,6 +95,9 @@ function throwing<T extends object>(base: T, ...keys: string[]): T {
 const cocoEvidence = async (): Promise<Evidence> =>
   JSON.parse(await readFile(join(FIX, "az-snp-coco-bound.json"), "utf8")).evidence as Evidence
 
+const tdxEvidence = async (): Promise<Evidence> =>
+  JSON.parse(await readFile(join(FIX, "c8s-verify-v1", "tdx-bundle.json"), "utf8")).evidence
+
 const policy = (meshCaPem: string, o: Partial<VerifyPolicy> = {}): VerifyPolicy => ({
   ...fixtureCollateral(),
   measurements: DEMO_MEASUREMENTS,
@@ -105,6 +125,18 @@ const operatorKey = async () =>
     }
   ).operator_public_key_pem
 
+/** An attest-lb router serving `edit` of a fresh bundle for the query's nonce. */
+function lbNode(
+  edit: (b: AttestationBundle) => unknown = (b) => b,
+  opts?: Parameters<typeof buildLBBundle>[2],
+): typeof fetch {
+  return async (input) => {
+    const url = new URL(input instanceof Request ? input.url : String(input))
+    const nonce = base64UrlToBytes(url.searchParams.get("nonce") ?? "")
+    return Response.json(edit((await buildLBBundle(nonce, LEAF, opts)).bundle))
+  }
+}
+
 // --- routeFloor ---
 
 test("the client stores the routeFloor it validated", async () => {
@@ -120,6 +152,25 @@ test("the client stores the routeFloor it validated", async () => {
     const client = new C8sClient(await clientOptions({ routeOperatorKeys, routeFloor }))
     assert.deepEqual(client.routeFloor, floor)
   }
+})
+
+test("the client reads the routeFloor option once", async () => {
+  const routeOperatorKeys = await operatorKey()
+  const opts = await clientOptions({ routeOperatorKeys })
+  const stale = {
+    revision: 0,
+    digest: DIGEST,
+  }
+  const client = new C8sClient(shifting(opts, "routeFloor", FLOOR, stale))
+  assert.deepEqual(client.routeFloor, FLOOR)
+})
+
+test("a routeOperatorKeys option read again cannot drop the floor", async () => {
+  const opts = await clientOptions({
+    routeFloor: FLOOR,
+  })
+  const client = new C8sClient(shifting(opts, "routeOperatorKeys", await operatorKey(), undefined))
+  assert.deepEqual(client.routeFloor, FLOOR)
 })
 
 test("a routeFloor field that throws is an invalid request; other fields are not read", async () => {
@@ -166,6 +217,17 @@ test("a routeFloor option that throws or is callable is an invalid request", asy
       }),
     code("invalid_request"),
   )
+})
+
+test("the client enforces the TDX TCB statuses it validated at construction", async () => {
+  const fetch = lbNode(undefined, {
+    evidence: await tdxEvidence(),
+    platform: "tdx",
+  })
+  const tdxTcbStatuses: NonNullable<C8sClientOptions["tdxTcbStatuses"]> = ["OutOfDate"]
+  const client = new C8sClient(await clientOptions({ ...TDX, tdxTcbStatuses, fetch }))
+  tdxTcbStatuses[0] = "UpToDate"
+  await assert.rejects(client.attestLB(LEAF), code("tcb_denied"))
 })
 
 // --- minTcb ---
@@ -260,6 +322,13 @@ test("a minTcb inherited from a prototype is still enforced", async () => {
   )
 })
 
+test("the client enforces the minTcb it validated at construction", async () => {
+  const minTcb = shifting(HIGH_TCB, "microcode", 255, 0)
+  const fetch = lbNode()
+  const client = new C8sClient(await clientOptions({ minTcb, fetch }))
+  await assert.rejects(client.attestLB(LEAF), code("tcb_denied"))
+})
+
 test("an optional fmc reaches the verifier only when set", async () => {
   const sent: unknown[] = []
   const capture = {
@@ -315,4 +384,243 @@ test("a minTcb component that throws is an invalid request", async () => {
     verifyEvidence(await cocoEvidence(), { ...COCO, minTcb }),
     code("invalid_request"),
   )
+})
+
+// --- attestation response fields ---
+
+test("a null identity_proof is an identity_binding failure on both endpoints", async () => {
+  const nonce = generateNonce()
+  const pq = await buildBundle(nonce)
+  const unproven = (b: AttestationBundle) =>
+    JSON.parse(
+      JSON.stringify({
+        ...b,
+        identity_proof: null,
+      }),
+    )
+  await assert.rejects(
+    verifyAttestation(unproven(pq.bundle), nonce, policy(pq.meshCaPem)),
+    code("identity_binding"),
+  )
+  const fetch = lbNode(unproven)
+  const client = new C8sClient(await clientOptions({ fetch }))
+  await assert.rejects(client.attestLB(LEAF), code("identity_binding"))
+})
+
+test("an identity_proof field that throws is an identity_binding failure", async () => {
+  const nonce = generateNonce()
+  const { bundle, meshCaPem } = await buildBundle(nonce)
+  const proof = {
+    ...bundle,
+    identity_proof: throwing(bundle.identity_proof, "signature"),
+  }
+  await assert.rejects(verifyAttestation(proof, nonce, policy(meshCaPem)), code("identity_binding"))
+})
+
+test("each endpoint reads only its own fields, and measured_policies only under a pin", async () => {
+  const nonce = generateNonce()
+  const pq = await buildBundle(nonce)
+  const pqBundle = throwing(pq.bundle, "serving_leaf_sha256", "measured_policies")
+  assert.equal((await verifyAttestation(pqBundle, nonce, policy(pq.meshCaPem))).ok, true)
+  const lb = await buildLBBundle(nonce, LEAF)
+  const lbBundle = throwing(lb.bundle, "xwing_ek", "xwing_ct", "session_id", "measured_policies")
+  assert.equal((await verifyAttestLB(lbBundle, nonce, policy(lb.meshCaPem))).ok, true)
+})
+
+test("a nonce changed while verification is pending does not reach the transcript", async () => {
+  const nonce = generateNonce()
+  const pq = await buildBundle(nonce)
+  const pending = verifyAttestation(pq.bundle, nonce, policy(pq.meshCaPem))
+  nonce.fill(0)
+  assert.equal((await pending).ok, true)
+  const lbNonce = generateNonce()
+  const lb = await buildLBBundle(lbNonce, LEAF)
+  const lbPending = verifyAttestLB(lb.bundle, lbNonce, policy(lb.meshCaPem))
+  lbNonce.fill(0)
+  assert.equal((await lbPending).ok, true)
+})
+
+test("the identity_proof that was checked is the one verified", async () => {
+  const nonce = generateNonce()
+  const { bundle, meshCaPem } = await buildBundle(nonce)
+  const proof = shifting(bundle, "identity_proof", bundle.identity_proof, null)
+  assert.equal((await verifyAttestation(proof, nonce, policy(meshCaPem))).ok, true)
+})
+
+test("the response read at the call is verified, even with a self-deleting nonce", async () => {
+  const nonce = generateNonce()
+  const { bundle, meshCaPem } = await buildBundle(nonce)
+  const once = {
+    ...bundle,
+    get nonce(): string {
+      return Reflect.deleteProperty(this, "nonce") ? bundle.nonce : ""
+    },
+  }
+  const pending = verifyAttestation(once, nonce, policy(meshCaPem))
+  ;[once.generation, once.evidence] = ["milan", null as never]
+  assert.equal((await pending).ok, true)
+})
+
+test("attest-lb checks the front-door mode its transcript commits", async () => {
+  const nonce = generateNonce()
+  const { bundle, meshCaPem } = await buildLBBundle(nonce, LEAF, {
+    frontDoorMode: "webpki",
+  })
+  const relabelled = shifting(bundle, "front_door_mode", "ta", "webpki")
+  await assert.rejects(
+    verifyAttestLB(relabelled, nonce, policy(meshCaPem)),
+    (e: unknown) =>
+      code("identity_binding")(e) && (e as Error).message.includes("proof-of-possession"),
+  )
+})
+
+test("the route digest pinned is the one the transcript binds", async () => {
+  const nonce = generateNonce()
+  const { bundle, meshCaPem } = await buildBundle(nonce)
+  const bound = bytesToHex(TEST_ROUTE_DIGEST)
+  const swapped = shifting(bundle, "route_digest", bound, DIGEST)
+  const pinned = policy(meshCaPem, {
+    routeDigests: [DIGEST],
+  })
+  await assert.rejects(verifyAttestation(swapped, nonce, pinned), code("route_denied"))
+})
+
+test("a throwing identity_proof is an identity_binding failure after the earlier checks", async () => {
+  const nonce = generateNonce()
+  const pq = await buildBundle(nonce)
+  const lb = await buildLBBundle(nonce, LEAF)
+  const pqProof = throwing(pq.bundle, "identity_proof")
+  const lbProof = throwing(lb.bundle, "identity_proof")
+  const pqPolicy = policy(pq.meshCaPem)
+  const lbPolicy = policy(lb.meshCaPem)
+  await assert.rejects(verifyAttestation(pqProof, nonce, pqPolicy), code("identity_binding"))
+  await assert.rejects(verifyAttestLB(lbProof, nonce, lbPolicy), code("identity_binding"))
+  const other = generateNonce()
+  await assert.rejects(verifyAttestation(pqProof, other, pqPolicy), code("nonce_mismatch"))
+  await assert.rejects(verifyAttestLB(lbProof, other, lbPolicy), code("nonce_mismatch"))
+  const noSession = throwing(pq.bundle, "identity_proof")
+  delete noSession.session_id
+  await assert.rejects(verifyAttestation(noSession, nonce, pqPolicy), code("invalid_request"))
+})
+
+/** `bundle` with every field but the handshake's `echo` throwing when read. */
+const echoOnly = (bundle: AttestationBundle, ...echo: string[]) =>
+  throwing(bundle, ...Object.keys(bundle).filter((key) => !echo.includes(key)))
+
+test("a bad nonce is a nonce_mismatch before reading identity or evidence", async () => {
+  const nonce = generateNonce()
+  const bad = generateNonce()
+  const pq = await buildBundle(nonce)
+  const lb = await buildLBBundle(nonce, LEAF)
+  const pqEcho = echoOnly(pq.bundle, "nonce", "xwing_ek", "xwing_ct", "session_id")
+  const lbEcho = echoOnly(lb.bundle, "nonce", "serving_leaf_sha256")
+  await assert.rejects(verifyAttestation(pqEcho, bad, policy(pq.meshCaPem)), code("nonce_mismatch"))
+  await assert.rejects(verifyAttestLB(lbEcho, bad, policy(lb.meshCaPem)), code("nonce_mismatch"))
+})
+
+test("only bare SNP reads the response generation", async () => {
+  const nonce = generateNonce()
+  const tdx = await buildLBBundle(nonce, LEAF, {
+    evidence: await tdxEvidence(),
+    platform: "tdx",
+  })
+  const tdxBundle = throwing(tdx.bundle, "generation")
+  assert.equal((await verifyAttestLB(tdxBundle, nonce, policy(tdx.meshCaPem, TDX))).ok, true)
+  const az = await buildBundle(nonce, {
+    evidence: await cocoEvidence(),
+    platform: "az-snp",
+  })
+  const azBundle = throwing(az.bundle, "generation")
+  assert.equal((await verifyAttestation(azBundle, nonce, policy(az.meshCaPem, COCO))).ok, true)
+  const snp = await buildBundle(nonce)
+  await assert.rejects(
+    verifyAttestation(throwing(snp.bundle, "generation"), nonce, policy(snp.meshCaPem)),
+  )
+})
+
+test("a key exchange field of any other decoded length is a key_binding failure", async () => {
+  const nonce = generateNonce()
+  const { bundle, meshCaPem } = await buildBundle(nonce)
+  for (const field of ["xwing_ek", "xwing_ct", "session_id"] as const) {
+    const sized = base64UrlToBytes(bundle[field]!)
+    const resized = structuredClone(bundle)
+    resized[field] = bytesToBase64Url(sized.subarray(1))
+    const want = `must be ${sized.length} bytes, got ${sized.length - 1}`
+    await assert.rejects(
+      verifyAttestation(resized, nonce, policy(meshCaPem)),
+      (e: unknown) => code("key_binding")(e) && (e as Error).message.endsWith(want),
+    )
+  }
+})
+
+/** 257 measured policies whose entries count their reads in `reads.count`. */
+function overlongMeasured(reads: { count: number }): string[] {
+  const list: string[] = []
+  list.length = 257
+  Object.defineProperty(list, 0, {
+    get: () => (reads.count++, "sha256:" + "1".repeat(64)),
+  })
+  return list
+}
+
+test("an overlong measured policy list under a pin is refused before any entry is read", async () => {
+  const pin = {
+    platform: "tdx",
+    measurements: ["ab".repeat(48)],
+    expectedRtmr3: "21".repeat(48),
+  }
+  const reads = {
+    count: 0,
+  }
+  const nonce = generateNonce()
+  const { bundle, meshCaPem } = await buildBundle(nonce)
+  const measured = {
+    ...bundle,
+    measured_policies: overlongMeasured(reads),
+  }
+  await assert.rejects(
+    verifyAttestation(measured, nonce, {
+      meshCaPem,
+      requireFreshness: false,
+      ...pin,
+    }),
+    code("rtmr3_denied"),
+  )
+  const evidence = {
+    platform: "tdx",
+  } as unknown as Evidence
+  await assert.rejects(
+    verifyEvidence(evidence, {
+      ...pin,
+      measuredPolicies: overlongMeasured(reads),
+    }),
+    code("rtmr3_denied"),
+  )
+  assert.equal(reads.count, 0)
+})
+
+test("connect keys the session to the session_id it verified", async () => {
+  let verified = ""
+  const headers: (string | null)[] = []
+  const fetch: typeof globalThis.fetch = async (input, init) => {
+    if ((input instanceof Request ? input.url : String(input)).endsWith("/tunnel")) {
+      headers.push(new Headers(init?.headers).get("x-c8s-session"))
+      throw new Error("tunnel closed")
+    }
+    const { nonce, xwing_ek } = JSON.parse(init?.body as string)
+    const clientKeyPair = {
+      ek: base64UrlToBytes(xwing_ek),
+    } as XWingKeyPair
+    const { bundle } = await buildBundle(base64UrlToBytes(nonce), { clientKeyPair })
+    verified = bundle.session_id!
+    const changing = shifting(bundle, "session_id", verified, "AAAAAAAAAAAAAAAAAAAAAA")
+    return {
+      ok: true,
+      json: () => Promise.resolve(changing),
+    } as Response
+  }
+  const session = await new C8sClient(await clientOptions({ fetch })).connect()
+  assert.equal(session.sessionId, verified)
+  await assert.rejects(session.fetch("/"), /tunnel closed/)
+  assert.deepEqual(headers, [verified])
 })

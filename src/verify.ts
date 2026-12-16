@@ -1259,14 +1259,16 @@ export function validateRouteDigests(routeDigests: string[] | undefined): void {
   }
 }
 
+const RouteDigestSchema = z.string().check(z.regex(ROUTE_DIGEST_HEX))
+
 /**
- * Decode the bundle's route digest for the transcript. The value is not
+ * Check the response's route digest for the transcript. The value is not
  * trusted here: the transcript recomputed from it fails unless it is the
  * digest the evidence commits.
  */
-function decodeRouteDigest(bundle: AttestationBundle): Uint8Array {
-  const digest = bundle.route_digest
-  if (typeof digest !== "string" || !ROUTE_DIGEST_HEX.test(digest)) {
+function parseRouteDigest(digest: unknown): string {
+  const parsed = RouteDigestSchema.safeParse(digest)
+  if (!parsed.success) {
     fail(
       "identity_binding",
       `attestation response route_digest must be ${ROUTE_DIGEST_BYTES * 2} lowercase hex characters, got ${JSON.stringify(digest)}`,
@@ -1277,7 +1279,7 @@ function decodeRouteDigest(bundle: AttestationBundle): Uint8Array {
       },
     )
   }
-  return hexToBytes(digest)
+  return parsed.data
 }
 
 /** Check a transcript-verified route digest against the pin set. */
@@ -1400,7 +1402,14 @@ function validateTdxImagePlatform(platform: string): void {
   }
 }
 
-function validatePolicy(policy: VerifyPolicy): ResolvedPins {
+/** A validated policy's pins, and the policy values each read once for enforcement. */
+interface CheckedPolicy {
+  pins: ResolvedPins
+  generation?: string
+  routeDigests?: string[]
+}
+
+function validatePolicy(policy: VerifyPolicy): CheckedPolicy {
   if (!policy) {
     fail("invalid_request", "verification policy is required")
   }
@@ -1445,20 +1454,22 @@ function validatePolicy(policy: VerifyPolicy): ResolvedPins {
       )
     }
   }
-  validateGeneration(policy.platform ?? "snp", policy.generation)
+  const generation = policy.generation
+  validateGeneration(policy.platform ?? "snp", generation)
   const pins = validatePins(policy)
   if (policy.tdxImage !== undefined) {
     validateTdxImagePlatform(policy.platform ?? "snp")
     requireTdxImage("tdxImage", policy.tdxImage)
   }
-  validateRouteDigests(policy.routeDigests)
+  const routeDigests = copyList(policy.routeDigests)
+  validateRouteDigests(routeDigests)
   if (acceptedMeasurements(policy.measurements, policy.tdxImage).length === 0) {
     fail(
       "invalid_request",
       "verification requires a non-empty measurement allowlist, or tdxImage on TDX",
     )
   }
-  return pins
+  return { pins, generation, routeDigests }
 }
 
 const GENERATIONS = ["milan", "genoa", "turin"]
@@ -1529,39 +1540,44 @@ export interface KeyExchangeEcho {
   sessionId: Uint8Array
 }
 
+const KeyExchangeFieldsSchema = z.object({
+  nonce: z.string(),
+  xwing_ek: z.string(),
+  xwing_ct: z.string(),
+  session_id: z.string(),
+})
+
 function decodeKeyExchange(
   bundle: AttestationBundle,
-  nonce: Uint8Array,
+  sentNonce: Uint8Array,
   expectedEk: Uint8Array | undefined,
 ): KeyExchangeEcho {
-  if (
-    typeof bundle?.nonce !== "string" ||
-    typeof bundle?.xwing_ek !== "string" ||
-    typeof bundle?.xwing_ct !== "string" ||
-    typeof bundle?.session_id !== "string"
-  ) {
+  const { nonce, xwing_ek, xwing_ct, session_id }: Partial<AttestationBundle> = bundle ?? {}
+  const parsed = KeyExchangeFieldsSchema.safeParse({ nonce, xwing_ek, xwing_ct, session_id })
+  if (!parsed.success) {
     fail(
       "invalid_request",
       "attestation bundle is missing nonce, xwing_ek, xwing_ct, or session_id fields",
     )
   }
+  const fields = parsed.data
 
   let echoed: Uint8Array
   try {
-    echoed = base64UrlToBytes(bundle.nonce)
+    echoed = base64UrlToBytes(fields.nonce)
   } catch (cause) {
     fail("invalid_request", "attestation bundle nonce is not base64url", { cause })
   }
-  if (!constantTimeEqual(echoed, nonce)) {
+  if (!constantTimeEqual(echoed, sentNonce)) {
     fail("nonce_mismatch", "attestation bundle nonce does not match the nonce we sent")
   }
 
   let decoded: KeyExchangeEcho
   try {
     decoded = {
-      xwingEk: base64UrlToBytes(bundle.xwing_ek),
-      xwingCt: base64UrlToBytes(bundle.xwing_ct),
-      sessionId: base64UrlToBytes(bundle.session_id),
+      xwingEk: base64UrlToBytes(fields.xwing_ek),
+      xwingCt: base64UrlToBytes(fields.xwing_ct),
+      sessionId: base64UrlToBytes(fields.session_id),
     }
   } catch (cause) {
     fail("invalid_request", "attestation bundle key-exchange fields are not base64url", { cause })
@@ -1575,14 +1591,70 @@ function decodeKeyExchange(
   return decoded
 }
 
-function isMeshIdentityProof(proof: MeshIdentityProof | undefined): proof is MeshIdentityProof {
-  return (
-    proof !== undefined &&
-    typeof proof.algorithm === "string" &&
-    typeof proof.leaf_sha256 === "string" &&
-    typeof proof.mesh_ca_sha256 === "string" &&
-    typeof proof.signature === "string"
+const MeshIdentityProofSchema = z.object({
+  algorithm: z.string(),
+  leaf_sha256: z.string(),
+  mesh_ca_sha256: z.string(),
+  signature: z.string(),
+})
+
+/** Read and parse the proof once, failing as identity_binding even when a read throws. */
+function parseIdentityProof(bundle: AttestationBundle): MeshIdentityProof {
+  try {
+    const parsed = MeshIdentityProofSchema.safeParse(bundle.identity_proof)
+    if (parsed.success) {
+      return parsed.data
+    }
+  } catch (cause) {
+    fail("identity_binding", "attestation response omitted or malformed identity_proof", { cause })
+  }
+  fail("identity_binding", "attestation response omitted or malformed identity_proof")
+}
+
+const TaCertPemSchema = z.string().check(z.refine((pem) => pem.trim() !== ""))
+
+const FrontDoorModeSchema = z.string().check(z.minLength(1))
+
+/** The identity fields of a response, each read once. */
+interface IdentityFields {
+  proof: MeshIdentityProof
+  taCertPem: string
+  frontDoorMode: string
+  /** 64 lowercase hex. */
+  routeDigest: string
+}
+
+/**
+ * Check the response's identity fields. `version` must be exactly the binding
+ * id the caller's endpoint selects: the other protocol's bundle, or a stale
+ * pre-cutover c8s-verify/v1 bundle, carries otherwise-valid evidence for a
+ * DIFFERENT trust decision, so it is rejected here rather than adapted to.
+ */
+function parseIdentityFields(bundle: AttestationBundle, binding: HandshakeBinding): IdentityFields {
+  const version = bundle.version
+  if (version !== binding.version) {
+    fail(
+      "identity_binding",
+      `attestation response has version ${JSON.stringify(version)}, want ${binding.version}`,
+    )
+  }
+  const proof = parseIdentityProof(bundle)
+  const taCertPem = TaCertPemSchema.safeParse(bundle.ta_cert_pem)
+  if (!taCertPem.success) {
+    fail("identity_binding", "attestation response omitted ta_cert_pem")
+  }
+  const frontDoorMode = FrontDoorModeSchema.safeParse(
+    binding.version === BINDING_ATTEST_LB ? binding.frontDoorMode : bundle.front_door_mode,
   )
+  if (!frontDoorMode.success) {
+    fail("identity_binding", "attestation response omitted front_door_mode")
+  }
+  return {
+    proof,
+    taCertPem: taCertPem.data,
+    frontDoorMode: frontDoorMode.data,
+    routeDigest: parseRouteDigest(bundle.route_digest),
+  }
 }
 
 /**
@@ -1591,7 +1663,7 @@ function isMeshIdentityProof(proof: MeshIdentityProof | undefined): proof is Mes
  */
 type HandshakeBinding =
   | { version: typeof BINDING_ATTEST_PQ; keyExchange: KeyExchangeEcho }
-  | { version: typeof BINDING_ATTEST_LB; servingLeafSha256: Uint8Array }
+  | { version: typeof BINDING_ATTEST_LB; servingLeafSha256: Uint8Array; frontDoorMode: string }
 
 function transcriptOf(
   binding: HandshakeBinding,
@@ -1625,38 +1697,17 @@ function transcriptOf(
 }
 
 async function prepareIdentity(
-  bundle: AttestationBundle,
+  fields: IdentityFields,
   binding: HandshakeBinding,
   nonce: Uint8Array,
   policy: VerifyPolicy,
   warnings: string[],
 ): Promise<PreparedIdentity> {
-  // Exactly the binding id the caller's endpoint selects: the other
-  // protocol's bundle, or a stale pre-cutover c8s-verify/v1 bundle, carries
-  // otherwise-valid evidence for a DIFFERENT trust decision, so it is
-  // rejected here rather than adapted to.
-  if (bundle?.version !== binding.version) {
-    fail(
-      "identity_binding",
-      `attestation response has version ${JSON.stringify(bundle?.version)}, ` +
-        `want ${binding.version}`,
-    )
-  }
-  if (!isMeshIdentityProof(bundle.identity_proof)) {
-    fail("identity_binding", "attestation response omitted or malformed identity_proof")
-  }
-  if (typeof bundle.ta_cert_pem !== "string" || bundle.ta_cert_pem.trim() === "") {
-    fail("identity_binding", "attestation response omitted ta_cert_pem")
-  }
-  if (typeof bundle.front_door_mode !== "string" || bundle.front_door_mode === "") {
-    fail("identity_binding", "attestation response omitted front_door_mode")
-  }
-  if (!["ta", "webpki", "acme"].includes(bundle.front_door_mode)) {
+  if (!["ta", "webpki", "acme"].includes(fields.frontDoorMode)) {
     warnings.push("unrecognized front_door_mode: the public TLS credential type is unknown")
   }
-  const routeDigest = decodeRouteDigest(bundle)
 
-  const leafBlocks = decodePEM(bundle.ta_cert_pem, "CERTIFICATE")
+  const leafBlocks = decodePEM(fields.taCertPem, "CERTIFICATE")
   if (leafBlocks.length === 0) {
     fail("invalid_cert", "identity verification requires a served leaf certificate")
   }
@@ -1678,7 +1729,7 @@ async function prepareIdentity(
           "an anchor; pass a single CA",
       )
     }
-    selectedCA = await selectPinnedCA(bundle.identity_proof, pinnedCAs)
+    selectedCA = await selectPinnedCA(fields.proof, pinnedCAs)
     if (!selectedCA) {
       fail("identity_binding", "identity proof does not name any pinned mesh CA")
     }
@@ -1690,7 +1741,7 @@ async function prepareIdentity(
     // possession, which is what authenticates the choice. The verdict is
     // deployment-class: the CA identifies the deployment the evidence came
     // from, not a cluster the caller chose (see AttestationResult.trustClass).
-    selectedCA = await selectPinnedCA(bundle.identity_proof, leafBlocks.slice(1))
+    selectedCA = await selectPinnedCA(fields.proof, leafBlocks.slice(1))
     if (!selectedCA) {
       fail(
         "identity_binding",
@@ -1704,18 +1755,18 @@ async function prepareIdentity(
   })
   const transcript = await transcriptOf(
     binding,
-    bundle.front_door_mode,
+    fields.frontDoorMode,
     nonce,
     chain.leaf.der,
     chain.ca.der,
-    routeDigest,
+    hexToBytes(fields.routeDigest),
   )
   return {
     chain,
-    proof: bundle.identity_proof,
+    proof: fields.proof,
     transcript,
-    frontDoorMode: bundle.front_door_mode,
-    routeDigest: bundle.route_digest,
+    frontDoorMode: fields.frontDoorMode,
+    routeDigest: fields.routeDigest,
   }
 }
 
@@ -1949,8 +2000,8 @@ export async function verifyAttestationWith(
     bundle,
     nonce,
     policy,
-    () => {
-      keyExchange = decodeKeyExchange(bundle, nonce, expectedXwingEk)
+    (sentNonce) => {
+      keyExchange = decodeKeyExchange(bundle, sentNonce, expectedXwingEk)
       return {
         version: BINDING_ATTEST_PQ,
         keyExchange,
@@ -2023,11 +2074,12 @@ export async function verifyAttestLBWith(
     bundle,
     nonce,
     policy,
-    () => {
-      servingLeafSha256 = decodeServingLeaf(bundle, nonce, opts.observedServingLeafSha256)
+    (sentNonce) => {
+      const served = decodeServingLeaf(bundle, sentNonce, opts.observedServingLeafSha256)
+      servingLeafSha256 = served.servingLeafSha256
       return {
         version: BINDING_ATTEST_LB,
-        servingLeafSha256,
+        ...served,
       }
     },
     opts.live === true,
@@ -2038,25 +2090,33 @@ export async function verifyAttestLBWith(
   }
 }
 
+const ServingLeafFieldsSchema = z.object({
+  nonce: z.string(),
+  serving_leaf_sha256: z.string(),
+})
+
 function decodeServingLeaf(
   bundle: AttestationBundle,
-  nonce: Uint8Array,
+  sentNonce: Uint8Array,
   observed: Uint8Array | undefined,
-): Uint8Array {
-  if (typeof bundle?.nonce !== "string" || typeof bundle?.serving_leaf_sha256 !== "string") {
+): { servingLeafSha256: Uint8Array; frontDoorMode: string } {
+  const source: Partial<AttestationBundle> = bundle ?? {}
+  const { nonce, serving_leaf_sha256 } = source
+  const fields = ServingLeafFieldsSchema.safeParse({ nonce, serving_leaf_sha256 })
+  if (!fields.success) {
     fail("invalid_request", "attest-lb bundle is missing nonce or serving_leaf_sha256 fields")
   }
   let echoed: Uint8Array
   let named: Uint8Array
   try {
-    echoed = base64UrlToBytes(bundle.nonce)
-    named = base64UrlToBytes(bundle.serving_leaf_sha256)
+    echoed = base64UrlToBytes(fields.data.nonce)
+    named = base64UrlToBytes(fields.data.serving_leaf_sha256)
   } catch (cause) {
     fail("invalid_request", "attest-lb bundle nonce or serving_leaf_sha256 is not base64url", {
       cause,
     })
   }
-  if (!constantTimeEqual(echoed, nonce)) {
+  if (!constantTimeEqual(echoed, sentNonce)) {
     fail("nonce_mismatch", "attestation bundle nonce does not match the nonce we sent")
   }
   if (named.length !== SERVING_LEAF_SHA256_BYTES) {
@@ -2068,13 +2128,17 @@ function decodeServingLeaf(
       "attest-lb bundle names a serving leaf other than the one observed on the connection",
     )
   }
-  if (bundle.front_door_mode !== "ta" && bundle.front_door_mode !== "acme") {
+  const frontDoorMode = source.front_door_mode
+  if (frontDoorMode !== "ta" && frontDoorMode !== "acme") {
     fail(
       "identity_binding",
-      `attest-lb requires a TEE-held serving key (front-door mode ta or acme), got ${JSON.stringify(bundle.front_door_mode)}`,
+      `attest-lb requires a TEE-held serving key (front-door mode ta or acme), got ${JSON.stringify(frontDoorMode)}`,
     )
   }
-  return named
+  return {
+    servingLeafSha256: named,
+    frontDoorMode,
+  }
 }
 
 type BundleVerdict = Omit<AttestationResult, "keyAgreementContext" | "keyExchange">
@@ -2083,36 +2147,43 @@ type BundleVerdict = Omit<AttestationResult, "keyAgreementContext" | "keyExchang
  * The checks both handshakes share. `bind` decodes the handshake-specific
  * half of the bundle once the policy is known to be valid; `live` says the
  * caller fetched the bundle with its own fresh nonce just now.
+ * INVARIANT: each bundle field is read once, by the check that needs it, and
+ * generation and evidence are read before the first await.
  */
 async function verifyBundle(
   verifiers: Verifiers,
   bundle: AttestationBundle,
   nonce: Uint8Array,
   policy: VerifyPolicy,
-  bind: () => HandshakeBinding,
+  bind: (sentNonce: Uint8Array) => HandshakeBinding,
   live: boolean,
 ): Promise<{ transcript: Uint8Array; verdict: BundleVerdict }> {
-  const pins = validatePolicy(policy)
+  const { pins, generation, routeDigests } = validatePolicy(policy)
   const { registers } = pins
   const { rtmr3 } = registers
   const warnings: string[] = []
   const wantPlatform = policy.platform ?? "snp"
   const collateral = validateCollateralPolicy(wantPlatform, policy)
   const requireFreshness = policy.requireFreshness !== false
-  const identity = await prepareIdentity(bundle, bind(), nonce, policy, warnings)
+  const sentNonce = Uint8Array.from(nonce)
+  const binding = bind(sentNonce)
+  const fields = parseIdentityFields(bundle, binding)
+  const declared = wantPlatform === "snp" ? bundle.generation : undefined
+  const evidence = bundle.evidence
+  const identity = await prepareIdentity(fields, binding, sentNonce, policy, warnings)
   // `generation` is the one responder-supplied field that reaches a verdict.
   // The verifier picks the VEK chain from the report itself; the declared
   // generation must name that chain, and a pin makes a disagreement a stated
   // policy decision.
-  if (policy.generation !== undefined && bundle.generation !== policy.generation) {
+  if (generation !== undefined && declared !== generation) {
     fail(
       "verification_failed",
-      `attestation bundle declares SNP generation ${JSON.stringify(bundle.generation)}, ` +
-        `not the pinned ${JSON.stringify(policy.generation)}`,
+      `attestation bundle declares SNP generation ${JSON.stringify(declared)}, ` +
+        `not the pinned ${JSON.stringify(generation)}`,
       {
         details: {
-          declared: bundle.generation,
-          pinned: policy.generation,
+          declared,
+          pinned: generation,
         },
       },
     )
@@ -2123,20 +2194,18 @@ async function verifyBundle(
   const accepted = acceptedMeasurements(policy.measurements, policy.tdxImage)
   if (
     wantPlatform === "snp" &&
-    !(
-      typeof bundle.generation === "string" && GENERATIONS.includes(bundle.generation.toLowerCase())
-    )
+    !(typeof declared === "string" && GENERATIONS.includes(declared.toLowerCase()))
   ) {
     fail(
       "verification_failed",
-      `attestation bundle declares no SNP generation: ${JSON.stringify(bundle.generation)}`,
+      `attestation bundle declares no SNP generation: ${JSON.stringify(declared)}`,
     )
   }
   const result = await verifyHardware(verifiers, {
     ...collateral,
     platform: wantPlatform,
-    generation: wantPlatform === "snp" ? bundle.generation : undefined,
-    evidence: bundle.evidence,
+    generation: declared,
+    evidence,
     reportData: requireFreshness ? identity.transcript : undefined,
     initData: pins.initDataHash,
     measurements: accepted,
@@ -2164,7 +2233,7 @@ async function verifyBundle(
     identity.chain.leaf,
     identity.chain.ca,
   )
-  enforceRouteDigests(identity.routeDigest, policy.routeDigests)
+  enforceRouteDigests(identity.routeDigest, routeDigests)
   // Workload policy runs LAST: the stamp is CA-vouched, so it is meaningful
   // only once steps 1–5 (versions, evidence, measurement, transcript, proof,
   // chain) have all passed.
@@ -2218,13 +2287,13 @@ async function verifyBundle(
     ok: true,
     platform: result.platform,
     measurement,
-    reportVersion: reportVersionOf(wantPlatform, bundle.evidence),
+    reportVersion: reportVersionOf(wantPlatform, evidence),
     reportDataMatch,
     identityBound: reportDataMatch === true,
     ...(tdxTcb !== undefined ? { tdxTcb } : {}),
     frontDoorMode: identity.frontDoorMode,
     routeDigest: identity.routeDigest,
-    routePolicy: policy.routeDigests === undefined ? "unverified" : "pinned",
+    routePolicy: routeDigests === undefined ? "unverified" : "pinned",
     cert: certInfo(identity.chain),
     claims: result.claims,
     workload,

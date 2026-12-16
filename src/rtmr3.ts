@@ -27,7 +27,7 @@ export function extendRegister(reg: Uint8Array, digest: string): Uint8Array {
  * Check a reported measured-policy list: an array of at most
  * {@link MAX_MEASURED_POLICIES} canonical `sha256:<64 lowercase hex>` digests.
  * Anything else fails with `rtmr3_denied`, like a list that does not replay.
- * `undefined` reads as empty.
+ * `undefined` reads as empty. Returns a private copy of the checked digests.
  */
 export function validateMeasuredPolicies(list: unknown): string[] {
   if (list === undefined) {
@@ -36,21 +36,28 @@ export function validateMeasuredPolicies(list: unknown): string[] {
   if (!Array.isArray(list)) {
     fail("rtmr3_denied", "measured policy list is malformed: not an array of policy digests")
   }
-  if (list.length > MAX_MEASURED_POLICIES) {
+  const length = list.length
+  if (length > MAX_MEASURED_POLICIES) {
     fail(
       "rtmr3_denied",
-      `measured policy list is malformed: ${list.length} entries, more than the ${MAX_MEASURED_POLICIES} allowed`,
+      `measured policy list is malformed: ${length} entries, more than the ${MAX_MEASURED_POLICIES} allowed`,
     )
   }
-  for (const entry of list) {
-    if (typeof entry !== "string" || !CANONICAL_POLICY_DIGEST.test(entry)) {
-      fail(
-        "rtmr3_denied",
-        `measured policy list is malformed: ${JSON.stringify(entry)} is not a canonical sha256:<64 lowercase hex> digest`,
-      )
-    }
+  const digests: string[] = []
+  for (let i = 0; i < length; i++) {
+    digests.push(requirePolicyDigest(list[i]))
   }
-  return list as string[]
+  return digests
+}
+
+function requirePolicyDigest(entry: unknown): string {
+  if (typeof entry !== "string" || !CANONICAL_POLICY_DIGEST.test(entry)) {
+    fail(
+      "rtmr3_denied",
+      `measured policy list is malformed: ${JSON.stringify(entry)} is not a canonical sha256:<64 lowercase hex> digest`,
+    )
+  }
+  return entry
 }
 
 /**
