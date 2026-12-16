@@ -48,8 +48,7 @@ const REQUEST_AAD_TAG = utf8ToBytes("c8s-verify/v2/tunnel-request")
 const RESPONSE_AAD_TAG = utf8ToBytes("c8s-verify/v2/tunnel-response")
 
 /** Whether an answer with `status` and `code` means the router retired the session. */
-const endsSession = (status: number, code: string) =>
-  status === 401 && code === "channel_error"
+const endsSession = (status: number, code: string) => status === 401 && code === "channel_error"
 
 /** Import a raw request secret as a non-extractable HKDF key. */
 export async function importRequestSecret(raw: Uint8Array): Promise<CryptoKey> {
