@@ -480,8 +480,8 @@ const shared = session.share(); // plain JSON: store or send it as a secret
 ```
 
 `shared` holds a format version, the session ID, the request secret (both
-base64url) and the handshake time in Unix seconds. It never holds the
-exporter. A session connected without `shareable` keeps its request secret
+base64url), the handshake time in Unix seconds, `maxAgeSeconds` and, when the
+bundle states it, `idleTtlSeconds`. It never holds the exporter. A session connected without `shareable` keeps its request secret
 only as a non-extractable WebCrypto key, and `share()` throws
 `invalid_request`; an ended session throws `channel_error`.
 
@@ -496,12 +496,27 @@ const holder = await openHolder(shared, { baseUrl: "https://lb.example.com" });
 const res = await holder.fetch("/v1/chat", { method: "POST", body: prompt });
 ```
 
-`holder.fetch` behaves as `session.fetch`, except that it checks no route
-manifest. Options: `prefix`, `fetch`, `maxAgeSeconds` (default 5 hours, the
-router's default) and `now`. `openHolder` validates the object strictly and
-refuses, with `channel_error`, a session past its deadline: the maximum age
-after the handshake, and never later than the maximum age after the holder
-opened it.
+`holder.fetch`, `holder.prepare` and `holder.expect` behave as on a
+`Session`, refusal details included, except that the holder checks no route
+manifest. `holder.maxAgeSeconds` and `holder.idleTtlSeconds` expose the
+lifetimes. Options: `prefix`, `fetch`, `maxAgeSeconds` and `now`. The maximum
+age is the shared object's `maxAgeSeconds`, else the option, else 5 hours (the
+router's default); the option can only shorten a stated one, and neither
+exceeds 24 hours. `openHolder` validates the object strictly and refuses,
+with `channel_error`, a session past its deadline: the maximum age after the
+handshake, and never later than the maximum age after the holder opened it.
+
+A holder cannot verify a new digest: the holder entry point carries no
+verifier. On `router_digest_changed`, the full client verifies the refusal's
+leaf with `routerDigest`, which checks it against the mesh CA you trust and
+returns the allowlist digest it is stamped with (empty when unstamped):
+
+```js
+import { routerDigest } from "@confidential.ai/c8s-verify";
+
+const digest = await routerDigest(err.details.taCertPem, meshCaPem);
+holder.expect = { router: [digest] };
+```
 
 Know what you hand out:
 
@@ -510,21 +525,21 @@ Know what you hand out:
 - **Secrecy.** Every holder can read and forge all of the session's traffic,
   including other holders'. Keep the shared object as you would a key.
 - **Stopping.** Each holder stops using the session on its own on 401
-  `channel_error`, 503 `route_digest_changed` or 503 `router_digest_changed`,
-  on `holder.close()`, and from its deadline: it erases its request secret
+  `channel_error`, sealed or not, on `holder.close()`, and from its deadline: it erases its request secret
   and fails later requests without sending them. Closing one holder leaves
   the others live; when the router ends the session, each holder learns it
   from its own next request.
 - **Clocks.** Holders share no counter: the router orders requests by each
   holder's timestamp. Their clocks must agree within 120 seconds, or the
-  router refuses the laggard's requests with 400 `request_replayed`.
+  router refuses the laggard's requests with 400 `request_expired`.
   `openHolder` refuses a handshake time more than 120 seconds ahead of its
   clock.
 
 [`examples/cloudflare-worker/`](examples/cloudflare-worker/#shared-session-worker)
-runs the handshake in Node once a minute, keeps the shared session in KV and
-sends through a holder in a Worker. The handshake itself does not run on
-Workers: the ML-KEM package compiles its WASM at runtime, which Workers forbid.
+runs the handshake in Node, keeps the shared session and its verified digests
+in KV and sends through a holder in a Worker. The handshake itself does not run
+on Workers: the ML-KEM package compiles its WASM at runtime, which Workers
+forbid.
 
 ## Verifying from what the router publishes
 

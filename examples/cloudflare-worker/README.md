@@ -184,21 +184,41 @@ attest-pq session that `refresh-session.ts` verified.
 3. Next to the same `pins.ts`, run `refresh-session.ts` once a minute from a
    scheduler of yours (cron, a systemd timer) on Node 20.19 or later, with
    `UPSTREAM_BASE_URL`, `FMSPC`, `PCK_CA`, `CF_ACCOUNT_ID`, `KV_NAMESPACE_ID`
-   and `CF_API_TOKEN` (a token allowed to write that namespace) set.
+   and `CF_API_TOKEN` (a token allowed to read and write that namespace) set.
 
-`refresh-session.ts` verifies the router with
-`createPublishedClient(...).connect({ shareable: true })` and writes
-`session.share()` to KV key `c8s:session` through the Cloudflare API. The
-Worker reads that key, opens it with `openHolder` from
-`@confidential.ai/c8s-verify/holder`, and streams the decrypted response
-back. It answers 503 with:
+KV key `c8s:session` holds one record: `session.share()`, the digests the
+refresher verified since the handshake (hex) and the SHA-256 of the mesh CA
+the handshake verified. The Worker reads it, opens the session with
+`openHolder` from `@confidential.ai/c8s-verify/holder`, names the record's
+digests in `holder.expect`, and streams the decrypted response back.
+
+Each run of `refresh-session.ts` acts on what KV holds:
+
+- No session, or one at 0.8 of its maximum age (the bundle's
+  `session_max_age`, 5 hours by default): it verifies the router with
+  `createPublishedClient(...).connect({ shareable: true })` and stores a new
+  record that expires with the session. Rotating early leaves the Worker a
+  live session while the next handshake runs.
+- A digest change the Worker reported: it verifies the new digest and adds it
+  to the record, so the session carries on without a handshake. A route
+  digest must be that of the manifest the router publishes at
+  `/.well-known/c8s/routes` under your operator's keys; a router digest must
+  come, through `routerDigest`, from a mesh leaf issued by the CA the
+  handshake verified. A digest it cannot verify triggers a new handshake,
+  which applies the full policy.
+- A session the router retired: a new handshake.
+
+The Worker reports through KV key `c8s:signal`, writing it only when its
+content changes. It answers 503 with:
 
 - `session_missing` before the first refresh;
-- `session_invalid` when the KV value is not a live shared session;
-- `session_ended` once the router ended the session (HTTP 401
-  `channel_error`, 503 `route_digest_changed` or `router_digest_changed`) or
-  the session passed its 5-hour maximum age. The Worker fails closed on that
-  session until the next refresh stores a new one.
+- `session_invalid` when the record is not a live shared session;
+- `route_digest_changed` or `router_digest_changed` when the router refused
+  the request under a digest not yet verified. The session stays live: once
+  the refresher publishes the new digest, the Worker sends under it;
+- `session_ended` once the router retired the session (HTTP 401
+  `channel_error`) or the session passed its maximum age. The Worker fails
+  closed on that session until the refresher stores a new one.
 
 An upload over 7.75 MiB returns `413 {"error":"upload_too_large"}` unsent: the
 router's 8 MiB limit also covers the headers and the envelope. Any other
@@ -219,9 +239,13 @@ cannot send, returns `502 {"error":"tunnel_failed"}`.
 - **Clocks.** Every holder stamps requests with its own clock, and the router
   refuses a request 120 seconds or more behind the newest it accepted on the
   session. Holders' clocks must agree within 120 seconds.
-- **Idle sessions.** The router retires a session unused for 5 minutes (its
-  default). Refreshing once a minute keeps a fresh one in KV, so an idle
-  Worker fails closed for at most about one refresh interval plus KV
+- **Idle sessions.** The router retires a session unused for its idle TTL
+  (`session_idle_ttl`, 5 minutes by default), and only the router enforces
+  it. The first request after that gets `session_ended` and reports it, so an
+  idle Worker fails closed for about one refresh interval plus KV
+  propagation.
+- **Digest changes.** Requests refused under a new digest fail with 503
+  until the refresher publishes it: about one refresh interval plus KV
   propagation.
 
 *(`examples/` is excluded from the root repo's `tsc`/`eslint` and is compiled

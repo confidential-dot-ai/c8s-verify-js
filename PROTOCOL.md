@@ -860,26 +860,39 @@ already derived may complete.
 **Shared sessions.** The client that ran the handshake may hand the session
 to other holders. Only that client holds the exporter, the X-Wing shared
 secret and the decapsulation key, and it never shares them; a holder gets the
-session ID, the request secret and the handshake time, as this JSON object
+session ID, the request secret, the handshake time and the bundle's
+lifetimes, as this JSON object
 (`Session.share()` writes it, `openHolder` of
 `@confidential.ai/c8s-verify/holder` reads it):
 
 ```json
 { "version": 1, "sessionId": "<b64url, 16 bytes>",
-  "requestSecret": "<b64url, 32 bytes>", "establishedAt": 1800000000 }
+  "requestSecret": "<b64url, 32 bytes>", "establishedAt": 1800000000,
+  "maxAgeSeconds": 18000, "idleTtlSeconds": 300 }
 ```
 
-Both strings are unpadded canonical base64url and `establishedAt` is whole
-Unix seconds; a reader refuses any other field, length or version. The
+Both strings are unpadded canonical base64url; `establishedAt` is whole Unix
+seconds, and `maxAgeSeconds` and `idleTtlSeconds` are positive whole seconds.
+`maxAgeSeconds` is the maximum age the sharing client applied;
+`idleTtlSeconds` is present when the bundle stated it. Both are optional for
+a reader, which refuses any other field, length or version. The
 client keeps the raw request secret only when connected with
 `shareable: true`, and overwrites it when the session ends.
 
 - **Who may hold what.** A holder runs no attestation: it relies on the
   verdict of the party that shared the session. Every holder can read and
   forge all of the session's traffic, including other holders'.
-- **Erasure deadline.** A holder's deadline is the maximum age (default 5
-  hours) after `establishedAt`, and never later than the maximum age after it
-  received the session. `openHolder` refuses a session past it.
+- **Erasure deadline.** A holder's deadline is the maximum age after
+  `establishedAt`, and never later than the maximum age after it received the
+  session. The maximum age is the object's `maxAgeSeconds`, else 5 hours, at
+  most 24 hours; a holder may shorten it. `openHolder` refuses a session past
+  it.
+- **Digest changes.** A holder names verified digests in `expect_route` and
+  `expect_router` as the client does. Verifying them needs the full client:
+  `routerDigest(taCertPem, meshCaPem)` of the main entry point checks a
+  `router_digest_changed` leaf against the mesh CA the handshake trusted and
+  returns its allowlist digest, and a route digest is checked against the
+  route manifest the operator signed.
 - **Stop on error.** Each holder applies the stop rule of
   [Failure handling](#failure-handling) on its own: closing one holder leaves
   the others live, and each learns that the router ended the session from its
