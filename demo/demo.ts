@@ -7,15 +7,9 @@
 import { generateNonce } from "../src/nonce.js"
 import { verifyAttestation, type AttestationResult } from "../src/verify.js"
 import { initVerifier } from "../src/wasm-loader.js"
-import { deriveChannel, generateXWingKeyPair, xwingDecapsulate } from "../src/keyagreement.js"
-import { cborEncode, cborDecode } from "../src/cbor.js"
-import {
-  bytesToBase64Url,
-  base64ToBytes,
-  bytesToBase64,
-  utf8ToBytes,
-  bytesToUtf8,
-} from "../src/base64.js"
+import { deriveSession, generateXWingKeyPair, xwingDecapsulate } from "../src/keyagreement.js"
+import { SESSION_MAX_AGE_SECONDS, Tunnel } from "../src/tunnel.js"
+import { bytesToBase64Url, base64ToBytes, bytesToBase64, bytesToUtf8 } from "../src/base64.js"
 import {
   DEMO_MEASUREMENTS,
   DEMO_REQUIRE_FRESHNESS,
@@ -38,6 +32,7 @@ const STEPS: [string, string][] = [
   ["cert", "Verify the router certificate chains to the mesh CA"],
   ["channel", "Decapsulate (X-Wing) and derive the channel"],
   ["echo", "Send an over-encrypted request"],
+  ["stream", "Stream a response frame by frame"],
 ]
 
 const nodes: Record<string, HTMLElement> = {}
@@ -218,63 +213,61 @@ async function run(): Promise<void> {
         `route digest=${result.routeDigest.slice(0, 32)}… (${result.routePolicy})`,
     )
 
-    // 7. decapsulate the attested ciphertext and derive the channel: no second
-    // round trip — the session went live when the bundle was minted.
+    // 7. decapsulate the attested ciphertext and derive the session secrets:
+    // no second round trip — the session went live when the bundle was minted.
     set("channel", "run")
-    const session_id = bundle.session_id as string
     const sharedSecret = await xwingDecapsulate(keyPair, result.keyExchange.xwingCt)
-    const channel = await deriveChannel(
-      "client",
-      sharedSecret,
-      result.keyAgreementContext,
-      result.keyExchange.sessionId,
-    )
+    const { requestSecret } = await deriveSession(sharedSecret, result.keyAgreementContext)
+    sharedSecret.fill(0)
+    const tunnel = new Tunnel({
+      baseUrl: location.origin,
+      prefix: PREFIX,
+      fetch: fetch.bind(globalThis),
+      sessionId: result.keyExchange.sessionId,
+      requestSecret,
+      expiresAt: Date.now() / 1000 + SESSION_MAX_AGE_SECONDS,
+    })
     set(
       "channel",
       "ok",
       `X-Wing ct ${result.keyExchange.xwingCt.length}B → SHA3-256 combiner → HKDF-SHA256\n` +
-        `→ AES-256-GCM per direction · session ${session_id.slice(0, 16)}…`,
+        `→ request secret → one AES-256-GCM key per request and per response · ` +
+        `session ${tunnel.sessionId.slice(0, 16)}…`,
     )
 
-    // 8. over-encrypted request through the tunnel (full request envelope sealed).
-    // The transport is CBOR end to end (record and envelope), matching the
-    // library's Session.fetch and the mock LB: raw byte bodies, no base64/JSON.
+    // 8. over-encrypted request through the tunnel: method, path, headers and
+    // body are sealed under a fresh request key, the response opens under a
+    // key bound to that request. Session.fetch does the same.
     set("echo", "run")
     const msg = "hello from a browser that verified the enclave 🛡️"
-    const envelope = {
-      method: "POST",
-      path: "/v1/echo",
-      // The router routes by the sealed Host; Session.fetch adds it for you.
-      headers: [
-        ["content-type", "text/plain"],
-        ["host", location.host],
-      ],
-      body: utf8ToBytes(msg),
-    }
-    const rec = await channel.sealRequest(cborEncode(envelope))
-    const echoRes = await fetch(`${PREFIX}/tunnel`, {
+    const echo = await tunnel.fetch("/v1/echo", {
       method: "POST",
       headers: {
-        "content-type": "application/cbor",
-        "x-c8s-session": session_id,
+        "content-type": "text/plain",
       },
-      body: cborEncode({
-        seq: rec.seq,
-        ct: rec.ct,
-      }),
+      body: msg,
     })
-    if (!echoRes.ok) {
-      throw new Error(`tunnel returned HTTP ${echoRes.status}`)
+    set(
+      "echo",
+      "ok",
+      `sent (sealed request): ${JSON.stringify(msg)}\nrecv (opened): ${await echo.text()}`,
+    )
+
+    // 9. a streamed response: each frame authenticates and reaches the page as
+    // the router seals it.
+    set("stream", "run")
+    const events = await tunnel.fetch("/v1/stream")
+    const reader = events.body.getReader()
+    const seen: string[] = []
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) {
+        break
+      }
+      seen.push(bytesToUtf8(value).trim())
+      set("stream", "run", seen.join("\n"))
     }
-    const respRec = cborDecode(new Uint8Array(await echoRes.arrayBuffer())) as unknown as {
-      seq: number
-      ct: Uint8Array
-    }
-    const respEnv = cborDecode(await channel.openResponse(respRec, rec.seq)) as {
-      body?: Uint8Array
-    }
-    const plain = bytesToUtf8(respEnv.body ?? new Uint8Array(0))
-    set("echo", "ok", `sent (sealed envelope): ${JSON.stringify(msg)}\nrecv (opened): ${plain}`)
+    set("stream", "ok", `${seen.join("\n")}\nfinal frame authenticated`)
   } catch (e) {
     // Steps already mark themselves; mark any still-pending as not-reached.
     for (const [id] of STEPS) {

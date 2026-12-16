@@ -15,9 +15,9 @@ import {
 } from "../src/index.js"
 import { C8sVerifyError } from "../src/errors.js"
 import { generateNonce } from "../src/nonce.js"
-import { deriveChannel, generateXWingKeyPair } from "../src/keyagreement.js"
+import { deriveSession, generateXWingKeyPair } from "../src/keyagreement.js"
 import { cborDecode, cborEncode } from "../src/cbor.js"
-import type { WireRecord } from "../src/channel.js"
+import { TunnelServer } from "../src/tunnel-server.js"
 import { injectVerifiers, type AttestationResult, type Verifiers } from "../src/verify.js"
 import { extendRegister } from "../src/rtmr3.js"
 import { base64UrlToBytes, bytesToHex, hexToBytes } from "../src/base64.js"
@@ -286,26 +286,28 @@ interface SentEnvelope {
  * A Session against `baseUrl` whose tunnel stub opens each sealed request,
  * records its envelope, and seals an empty 200 back.
  */
-async function tunnelSession(baseUrl: string, sent: SentEnvelope[]): Promise<Session> {
-  const secret = new Uint8Array(32).fill(0x07)
-  const transcript = new Uint8Array(48).fill(0x33)
+async function tunnelSession(
+  baseUrl: string,
+  sent: SentEnvelope[],
+  clock: { now?: () => number; establishedAt?: number } = {},
+): Promise<Session> {
   const sessionId = new Uint8Array(16).fill(0x0f)
-  const client = await deriveChannel("client", secret, transcript, sessionId)
-  const server = await deriveChannel("server", secret, transcript, sessionId)
+  const { requestSecret, exporter } = await deriveSession(
+    new Uint8Array(32).fill(0x07),
+    new Uint8Array(48).fill(0x33),
+  )
+  const server = new TunnelServer(sessionId, requestSecret)
   const stub = async (_input: RequestInfo | URL, init?: RequestInit) => {
-    const record = cborDecode(init?.body as Uint8Array) as unknown as WireRecord
-    sent.push(cborDecode(await server.openRequest(record)) as unknown as SentEnvelope)
-    const reply = await server.sealResponse(
-      cborEncode({
-        status: 200,
-      }),
-      record.seq,
-    )
+    const opened = await server.openRequest(init?.body as Uint8Array)
+    sent.push(cborDecode(opened.plaintext) as unknown as SentEnvelope)
+    const writer = await server.respond(opened.id)
     return new Response(
-      cborEncode({
-        seq: reply.seq,
-        ct: reply.ct,
-      }),
+      await writer.head(
+        cborEncode({
+          status: 200,
+        }),
+        true,
+      ),
       {
         status: 200,
       },
@@ -315,11 +317,38 @@ async function tunnelSession(baseUrl: string, sent: SentEnvelope[]): Promise<Ses
     baseUrl,
     prefix: "/.well-known/c8s",
     fetch: stub,
-    channel: client,
-    sessionId: "session",
+    sessionId,
+    requestSecret,
+    exporter,
     attestation: {} as AttestationResult,
+    ...clock,
   })
 }
+
+test("a session erases its secret 5 hours after the handshake, and on close", async () => {
+  let now = 1_000_000
+  const sent: SentEnvelope[] = []
+  const session = await tunnelSession("https://lb.test", sent, {
+    now: () => now,
+    establishedAt: now,
+  })
+  now += 5 * 60 * 60 - 1
+  await session.fetch("/")
+  assert.equal(session.ended, undefined)
+  now += 1
+  await assert.rejects(
+    () => session.fetch("/"),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "channel_error",
+  )
+  assert.equal(session.ended, "expired")
+  assert.equal(sent.length, 1)
+
+  const closed = await tunnelSession("https://lb.test", sent)
+  closed.close()
+  assert.equal(closed.ended, "closed")
+  await assert.rejects(() => closed.fetch("/"))
+  assert.equal(sent.length, 1)
+})
 
 const hosts = (envelope: SentEnvelope) =>
   envelope.headers.filter(([name]) => name.toLowerCase() === "host").map(([, value]) => value)

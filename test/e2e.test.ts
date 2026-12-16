@@ -73,8 +73,9 @@ test("end-to-end: identity-bound attestation and transcript-keyed channel", asyn
       body: msg,
     })
     assert.equal(res.status, 200)
-    assert.match(res.text(), /over-encrypted channel/)
-    assert.ok(res.text().includes(JSON.stringify(msg)))
+    const text = await res.text()
+    assert.match(text, /over-encrypted channel/)
+    assert.ok(text.includes(JSON.stringify(msg)))
     assert.equal(res.headers["content-type"], "text/plain; charset=utf-8")
 
     // Duplicate header fields survive the tunnel in both directions: the
