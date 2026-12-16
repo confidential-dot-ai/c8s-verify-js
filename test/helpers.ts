@@ -1,40 +1,40 @@
 // Shared test helpers: load fixtures and build attestation bundles the way the
 // mock LB does, so verification tests can run without an HTTP server.
 
-import { readFile } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
+import { readFile } from "node:fs/promises"
+import { fileURLToPath } from "node:url"
+import { dirname, join } from "node:path"
 
-import { generateXWingKeyPair, xwingEncapsulate, type XWingKeyPair } from "../src/keyagreement.js";
+import { generateXWingKeyPair, xwingEncapsulate, type XWingKeyPair } from "../src/keyagreement.js"
 import {
   bytesToBase64Url,
   base64ToBytes,
   bytesToBase64,
   bytesToHex,
   hexToBytes,
-} from "../src/base64.js";
-import { DEMO_ROUTE_DIGEST } from "../demo/config.js";
-import type { AttestationBundle, Verifiers } from "../src/verify.js";
-import { collateralNeeded, verifyEnvelope } from "../src/wasm-loader.js";
-import type { Evidence } from "../src/hcl.js";
-import { decodePEM } from "../src/pem.js";
-import { mintIdentityProof, mintLBIdentityProof } from "./mint-identity.js";
+} from "../src/base64.js"
+import { DEMO_ROUTE_DIGEST } from "../demo/config.js"
+import type { AttestationBundle, Verifiers } from "../src/verify.js"
+import { collateralNeeded, verifyEnvelope } from "../src/wasm-loader.js"
+import type { Evidence } from "../src/hcl.js"
+import { decodePEM } from "../src/pem.js"
+import { mintIdentityProof, mintLBIdentityProof } from "./mint-identity.js"
 
 // Run from source via tsx (see package.json); this file lives at test/, so the
 // repo root is one directory up (test/ -> repo root).
-const FIX = join(dirname(fileURLToPath(import.meta.url)), "..", "demo", "fixtures");
+const FIX = join(dirname(fileURLToPath(import.meta.url)), "..", "demo", "fixtures")
 
 export interface Fixtures {
-  snpEvidence: Evidence;
-  meshCaPem: string;
-  caKeyPem: string;
-  leafPem: string;
-  leafKeyPem: string;
-  leafDer: Uint8Array;
-  caDer: Uint8Array;
+  snpEvidence: Evidence
+  meshCaPem: string
+  caKeyPem: string
+  leafPem: string
+  leafKeyPem: string
+  leafDer: Uint8Array
+  caDer: Uint8Array
 }
 
-let fixturesPromise: Promise<Fixtures> | undefined;
+let fixturesPromise: Promise<Fixtures> | undefined
 
 /**
  * Load the recorded fixtures once per process; the files are immutable and
@@ -50,8 +50,8 @@ export function loadFixtures(): Promise<Fixtures> {
       readFile(join(FIX, "mesh-ca.key"), "utf8"),
       readFile(join(FIX, "ta-leaf.crt"), "utf8"),
       readFile(join(FIX, "ta-leaf.key"), "utf8"),
-    ]);
-    const evidence = JSON.parse(evidenceJson);
+    ])
+    const evidence = JSON.parse(evidenceJson)
     return {
       snpEvidence: (evidence.evidence ?? evidence) as Evidence,
       meshCaPem,
@@ -60,26 +60,26 @@ export function loadFixtures(): Promise<Fixtures> {
       leafKeyPem,
       leafDer: decodePEM(leafPem, "CERTIFICATE")[0],
       caDer: decodePEM(meshCaPem, "CERTIFICATE")[0],
-    };
+    }
   })().catch((e: unknown) => {
-    fixturesPromise = undefined;
-    throw e;
-  });
-  return fixturesPromise;
+    fixturesPromise = undefined
+    throw e
+  })
+  return fixturesPromise
 }
 
 /** The route digest {@link buildBundle} commits unless told otherwise. */
-export const TEST_ROUTE_DIGEST = hexToBytes(DEMO_ROUTE_DIGEST);
+export const TEST_ROUTE_DIGEST = hexToBytes(DEMO_ROUTE_DIGEST)
 
 export interface BuiltBundle {
-  bundle: AttestationBundle;
+  bundle: AttestationBundle
   /** The client keypair whose ek the bundle echoes. */
-  clientKeyPair: XWingKeyPair;
+  clientKeyPair: XWingKeyPair
   /** The shared secret the server derived when encapsulating. */
-  serverSharedSecret: Uint8Array;
-  sessionId: Uint8Array;
-  meshCaPem: string;
-  transcript: Uint8Array;
+  serverSharedSecret: Uint8Array
+  sessionId: Uint8Array
+  meshCaPem: string
+  transcript: Uint8Array
 }
 
 /**
@@ -95,40 +95,40 @@ export interface BuiltBundle {
 export async function buildBundle(
   nonce: Uint8Array,
   opts: {
-    tamperReport?: boolean;
-    leaf?: { leafPem: string; leafKeyPem: string };
-    ca?: { pem: string; der: Uint8Array };
-    evidence?: Evidence;
-    platform?: string;
-    clientKeyPair?: XWingKeyPair;
+    tamperReport?: boolean
+    leaf?: { leafPem: string; leafKeyPem: string }
+    ca?: { pem: string; der: Uint8Array }
+    evidence?: Evidence
+    platform?: string
+    clientKeyPair?: XWingKeyPair
     // frontDoorMode is the mode the response advertises (default "ta");
     // transcriptFrontDoorMode overrides what the proof/evidence commit, so a
     // test can serve a bundle whose advertised and committed modes disagree.
-    frontDoorMode?: string;
-    transcriptFrontDoorMode?: string;
+    frontDoorMode?: string
+    transcriptFrontDoorMode?: string
     // routeDigest is the digest the transcript commits (default TEST_ROUTE_DIGEST).
-    routeDigest?: Uint8Array;
+    routeDigest?: Uint8Array
   } = {},
 ): Promise<BuiltBundle> {
-  const fixtures = await loadFixtures();
-  const { snpEvidence } = fixtures;
-  const meshCaPem = opts.ca?.pem ?? fixtures.meshCaPem;
-  const caDer = opts.ca?.der ?? fixtures.caDer;
-  const leafPem = opts.leaf?.leafPem ?? fixtures.leafPem;
-  const leafKeyPem = opts.leaf?.leafKeyPem ?? fixtures.leafKeyPem;
-  const leafDer = opts.leaf ? decodePEM(leafPem, "CERTIFICATE")[0] : fixtures.leafDer;
-  const clientKeyPair = opts.clientKeyPair ?? (await generateXWingKeyPair());
-  const { ct, sharedSecret } = await xwingEncapsulate(clientKeyPair.ek);
-  const sessionId = crypto.getRandomValues(new Uint8Array(16));
+  const fixtures = await loadFixtures()
+  const { snpEvidence } = fixtures
+  const meshCaPem = opts.ca?.pem ?? fixtures.meshCaPem
+  const caDer = opts.ca?.der ?? fixtures.caDer
+  const leafPem = opts.leaf?.leafPem ?? fixtures.leafPem
+  const leafKeyPem = opts.leaf?.leafKeyPem ?? fixtures.leafKeyPem
+  const leafDer = opts.leaf ? decodePEM(leafPem, "CERTIFICATE")[0] : fixtures.leafDer
+  const clientKeyPair = opts.clientKeyPair ?? (await generateXWingKeyPair())
+  const { ct, sharedSecret } = await xwingEncapsulate(clientKeyPair.ek)
+  const sessionId = crypto.getRandomValues(new Uint8Array(16))
 
-  const evidence = JSON.parse(JSON.stringify(opts.evidence ?? snpEvidence));
+  const evidence = JSON.parse(JSON.stringify(opts.evidence ?? snpEvidence))
   if (opts.tamperReport) {
-    const rep = base64ToBytes(evidence.attestation_report);
-    rep[200] ^= 0x01;
-    evidence.attestation_report = bytesToBase64(rep);
+    const rep = base64ToBytes(evidence.attestation_report)
+    rep[200] ^= 0x01
+    evidence.attestation_report = bytesToBase64(rep)
   }
 
-  const frontDoorMode = opts.frontDoorMode ?? "ta";
+  const frontDoorMode = opts.frontDoorMode ?? "ta"
   const minted = await mintIdentityProof(
     opts.transcriptFrontDoorMode ?? frontDoorMode,
     clientKeyPair.ek,
@@ -139,7 +139,7 @@ export async function buildBundle(
     caDer,
     opts.routeDigest ?? TEST_ROUTE_DIGEST,
     leafKeyPem,
-  );
+  )
   const bundle: AttestationBundle = {
     ...minted.bundleFields,
     front_door_mode: frontDoorMode,
@@ -151,7 +151,7 @@ export async function buildBundle(
     xwing_ek: bytesToBase64Url(clientKeyPair.ek),
     xwing_ct: bytesToBase64Url(ct),
     session_id: bytesToBase64Url(sessionId),
-  };
+  }
   return {
     bundle,
     clientKeyPair,
@@ -159,7 +159,7 @@ export async function buildBundle(
     sessionId,
     meshCaPem,
     transcript: minted.transcript,
-  };
+  }
 }
 
 /**
@@ -173,15 +173,15 @@ export async function buildLBBundle(
   nonce: Uint8Array,
   servingLeafSha256: Uint8Array,
   opts: {
-    evidence?: Evidence;
-    platform?: string;
-    frontDoorMode?: string;
-    signedServingLeafSha256?: Uint8Array;
-    routeDigest?: Uint8Array;
+    evidence?: Evidence
+    platform?: string
+    frontDoorMode?: string
+    signedServingLeafSha256?: Uint8Array
+    routeDigest?: Uint8Array
   } = {},
 ): Promise<{ bundle: AttestationBundle; meshCaPem: string }> {
-  const fixtures = await loadFixtures();
-  const frontDoorMode = opts.frontDoorMode ?? "acme";
+  const fixtures = await loadFixtures()
+  const frontDoorMode = opts.frontDoorMode ?? "acme"
   const minted = await mintLBIdentityProof(
     frontDoorMode,
     nonce,
@@ -190,7 +190,7 @@ export async function buildLBBundle(
     fixtures.caDer,
     opts.routeDigest ?? TEST_ROUTE_DIGEST,
     fixtures.leafKeyPem,
-  );
+  )
   const bundle: AttestationBundle = {
     ...minted.bundleFields,
     platform: opts.platform ?? "snp",
@@ -199,16 +199,19 @@ export async function buildLBBundle(
     evidence: JSON.parse(JSON.stringify(opts.evidence ?? fixtures.snpEvidence)) as Evidence,
     ta_cert_pem: fixtures.leafPem.trim() + "\n" + fixtures.meshCaPem.trim() + "\n",
     serving_leaf_sha256: bytesToBase64Url(servingLeafSha256),
-  };
-  return { bundle, meshCaPem: fixtures.meshCaPem };
+  }
+  return {
+    bundle,
+    meshCaPem: fixtures.meshCaPem,
+  }
 }
 
 /** How {@link quoting} reports the checks it stands in for. */
 export interface Quoted {
   /** RTMR[3] the quote reports, given the pinned value (hex) if any. */
-  rtmr3: (pin?: string) => string;
+  rtmr3: (pin?: string) => string
   /** The init-data comparison, when pinned; default true. */
-  initDataMatch?: boolean | null;
+  initDataMatch?: boolean | null
 }
 
 /**
@@ -221,22 +224,28 @@ export function quoting(q: Quoted): Verifiers {
   return {
     collateralNeeded,
     async verify(envelope, policiesJson, collateral) {
-      const policies = JSON.parse(policiesJson) as Record<string, Record<string, unknown>>;
-      const [platform] = Object.keys(policies);
-      const { report_data, init_data, rtmr3, ...params } = policies[platform];
+      const policies = JSON.parse(policiesJson) as Record<string, Record<string, unknown>>
+      const [platform] = Object.keys(policies)
+      const { report_data, init_data, rtmr3, ...params } = policies[platform]
       const out = JSON.parse(
-        await verifyEnvelope(envelope, JSON.stringify({ [platform]: params }), collateral),
-      );
+        await verifyEnvelope(
+          envelope,
+          JSON.stringify({
+            [platform]: params,
+          }),
+          collateral,
+        ),
+      )
       const pin =
-        rtmr3 === undefined ? undefined : bytesToHex(base64ToBytes((rtmr3 as string[])[0]));
-      const got = q.rtmr3(pin);
-      out.claims.platform_data.rtmr_3 = got;
-      out.rtmr_match[3] = pin === undefined ? null : pin === got;
-      out.report_data_match = report_data === undefined ? null : true;
+        rtmr3 === undefined ? undefined : bytesToHex(base64ToBytes((rtmr3 as string[])[0]))
+      const got = q.rtmr3(pin)
+      out.claims.platform_data.rtmr_3 = got
+      out.rtmr_match[3] = pin === undefined ? null : pin === got
+      out.report_data_match = report_data === undefined ? null : true
       if (init_data !== undefined) {
-        out.init_data_match = "initDataMatch" in q ? q.initDataMatch : true;
+        out.init_data_match = "initDataMatch" in q ? q.initDataMatch : true
       }
-      return JSON.stringify(out);
+      return JSON.stringify(out)
     },
-  };
+  }
 }

@@ -7,36 +7,44 @@ import initWasm, {
   evaluate,
   verify,
   type InitInput,
-} from "./wasm/attestation_wasm.js";
+} from "./wasm/attestation_wasm.js"
 
 // Resolved only when discovery runs: runtimes without a module URL (Cloudflare
 // Workers) import the .wasm themselves and pass it to initVerifier.
-const wasmUrl = () => new URL("./wasm/attestation_wasm_bg.wasm", import.meta.url);
+const wasmUrl = () => new URL("./wasm/attestation_wasm_bg.wasm", import.meta.url)
 
-let initialised: Promise<void> | null = null;
+let initialised: Promise<void> | null = null
 
-const isNode = typeof process !== "undefined" && process.versions?.node != null;
+const isNode = typeof process !== "undefined" && process.versions?.node != null
 
 /**
  * Initialise the WASM module exactly once. Optionally pass an explicit init input
  * (BufferSource, URL, Response, or WebAssembly.Module) to override discovery.
  */
 export function initVerifier(input?: InitInput): Promise<void> {
-  if (initialised) return initialised;
+  if (initialised) {
+    return initialised
+  }
   initialised = (async () => {
     if (input !== undefined) {
-      await initWasm({ module_or_path: input });
-      return;
+      await initWasm({
+        module_or_path: input,
+      })
+      return
     }
     if (isNode) {
-      const { readFile } = await import("node:fs/promises");
-      const bytes = await readFile(wasmUrl());
-      await initWasm({ module_or_path: bytes });
+      const { readFile } = await import("node:fs/promises")
+      const bytes = await readFile(wasmUrl())
+      await initWasm({
+        module_or_path: bytes,
+      })
     } else {
-      await initWasm({ module_or_path: wasmUrl() });
+      await initWasm({
+        module_or_path: wasmUrl(),
+      })
     }
-  })();
-  return initialised;
+  })()
+  return initialised
 }
 
 /**
@@ -45,8 +53,8 @@ export function initVerifier(input?: InitInput): Promise<void> {
  * `kind` when the evidence is malformed or not genuine.
  */
 export async function collateralNeeded(envelopeJson: string): Promise<string> {
-  await initVerifier();
-  return collateral_needed(envelopeJson);
+  await initVerifier()
+  return collateral_needed(envelopeJson)
 }
 
 /**
@@ -64,8 +72,8 @@ export async function verifyEnvelope(
   policiesJson: string,
   collateralJson: string,
 ): Promise<string> {
-  await initVerifier();
-  return verify(envelopeJson, policiesJson, collateralJson);
+  await initVerifier()
+  return verify(envelopeJson, policiesJson, collateralJson)
 }
 
 /**
@@ -78,6 +86,6 @@ export async function evaluateEnvelope(
   policiesJson: string,
   collateralJson: string,
 ): Promise<string> {
-  await initVerifier();
-  return evaluate(envelopeJson, policiesJson, collateralJson);
+  await initVerifier()
+  return evaluate(envelopeJson, policiesJson, collateralJson)
 }

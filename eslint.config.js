@@ -1,23 +1,12 @@
 // Flat ESLint config. Type-aware linting via typescript-eslint for the whole
 // library, with the unsafe-any / promise rules relaxed in tests and the demo,
 // which deliberately poke at untyped JSON fixtures and DOM event handlers.
-import js from "@eslint/js";
-import tseslint from "typescript-eslint";
-import prettier from "eslint-config-prettier";
+import js from "@eslint/js"
+import tseslint from "typescript-eslint"
+import prettier from "eslint-config-prettier"
+import style from "./eslint.style.js"
 
 export default tseslint.config(
-  {
-    ignores: [
-      "dist/**",
-      "dist-demo/**",
-      "src/wasm/**",
-      "vendor/**",
-      "node_modules/**",
-      "**/fixtures/**",
-      "scripts/**",
-      "examples/**",
-    ],
-  },
   js.configs.recommended,
   ...tseslint.configs.recommendedTypeChecked,
   ...tseslint.configs.stylisticTypeChecked,
@@ -59,4 +48,5 @@ export default tseslint.config(
     },
   },
   prettier,
-);
+  ...style,
+)

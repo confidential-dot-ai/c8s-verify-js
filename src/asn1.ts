@@ -2,7 +2,7 @@
 // Not a general-purpose ASN.1 library; it intentionally supports just the tags
 // and length forms that appear in DER-encoded certificates.
 
-import { C8sVerifyError } from "./errors.js";
+import { C8sVerifyError } from "./errors.js"
 
 export const TAG = {
   BOOLEAN: 0x01,
@@ -18,18 +18,18 @@ export const TAG = {
   IA5_STRING: 0x16,
   UTC_TIME: 0x17,
   GENERALIZED_TIME: 0x18,
-} as const;
+} as const
 
 export interface DERNode {
-  tag: number;
-  constructed: boolean;
-  start: number; // offset of the tag byte
-  headerLen: number; // tag + length bytes
-  contentStart: number;
-  contentEnd: number; // exclusive
-  end: number; // exclusive (== contentEnd)
-  bytes: Uint8Array; // full element incl. header
-  content: Uint8Array; // content only
+  tag: number
+  constructed: boolean
+  start: number // offset of the tag byte
+  headerLen: number // tag + length bytes
+  contentStart: number
+  contentEnd: number // exclusive
+  end: number // exclusive (== contentEnd)
+  bytes: Uint8Array // full element incl. header
+  content: Uint8Array // content only
 }
 
 /**
@@ -37,22 +37,22 @@ export interface DERNode {
  */
 export function readTLV(buf: Uint8Array, offset: number): DERNode {
   if (offset >= buf.length) {
-    throw new C8sVerifyError("invalid_cert", "ASN.1: unexpected end of input");
+    throw new C8sVerifyError("invalid_cert", "ASN.1: unexpected end of input")
   }
-  const tag = buf[offset];
+  const tag = buf[offset]
   // High-tag-number form is not used in certificates; reject it.
   if ((tag & 0x1f) === 0x1f) {
-    throw new C8sVerifyError("invalid_cert", "ASN.1: high-tag-number form unsupported");
+    throw new C8sVerifyError("invalid_cert", "ASN.1: high-tag-number form unsupported")
   }
-  let pos = offset + 1;
+  let pos = offset + 1
   if (pos >= buf.length) {
-    throw new C8sVerifyError("invalid_cert", "ASN.1: truncated length");
+    throw new C8sVerifyError("invalid_cert", "ASN.1: truncated length")
   }
-  let len = buf[pos++];
+  let len = buf[pos++]
   if (len & 0x80) {
-    const numBytes = len & 0x7f;
+    const numBytes = len & 0x7f
     if (numBytes === 0 || numBytes > 4) {
-      throw new C8sVerifyError("invalid_cert", "ASN.1: unsupported length encoding");
+      throw new C8sVerifyError("invalid_cert", "ASN.1: unsupported length encoding")
     }
     // `<<` coerces to int32, so a FOUR-byte length whose top bit is set (e.g.
     // 0xFFFFFFFA) wraps to a NEGATIVE number. That length then passes the
@@ -65,26 +65,26 @@ export function readTLV(buf: Uint8Array, offset: number): DERNode {
     // fewer bytes the value tops out at 0x00FFFFFF — so a leading high bit in a
     // shorter length (0x81 0x80 is a perfectly ordinary 128) stays valid.
     if (numBytes === 4 && pos < buf.length && buf[pos] & 0x80) {
-      throw new C8sVerifyError("invalid_cert", "ASN.1: length exceeds the supported range");
+      throw new C8sVerifyError("invalid_cert", "ASN.1: length exceeds the supported range")
     }
-    len = 0;
+    len = 0
     for (let i = 0; i < numBytes; i++) {
       if (pos >= buf.length) {
-        throw new C8sVerifyError("invalid_cert", "ASN.1: truncated long length");
+        throw new C8sVerifyError("invalid_cert", "ASN.1: truncated long length")
       }
-      len = (len << 8) | buf[pos++];
+      len = (len << 8) | buf[pos++]
     }
   }
-  const contentStart = pos;
-  const contentEnd = contentStart + len;
+  const contentStart = pos
+  const contentEnd = contentStart + len
   // Belt and braces: the high-bit rejection above makes a negative length
   // unreachable, but this is the invariant every caller depends on, so assert it
   // here rather than trusting the arithmetic to stay correct forever.
   if (len < 0) {
-    throw new C8sVerifyError("invalid_cert", "ASN.1: negative length");
+    throw new C8sVerifyError("invalid_cert", "ASN.1: negative length")
   }
   if (contentEnd > buf.length) {
-    throw new C8sVerifyError("invalid_cert", "ASN.1: content exceeds buffer");
+    throw new C8sVerifyError("invalid_cert", "ASN.1: content exceeds buffer")
   }
   return {
     tag,
@@ -96,7 +96,7 @@ export function readTLV(buf: Uint8Array, offset: number): DERNode {
     end: contentEnd,
     bytes: buf.subarray(offset, contentEnd),
     content: buf.subarray(contentStart, contentEnd),
-  };
+  }
 }
 
 /**
@@ -104,58 +104,60 @@ export function readTLV(buf: Uint8Array, offset: number): DERNode {
  */
 export function readChildren(buf: Uint8Array, node: DERNode): DERNode[] {
   if (!node.constructed) {
-    throw new C8sVerifyError("invalid_cert", "ASN.1: expected constructed node");
+    throw new C8sVerifyError("invalid_cert", "ASN.1: expected constructed node")
   }
-  const children: DERNode[] = [];
-  let off = node.contentStart;
+  const children: DERNode[] = []
+  let off = node.contentStart
   while (off < node.contentEnd) {
-    const child = readTLV(buf, off);
+    const child = readTLV(buf, off)
     // Every TLV has at least a tag and a length byte, so a child must end
     // strictly past where it started. Asserting it here means no malformed
     // length can ever turn this loop into a non-terminating one, independently
     // of how readTLV computes its bounds — a loop that does not advance is the
     // difference between a rejected certificate and a dead browser tab.
     if (child.end <= off) {
-      throw new C8sVerifyError("invalid_cert", "ASN.1: element does not advance");
+      throw new C8sVerifyError("invalid_cert", "ASN.1: element does not advance")
     }
-    children.push(child);
-    off = child.end;
+    children.push(child)
+    off = child.end
   }
   // A child that overruns its parent means the lengths disagree; DER says the
   // parent's length is authoritative, so a mismatch is malformed, not a
   // trailing element to be tolerated.
   if (off !== node.contentEnd) {
-    throw new C8sVerifyError("invalid_cert", "ASN.1: child element overruns its parent");
+    throw new C8sVerifyError("invalid_cert", "ASN.1: child element overruns its parent")
   }
-  return children;
+  return children
 }
 
 /**
  * Decode an OID node's content into dotted-decimal string.
  */
 export function decodeOID(content: Uint8Array): string {
-  if (content.length === 0) throw new C8sVerifyError("invalid_cert", "ASN.1: empty OID");
-  const first = content[0];
-  const parts = [Math.floor(first / 40), first % 40];
-  let value = 0;
+  if (content.length === 0) {
+    throw new C8sVerifyError("invalid_cert", "ASN.1: empty OID")
+  }
+  const first = content[0]
+  const parts = [Math.floor(first / 40), first % 40]
+  let value = 0
   for (let i = 1; i < content.length; i++) {
-    value = (value << 7) | (content[i] & 0x7f);
+    value = (value << 7) | (content[i] & 0x7f)
     if ((content[i] & 0x80) === 0) {
-      parts.push(value);
-      value = 0;
+      parts.push(value)
+      value = 0
     }
   }
-  return parts.join(".");
+  return parts.join(".")
 }
 
 /** Number of bytes needed to represent a non-negative integer. */
 function byteWidth(n: number): number {
-  let w = 1;
+  let w = 1
   while (n > 0xff) {
-    n = Math.floor(n / 256);
-    w++;
+    n = Math.floor(n / 256)
+    w++
   }
-  return w;
+  return w
 }
 
 /**
@@ -170,16 +172,16 @@ function byteWidth(n: number): number {
  * load-bearing; this states the rule directly instead.
  */
 export function requireMinimalLength(node: DERNode, what: string): void {
-  const len = node.contentEnd - node.contentStart;
-  const lengthBytes = node.headerLen - 1;
-  const minimal = len < 0x80 ? 1 : 1 + byteWidth(len);
+  const len = node.contentEnd - node.contentStart
+  const lengthBytes = node.headerLen - 1
+  const minimal = len < 0x80 ? 1 : 1 + byteWidth(len)
   if (lengthBytes !== minimal) {
     throw new C8sVerifyError(
       "invalid_cert",
       `${what} uses a non-minimal DER length (${lengthBytes} length octets for ${len} bytes, ` +
         `minimal is ${minimal}): two encodings of one value would let two distinct byte strings ` +
         "yield the same parsed value",
-    );
+    )
   }
 }
 
@@ -187,24 +189,24 @@ export function requireMinimalLength(node: DERNode, what: string): void {
  * Parse a DER time (UTCTime or GeneralizedTime) into a Date.
  */
 export function decodeTime(node: DERNode): Date {
-  const s = new TextDecoder().decode(node.content);
-  let year: number, rest: string;
+  const s = new TextDecoder().decode(node.content)
+  let year: number, rest: string
   if (node.tag === TAG.UTC_TIME) {
     // YYMMDDHHMMSSZ — pivot at 50 per RFC 5280.
-    const yy = parseInt(s.slice(0, 2), 10);
-    year = yy >= 50 ? 1900 + yy : 2000 + yy;
-    rest = s.slice(2);
+    const yy = parseInt(s.slice(0, 2), 10)
+    year = yy >= 50 ? 1900 + yy : 2000 + yy
+    rest = s.slice(2)
   } else if (node.tag === TAG.GENERALIZED_TIME) {
-    year = parseInt(s.slice(0, 4), 10);
-    rest = s.slice(4);
+    year = parseInt(s.slice(0, 4), 10)
+    rest = s.slice(4)
   } else {
-    throw new C8sVerifyError("invalid_cert", `ASN.1: not a time tag (0x${node.tag.toString(16)})`);
+    throw new C8sVerifyError("invalid_cert", `ASN.1: not a time tag (0x${node.tag.toString(16)})`)
   }
-  const mo = parseInt(rest.slice(0, 2), 10);
-  const da = parseInt(rest.slice(2, 4), 10);
-  const ho = parseInt(rest.slice(4, 6), 10);
-  const mi = parseInt(rest.slice(6, 8), 10);
+  const mo = parseInt(rest.slice(0, 2), 10)
+  const da = parseInt(rest.slice(2, 4), 10)
+  const ho = parseInt(rest.slice(4, 6), 10)
+  const mi = parseInt(rest.slice(6, 8), 10)
   const se =
-    rest.length >= 10 && /\d\d/.test(rest.slice(8, 10)) ? parseInt(rest.slice(8, 10), 10) : 0;
-  return new Date(Date.UTC(year, mo - 1, da, ho, mi, se));
+    rest.length >= 10 && /\d\d/.test(rest.slice(8, 10)) ? parseInt(rest.slice(8, 10), 10) : 0
+  return new Date(Date.UTC(year, mo - 1, da, ho, mi, se))
 }

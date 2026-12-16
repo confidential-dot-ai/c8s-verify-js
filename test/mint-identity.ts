@@ -3,9 +3,9 @@
 // both validate the same wire shape. Uses node:crypto signing, so it must
 // never be imported from src/ (browser code only verifies).
 
-import { sign } from "node:crypto";
+import { sign } from "node:crypto"
 
-import { bytesToBase64Url, bytesToHex } from "../src/base64.js";
+import { bytesToBase64Url, bytesToHex } from "../src/base64.js"
 import {
   certificateHashBase64Url,
   IDENTITY_PROOF_ALGORITHM,
@@ -14,19 +14,19 @@ import {
   identityTranscriptHash,
   lbTranscriptHash,
   type MeshIdentityProof,
-} from "../src/identity.js";
+} from "../src/identity.js"
 
 export interface IdentityBundleFields {
-  version: string;
-  front_door_mode: string;
-  route_digest: string;
-  identity_proof: MeshIdentityProof;
+  version: string
+  front_door_mode: string
+  route_digest: string
+  identity_proof: MeshIdentityProof
 }
 
 export interface MintedIdentityProof {
-  transcript: Uint8Array;
-  proof: MeshIdentityProof;
-  bundleFields: IdentityBundleFields;
+  transcript: Uint8Array
+  proof: MeshIdentityProof
+  bundleFields: IdentityBundleFields
 }
 
 /**
@@ -54,7 +54,7 @@ export async function mintIdentityProof(
     leafDer,
     caDer,
     routeDigest,
-  );
+  )
   const proof: MeshIdentityProof = {
     algorithm: IDENTITY_PROOF_ALGORITHM,
     leaf_sha256: await certificateHashBase64Url(leafDer),
@@ -65,7 +65,7 @@ export async function mintIdentityProof(
         dsaEncoding: "der",
       }),
     ),
-  };
+  }
   return {
     transcript,
     proof,
@@ -75,7 +75,7 @@ export async function mintIdentityProof(
       route_digest: bytesToHex(routeDigest),
       identity_proof: proof,
     },
-  };
+  }
 }
 
 /**
@@ -98,15 +98,18 @@ export async function mintLBIdentityProof(
     leafDer,
     caDer,
     routeDigest,
-  );
+  )
   const proof: MeshIdentityProof = {
     algorithm: IDENTITY_PROOF_ALGORITHM,
     leaf_sha256: await certificateHashBase64Url(leafDer),
     mesh_ca_sha256: await certificateHashBase64Url(caDer),
     signature: bytesToBase64Url(
-      sign("sha384", transcript, { key: leafKeyPem, dsaEncoding: "der" }),
+      sign("sha384", transcript, {
+        key: leafKeyPem,
+        dsaEncoding: "der",
+      }),
     ),
-  };
+  }
   return {
     transcript,
     proof,
@@ -116,5 +119,5 @@ export async function mintLBIdentityProof(
       route_digest: bytesToHex(routeDigest),
       identity_proof: proof,
     },
-  };
+  }
 }

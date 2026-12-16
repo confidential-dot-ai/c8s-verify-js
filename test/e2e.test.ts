@@ -1,75 +1,81 @@
-import { test } from "node:test";
-import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
-import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
+import { test } from "node:test"
+import assert from "node:assert/strict"
+import { spawn, type ChildProcess } from "node:child_process"
+import { fileURLToPath } from "node:url"
+import { dirname, join } from "node:path"
 
-import { C8sClient as Client, type C8sClientOptions } from "../src/index.js";
-import { DEMO_MEASUREMENTS, DEMO_REQUIRE_FRESHNESS, DEMO_ROUTE_DIGEST } from "../demo/config.js";
-import { loadFixtures } from "./helpers.js";
-import { fixtureCollateral, OCT_2026, pinClock } from "./collateral.js";
+import { C8sClient as Client, type C8sClientOptions } from "../src/index.js"
+import { DEMO_MEASUREMENTS, DEMO_REQUIRE_FRESHNESS, DEMO_ROUTE_DIGEST } from "../demo/config.js"
+import { loadFixtures } from "./helpers.js"
+import { fixtureCollateral, OCT_2026, pinClock } from "./collateral.js"
 
 /** C8sClient with the recorded collateral of its fixture. */
 class C8sClient extends Client {
   constructor(o: C8sClientOptions) {
-    super({ ...fixtureCollateral(o.platform), ...o });
+    super({ ...fixtureCollateral(o.platform), ...o })
   }
 }
 
-pinClock(OCT_2026);
+pinClock(OCT_2026)
 
 // Run from source via tsx; the repo root is one directory up (test/ -> root),
 // and the mock LB server is a TypeScript source run through the tsx loader.
-const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..")
 
 /** Start the mock LB on an ephemeral port; resolve once it logs readiness. */
 function startServer(port: number): Promise<ChildProcess> {
   const child = spawn(process.execPath, ["--import", "tsx", join(ROOT, "demo", "server.ts")], {
-    env: { ...process.env, PORT: String(port) },
+    env: {
+      ...process.env,
+      PORT: String(port),
+    },
     stdio: ["ignore", "pipe", "inherit"],
-  });
+  })
   return new Promise((resolve, reject) => {
     const t = setTimeout(() => {
-      child.kill();
-      reject(new Error("server did not start in time"));
-    }, 8000);
+      child.kill()
+      reject(new Error("server did not start in time"))
+    }, 8000)
     child.stdout?.on("data", (d: Buffer) => {
       if (d.toString().includes("listening")) {
-        clearTimeout(t);
-        resolve(child);
+        clearTimeout(t)
+        resolve(child)
       }
-    });
-    child.on("exit", (code) => reject(new Error(`server exited early (${code})`)));
-  });
+    })
+    child.on("exit", (code) => reject(new Error(`server exited early (${code})`)))
+  })
 }
 
 test("end-to-end: identity-bound attestation and transcript-keyed channel", async () => {
-  const port = 8900 + Math.floor(Math.random() * 200);
-  const server = await startServer(port);
+  const port = 8900 + Math.floor(Math.random() * 200)
+  const server = await startServer(port)
   try {
-    const { meshCaPem } = await loadFixtures();
+    const { meshCaPem } = await loadFixtures()
     const client = new C8sClient({
       baseUrl: `http://localhost:${port}`,
       measurements: DEMO_MEASUREMENTS,
       requireFreshness: DEMO_REQUIRE_FRESHNESS,
       meshCaPem,
       routeDigests: [DEMO_ROUTE_DIGEST],
-    });
-    const session = await client.connect();
-    assert.equal(session.attestation.platform, "snp");
-    assert.equal(session.attestation.measurement, DEMO_MEASUREMENTS[0]);
-    assert.equal(session.attestation.identityBound, false); // recorded evidence
-    assert.equal(session.attestation.keyAgreementContext.length, 48);
-    assert.equal(session.attestation.cert.subjectCN, "lb.demo.c8s.local");
-    assert.equal(session.attestation.trustClass, "specific-cluster"); // meshCaPem pinned
-    assert.equal(session.attestation.routeDigest, DEMO_ROUTE_DIGEST);
+    })
+    const session = await client.connect()
+    assert.equal(session.attestation.platform, "snp")
+    assert.equal(session.attestation.measurement, DEMO_MEASUREMENTS[0])
+    assert.equal(session.attestation.identityBound, false) // recorded evidence
+    assert.equal(session.attestation.keyAgreementContext.length, 48)
+    assert.equal(session.attestation.cert.subjectCN, "lb.demo.c8s.local")
+    assert.equal(session.attestation.trustClass, "specific-cluster") // meshCaPem pinned
+    assert.equal(session.attestation.routeDigest, DEMO_ROUTE_DIGEST)
 
-    const msg = "round-trip over the post-quantum channel";
-    const res = await session.fetch("/v1/echo", { method: "POST", body: msg });
-    assert.equal(res.status, 200);
-    assert.match(res.text(), /over-encrypted channel/);
-    assert.ok(res.text().includes(JSON.stringify(msg)));
-    assert.equal(res.headers["content-type"], "text/plain; charset=utf-8");
+    const msg = "round-trip over the post-quantum channel"
+    const res = await session.fetch("/v1/echo", {
+      method: "POST",
+      body: msg,
+    })
+    assert.equal(res.status, 200)
+    assert.match(res.text(), /over-encrypted channel/)
+    assert.ok(res.text().includes(JSON.stringify(msg)))
+    assert.equal(res.headers["content-type"], "text/plain; charset=utf-8")
 
     // Duplicate header fields survive the tunnel in both directions: the
     // mock echoes the request's pairs into the response.
@@ -80,25 +86,25 @@ test("end-to-end: identity-bound attestation and transcript-keyed channel", asyn
         ["cookie", "b=2"],
       ],
       body: "dup",
-    });
+    })
     assert.deepEqual(
       dup.headersList.filter(([name]) => name === "cookie"),
       [
         ["cookie", "a=1"],
         ["cookie", "b=2"],
       ],
-    );
-    assert.equal(dup.headers.cookie, "a=1"); // collapsed view keeps the first value
+    )
+    assert.equal(dup.headers.cookie, "a=1") // collapsed view keeps the first value
 
     // The retired endpoint and the query selectors are explicit 400s — no
     // alias, no downgrade.
-    const retired = await fetch(`http://localhost:${port}/.well-known/c8s/attestation?nonce=x`);
-    assert.equal(retired.status, 400);
+    const retired = await fetch(`http://localhost:${port}/.well-known/c8s/attestation?nonce=x`)
+    assert.equal(retired.status, 400)
     const selector = await fetch(
       `http://localhost:${port}/.well-known/c8s/attest-pq?nonce=x&pq=false`,
-    );
-    assert.equal(selector.status, 400);
+    )
+    assert.equal(selector.status, 400)
   } finally {
-    server.kill();
+    server.kill()
   }
-});
+})

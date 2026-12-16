@@ -9,117 +9,132 @@
 // AES-256-GCM over-encryption channel — is real. Because the recorded report_data
 // can never match a fresh transcript, the demo explicitly disables freshness.
 
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { readFile } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
-import { dirname, join, normalize, extname } from "node:path";
-import { Buffer } from "node:buffer";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
+import { readFile } from "node:fs/promises"
+import { fileURLToPath } from "node:url"
+import { dirname, join, normalize, extname } from "node:path"
+import { Buffer } from "node:buffer"
 
-import { deriveChannel, xwingEncapsulate, XWING_EK_BYTES } from "../src/keyagreement.js";
-import { type Channel, type WireRecord } from "../src/channel.js";
-import { cborEncode, cborDecode, type CborValue } from "../src/cbor.js";
+import { deriveChannel, xwingEncapsulate, XWING_EK_BYTES } from "../src/keyagreement.js"
+import { type Channel, type WireRecord } from "../src/channel.js"
+import { cborEncode, cborDecode, type CborValue } from "../src/cbor.js"
 import {
   bytesToBase64Url,
   base64UrlToBytes,
   hexToBytes,
   utf8ToBytes,
   bytesToUtf8,
-} from "../src/base64.js";
-import { decodePEM } from "../src/pem.js";
-import { NONCE_BYTES } from "../src/nonce.js";
-import { mintIdentityProof } from "../test/mint-identity.js";
-import { DEMO_RECORDED_CRL, DEMO_ROUTE_DIGEST, DEMO_SNP_CRL } from "./config.js";
+} from "../src/base64.js"
+import { decodePEM } from "../src/pem.js"
+import { NONCE_BYTES } from "../src/nonce.js"
+import { mintIdentityProof } from "../test/mint-identity.js"
+import { DEMO_RECORDED_CRL, DEMO_ROUTE_DIGEST, DEMO_SNP_CRL } from "./config.js"
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
+const __dirname = dirname(fileURLToPath(import.meta.url))
 // Run from source via tsx; this file lives at demo/, so the repo root — the
 // static root, also holding demo/fixtures — is one directory up.
-const REPO = join(__dirname, ".."); // package root, served statically
-const FIX = join(REPO, "demo", "fixtures");
-const PORT = Number(process.env.PORT ?? 8799);
+const REPO = join(__dirname, "..") // package root, served statically
+const FIX = join(REPO, "demo", "fixtures")
+const PORT = Number(process.env.PORT ?? 8799)
 
 // ---- load fixtures ----------------------------------------------------------
-const evidence = JSON.parse(await readFile(join(FIX, "snp-evidence-genoa.json"), "utf8"));
-const snpEvidence = evidence.evidence ?? evidence; // tolerate wrapped or bare
-const meshCaPem = await readFile(join(FIX, "mesh-ca.crt"), "utf8");
-const leafPem = await readFile(join(FIX, "ta-leaf.crt"), "utf8");
-const leafKeyPem = await readFile(join(FIX, "ta-leaf.key"), "utf8");
+const evidence = JSON.parse(await readFile(join(FIX, "snp-evidence-genoa.json"), "utf8"))
+const snpEvidence = evidence.evidence ?? evidence // tolerate wrapped or bare
+const meshCaPem = await readFile(join(FIX, "mesh-ca.crt"), "utf8")
+const leafPem = await readFile(join(FIX, "ta-leaf.crt"), "utf8")
+const leafKeyPem = await readFile(join(FIX, "ta-leaf.key"), "utf8")
 // Bundle the leaf followed by the mesh CA so the client can chain leaf -> CA.
-const taCertPem = leafPem.trim() + "\n" + meshCaPem.trim() + "\n";
-const leafDer = decodePEM(leafPem, "CERTIFICATE")[0];
-const caDer = decodePEM(meshCaPem, "CERTIFICATE")[0];
+const taCertPem = leafPem.trim() + "\n" + meshCaPem.trim() + "\n"
+const leafDer = decodePEM(leafPem, "CERTIFICATE")[0]
+const caDer = decodePEM(meshCaPem, "CERTIFICATE")[0]
 
-let liveCrl: { bytes: Uint8Array; fetchedAt: number } | undefined;
+let liveCrl: { bytes: Uint8Array; fetchedAt: number } | undefined
 // AMD KDS rate-limits; one fetch an hour is plenty for a CRL.
-const LIVE_CRL_TTL_MS = 60 * 60 * 1000;
+const LIVE_CRL_TTL_MS = 60 * 60 * 1000
 
 /**
  * The AMD Genoa VCEK CRL: AMD KDS's current one, else the recorded one. With
  * DEMO_RECORDED_CRL=1 (browser-check) always the recorded one.
  */
 async function genoaCrl(): Promise<Uint8Array> {
-  if (process.env.DEMO_RECORDED_CRL === "1") return readFile(join(REPO, DEMO_RECORDED_CRL));
-  if (liveCrl !== undefined && Date.now() - liveCrl.fetchedAt < LIVE_CRL_TTL_MS) {
-    return liveCrl.bytes;
+  if (process.env.DEMO_RECORDED_CRL === "1") {
+    return readFile(join(REPO, DEMO_RECORDED_CRL))
   }
-  let why: string;
+  if (liveCrl !== undefined && Date.now() - liveCrl.fetchedAt < LIVE_CRL_TTL_MS) {
+    return liveCrl.bytes
+  }
+  let why: string
   try {
     const res = await fetch("https://kdsintf.amd.com/vcek/v1/Genoa/crl", {
       signal: AbortSignal.timeout(5000),
-    });
+    })
     if (res.ok) {
-      liveCrl = { bytes: new Uint8Array(await res.arrayBuffer()), fetchedAt: Date.now() };
-      return liveCrl.bytes;
+      liveCrl = {
+        bytes: new Uint8Array(await res.arrayBuffer()),
+        fetchedAt: Date.now(),
+      }
+      return liveCrl.bytes
     }
-    why = `HTTP ${res.status}`;
+    why = `HTTP ${res.status}`
   } catch (e) {
-    why = String(e);
+    why = String(e)
   }
-  if (liveCrl !== undefined) return liveCrl.bytes;
-  console.error(
-    "AMD KDS CRL unavailable (%s): serving the recorded CRL, which may be expired",
-    why,
-  );
-  return readFile(join(REPO, DEMO_RECORDED_CRL));
+  if (liveCrl !== undefined) {
+    return liveCrl.bytes
+  }
+  console.error("AMD KDS CRL unavailable (%s): serving the recorded CRL, which may be expired", why)
+  return readFile(join(REPO, DEMO_RECORDED_CRL))
 }
 
 // ---- session state ----------------------------------------------------------
 interface SessionEntry {
-  channel: Channel;
-  createdAt: number;
+  channel: Channel
+  createdAt: number
 }
-const sessions = new Map<string, SessionEntry>();
-const TTL_MS = 5 * 60 * 1000;
+const sessions = new Map<string, SessionEntry>()
+const TTL_MS = 5 * 60 * 1000
 
 function sweep(): void {
-  const now = Date.now();
-  for (const [k, v] of sessions) if (now - v.createdAt > TTL_MS) sessions.delete(k);
+  const now = Date.now()
+  for (const [k, v] of sessions) {
+    if (now - v.createdAt > TTL_MS) {
+      sessions.delete(k)
+    }
+  }
 }
 
 // ---- helpers ----------------------------------------------------------------
 function json(res: ServerResponse, status: number, obj: unknown): void {
-  const body = JSON.stringify(obj);
+  const body = JSON.stringify(obj)
   res.writeHead(status, {
     "content-type": "application/json",
     "content-length": Buffer.byteLength(body),
-  });
-  res.end(body);
+  })
+  res.end(body)
 }
 function text(res: ServerResponse, status: number, body: string, type = "text/plain"): void {
-  res.writeHead(status, { "content-type": type });
-  res.end(body);
+  res.writeHead(status, {
+    "content-type": type,
+  })
+  res.end(body)
 }
 function cbor(res: ServerResponse, status: number, obj: unknown): void {
-  const body = Buffer.from(cborEncode(obj));
-  res.writeHead(status, { "content-type": "application/cbor", "content-length": body.length });
-  res.end(body);
+  const body = Buffer.from(cborEncode(obj))
+  res.writeHead(status, {
+    "content-type": "application/cbor",
+    "content-length": body.length,
+  })
+  res.end(body)
 }
 async function readBodyBytes(req: IncomingMessage): Promise<Uint8Array> {
-  const chunks: Buffer[] = [];
-  for await (const c of req) chunks.push(c as Buffer);
-  return new Uint8Array(Buffer.concat(chunks));
+  const chunks: Buffer[] = []
+  for await (const c of req) {
+    chunks.push(c as Buffer)
+  }
+  return new Uint8Array(Buffer.concat(chunks))
 }
 async function readBody(req: IncomingMessage): Promise<string> {
-  return Buffer.from(await readBodyBytes(req)).toString("utf8");
+  return Buffer.from(await readBodyBytes(req)).toString("utf8")
 }
 
 const MIME: Record<string, string> = {
@@ -130,27 +145,31 @@ const MIME: Record<string, string> = {
   ".wasm": "application/wasm",
   ".css": "text/css; charset=utf-8",
   ".map": "application/json",
-};
+}
 
 async function serveStatic(res: ServerResponse, urlPath: string): Promise<void> {
   // Map "/" to the demo page; everything else resolves under the package root.
-  const rel = urlPath === "/" ? "demo/index.html" : urlPath.replace(/^\/+/, "");
-  const abs = normalize(join(REPO, rel));
-  if (!abs.startsWith(REPO)) return text(res, 403, "forbidden"); // path traversal guard
+  const rel = urlPath === "/" ? "demo/index.html" : urlPath.replace(/^\/+/, "")
+  const abs = normalize(join(REPO, rel))
+  if (!abs.startsWith(REPO)) {
+    return text(res, 403, "forbidden")
+  } // path traversal guard
   try {
-    const data = await readFile(abs);
-    res.writeHead(200, { "content-type": MIME[extname(abs)] ?? "application/octet-stream" });
-    res.end(data);
+    const data = await readFile(abs)
+    res.writeHead(200, {
+      "content-type": MIME[extname(abs)] ?? "application/octet-stream",
+    })
+    res.end(data)
   } catch {
-    text(res, 404, "not found");
+    text(res, 404, "not found")
   }
 }
 
 // ---- request router ---------------------------------------------------------
 const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
   try {
-    const url = new URL(req.url ?? "/", `http://${req.headers.host}`);
-    const p = url.pathname;
+    const url = new URL(req.url ?? "/", `http://${req.headers.host}`)
+    const p = url.pathname
 
     // The retired endpoint and its query selectors: an explicit 400, no alias
     // or downgrade — mirroring the real sidecar's post-cutover behavior.
@@ -158,7 +177,7 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
       return json(res, 400, {
         error: "invalid_request",
         message: "the /attestation endpoint is retired; use /attest-pq",
-      });
+      })
     }
 
     // The pre-client-first GET shape: an explicit 400, mirroring the sidecar.
@@ -166,42 +185,48 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
       return json(res, 400, {
         error: "invalid_request",
         message: "attest-pq is client-first: POST a JSON body with nonce and xwing_ek",
-      });
+      })
     }
 
     if (req.method === "POST" && p === "/.well-known/c8s/attest-pq") {
-      sweep();
-      const body = JSON.parse(await readBody(req)) as { nonce?: string; xwing_ek?: string };
+      sweep()
+      const body = JSON.parse(await readBody(req)) as { nonce?: string; xwing_ek?: string }
       if (typeof body.nonce !== "string" || typeof body.xwing_ek !== "string") {
-        return json(res, 400, { error: "invalid_request", message: "missing nonce or xwing_ek" });
+        return json(res, 400, {
+          error: "invalid_request",
+          message: "missing nonce or xwing_ek",
+        })
       }
-      let nonce: Uint8Array;
-      let xwingEk: Uint8Array;
+      let nonce: Uint8Array
+      let xwingEk: Uint8Array
       try {
-        nonce = base64UrlToBytes(body.nonce);
-        xwingEk = base64UrlToBytes(body.xwing_ek);
+        nonce = base64UrlToBytes(body.nonce)
+        xwingEk = base64UrlToBytes(body.xwing_ek)
       } catch {
-        return json(res, 400, { error: "invalid_request", message: "fields are not base64url" });
+        return json(res, 400, {
+          error: "invalid_request",
+          message: "fields are not base64url",
+        })
       }
       if (nonce.length !== NONCE_BYTES) {
         return json(res, 400, {
           error: "invalid_request",
           message: `nonce must be ${NONCE_BYTES} bytes, got ${nonce.length}`,
-        });
+        })
       }
       if (xwingEk.length !== XWING_EK_BYTES) {
         return json(res, 400, {
           error: "invalid_request",
           message: `xwing_ek must be ${XWING_EK_BYTES} bytes, got ${xwingEk.length}`,
-        });
+        })
       }
 
       // Encapsulate to the client's key and commit the whole exchange in the
       // transcript. A real LB asks the hardware to bind this transcript into
       // report_data; the recorded fixture cannot, so report_data_match is
       // always false against the mock.
-      const { ct, sharedSecret } = await xwingEncapsulate(xwingEk);
-      const sessionId = crypto.getRandomValues(new Uint8Array(16));
+      const { ct, sharedSecret } = await xwingEncapsulate(xwingEk)
+      const sessionId = crypto.getRandomValues(new Uint8Array(16))
       const minted = await mintIdentityProof(
         "ta",
         xwingEk,
@@ -212,10 +237,13 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         caDer,
         hexToBytes(DEMO_ROUTE_DIGEST),
         leafKeyPem,
-      );
-      const channel = await deriveChannel("server", sharedSecret, minted.transcript, sessionId);
-      const sessionIdB64 = bytesToBase64Url(sessionId);
-      sessions.set(sessionIdB64, { channel, createdAt: Date.now() });
+      )
+      const channel = await deriveChannel("server", sharedSecret, minted.transcript, sessionId)
+      const sessionIdB64 = bytesToBase64Url(sessionId)
+      sessions.set(sessionIdB64, {
+        channel,
+        createdAt: Date.now(),
+      })
       const bundle: Record<string, unknown> = {
         ...minted.bundleFields,
         platform: "snp",
@@ -226,8 +254,8 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         xwing_ek: body.xwing_ek,
         xwing_ct: bytesToBase64Url(ct),
         session_id: sessionIdB64,
-      };
-      return json(res, 200, bundle);
+      }
+      return json(res, 200, bundle)
     }
 
     // The retired two-step handshake: an explicit 400, mirroring the sidecar.
@@ -235,40 +263,51 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
       return json(res, 400, {
         error: "invalid_request",
         message: "the handshake endpoint is gone: attest-pq establishes the session in one POST",
-      });
+      })
     }
 
     // Over-encryption termination: open the sealed request envelope, "forward"
     // to the backend (echo here), and seal the response back. A real LB forwards
     // the reconstructed plaintext request to the upstream over the raTLS mesh.
     if (req.method === "POST" && p === "/.well-known/c8s/tunnel") {
-      const sid = req.headers["x-c8s-session"];
-      const entry = typeof sid === "string" ? sessions.get(sid) : undefined;
-      if (!entry) return json(res, 401, { error: "channel_error", message: "no session" });
-      const channel = entry.channel;
-      let record: WireRecord;
-      try {
-        record = cborDecode(await readBodyBytes(req)) as unknown as WireRecord;
-      } catch {
-        return json(res, 400, { error: "channel_error", message: "invalid record" });
+      const sid = req.headers["x-c8s-session"]
+      const entry = typeof sid === "string" ? sessions.get(sid) : undefined
+      if (!entry) {
+        return json(res, 401, {
+          error: "channel_error",
+          message: "no session",
+        })
       }
-      let plaintext: Uint8Array;
+      const channel = entry.channel
+      let record: WireRecord
       try {
-        plaintext = await channel.openRequest(record);
+        record = cborDecode(await readBodyBytes(req)) as unknown as WireRecord
       } catch {
-        return json(res, 400, { error: "channel_error", message: "decrypt failed" });
+        return json(res, 400, {
+          error: "channel_error",
+          message: "invalid record",
+        })
+      }
+      let plaintext: Uint8Array
+      try {
+        plaintext = await channel.openRequest(record)
+      } catch {
+        return json(res, 400, {
+          error: "channel_error",
+          message: "decrypt failed",
+        })
       }
       const env = cborDecode(plaintext) as {
-        method?: string;
-        path?: string;
-        headers?: CborValue;
-        body?: Uint8Array;
-      };
+        method?: string
+        path?: string
+        headers?: CborValue
+        body?: Uint8Array
+      }
       // Mirror the router: exactly one sealed Host and no Upgrade, or 400; a
       // target not in origin form matches no route, 404.
       const sealedNames = (Array.isArray(env.headers) ? env.headers : []).map((pair) =>
         Array.isArray(pair) && typeof pair[0] === "string" ? pair[0].toLowerCase() : "",
-      );
+      )
       const refusal: [number, string] | undefined =
         sealedNames.filter((name) => name === "host").length !== 1
           ? [400, "the sealed request must carry exactly one Host header"]
@@ -276,19 +315,25 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
             ? [400, "the tunnel does not carry protocol upgrades"]
             : typeof env.path !== "string" || !env.path.startsWith("/")
               ? [404, "404 page not found"]
-              : undefined;
+              : undefined
       if (refusal !== undefined) {
         const sealed = await channel.sealResponse(
-          cborEncode({ status: refusal[0], body: utf8ToBytes(refusal[1]) }),
+          cborEncode({
+            status: refusal[0],
+            body: utf8ToBytes(refusal[1]),
+          }),
           record.seq,
-        );
-        return cbor(res, 200, { seq: sealed.seq, ct: sealed.ct });
+        )
+        return cbor(res, 200, {
+          seq: sealed.seq,
+          ct: sealed.ct,
+        })
       }
-      const body = env.body ?? new Uint8Array(0);
+      const body = env.body ?? new Uint8Array(0)
       const reply = utf8ToBytes(
         `LB enclave received ${body.length} bytes over the over-encrypted channel for ` +
           `${env.method} ${env.path}: ${JSON.stringify(bytesToUtf8(body))}`,
-      );
+      )
       // Echo the request's header pairs after content-type, so a client can
       // see its duplicate fields survive the round trip.
       const respEnv: Record<string, CborValue> = {
@@ -298,27 +343,37 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
           ...(Array.isArray(env.headers) ? env.headers : []),
         ],
         body: reply,
-      };
-      const out = await channel.sealResponse(cborEncode(respEnv), record.seq);
-      return cbor(res, 200, { seq: out.seq, ct: out.ct });
+      }
+      const out = await channel.sealResponse(cborEncode(respEnv), record.seq)
+      return cbor(res, 200, {
+        seq: out.seq,
+        ct: out.ct,
+      })
     }
 
     if (req.method === "GET" && p === DEMO_SNP_CRL) {
-      const crl = await genoaCrl();
-      res.writeHead(200, { "content-type": "application/pkix-crl" });
-      return res.end(crl);
+      const crl = await genoaCrl()
+      res.writeHead(200, {
+        "content-type": "application/pkix-crl",
+      })
+      return res.end(crl)
     }
 
     // Static demo assets (index.html, /dist/*, /wasm/*, /node_modules/*).
-    if (req.method === "GET") return serveStatic(res, p);
+    if (req.method === "GET") {
+      return serveStatic(res, p)
+    }
 
-    text(res, 405, "method not allowed");
+    text(res, 405, "method not allowed")
   } catch (e) {
-    console.error("request failed: %s %s", req.method, req.url, e);
-    json(res, 500, { error: "internal", message: "internal server error" });
+    console.error("request failed: %s %s", req.method, req.url, e)
+    json(res, 500, {
+      error: "internal",
+      message: "internal server error",
+    })
   }
-});
+})
 
 server.listen(PORT, () => {
-  console.log(`mock C8s LB listening on http://localhost:${PORT}  (open this in a browser)`);
-});
+  console.log(`mock C8s LB listening on http://localhost:${PORT}  (open this in a browser)`)
+})
