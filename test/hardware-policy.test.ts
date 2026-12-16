@@ -62,6 +62,18 @@ test("a pin for another platform is refused before the verifier runs", async () 
       platform: "az-tdx",
       hostDataPin: BINDING_PIN,
     },
+    {
+      platform: "az-snp",
+      generation: "milan",
+    },
+    {
+      platform: "az-snp",
+      hostDataPin: BINDING_PIN,
+    },
+    {
+      platform: "tdx",
+      generation: "milan",
+    },
   ]
   for (const c of cases) {
     const { verify, ran } = refusing()
@@ -86,6 +98,15 @@ test("each platform's defaults reach the verifier", async () => {
     {
       platform: "tdx",
       tcbStatuses: ["UpToDate"] as const,
+    },
+    {
+      platform: "snp",
+      generation: "milan",
+      hostDataPin: BINDING_PIN,
+    },
+    {
+      platform: "az-snp",
+      initData: new Uint8Array(32),
     },
   ]
   for (const c of cases) {
