@@ -20,11 +20,11 @@ async function headerCode(file: string): Promise<string> {
   return header.replace(/^\/\/ ?/gm, "");
 }
 
-// Each `new C8sClient(...)` and `verifyEvidence(...)` call, comments removed,
-// so a comment naming the option does not stand in for it.
 function calls(code: string): string[] {
   const found = [];
-  for (const m of code.matchAll(/new C8sClient\(|verifyEvidence\(/g)) {
+  for (const m of code.matchAll(
+    /(?:new C8sClient|createPinnedClient|createPublishedClient|verifyEvidence)\(/g,
+  )) {
     let depth = 0;
     let end = m.index + m[0].length - 1;
     for (; end < code.length; end++) {
