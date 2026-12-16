@@ -11,6 +11,7 @@
 // ties the manifest to one an attested router applied, but the standalone
 // verdict of verifyPublishedRoutes does; keep the schema in step with c8s.
 
+import * as z from "zod/mini"
 import { readChildren, readTLV, decodeOID, TAG } from "./asn1.js"
 import { bytesToBase64, bytesToBase64Url, bytesToHex, utf8ToBytes } from "./base64.js"
 import { subtle } from "./crypto-env.js"
@@ -1138,23 +1139,47 @@ function selects(m: Manifest, host: string, target: string): boolean {
 // Rollback floor
 // ---------------------------------------------------------------------------
 
-/** Validate a caller-supplied floor. */
-export function validateRouteFloor(floor: RouteFloor | undefined): void {
-  if (floor === undefined) {
-    return
+const RouteFloorSchema = z.object({
+  revision: z.int().check(z.minimum(1), z.maximum(Number.MAX_SAFE_INTEGER)),
+  digest: z.string().check(z.regex(ROUTE_DIGEST_HEX)),
+})
+
+const MALFORMED_ROUTE_FLOOR =
+  "routeFloor must be { revision: integer from 1 to 2^53-1, digest: 64 lowercase hex }"
+
+/** Read the caller's floor option once; a getter that throws makes the floor malformed. */
+export function readRouteFloor(opts: { routeFloor?: RouteFloor }): RouteFloor | undefined {
+  try {
+    return opts.routeFloor
+  } catch (cause) {
+    fail("invalid_request", MALFORMED_ROUTE_FLOOR, { cause })
   }
-  if (
-    typeof floor !== "object" ||
-    floor === null ||
-    !Number.isSafeInteger(floor.revision) ||
-    floor.revision < 1 ||
-    typeof floor.digest !== "string" ||
-    !ROUTE_DIGEST_HEX.test(floor.digest)
-  ) {
-    fail(
-      "invalid_request",
-      "routeFloor must be { revision: integer from 1 to 2^53-1, digest: 64 lowercase hex }",
-    )
+}
+
+/** Parse a caller-supplied floor; the copy is what the client keeps. */
+export function parseRouteFloor(floor: RouteFloor | undefined): RouteFloor | undefined {
+  if (floor === undefined) {
+    return undefined
+  }
+  if (typeof floor !== "object" || floor === null) {
+    fail("invalid_request", MALFORMED_ROUTE_FLOOR)
+  }
+  const parsed = RouteFloorSchema.safeParse(readRouteFloorFields(floor))
+  if (!parsed.success) {
+    fail("invalid_request", MALFORMED_ROUTE_FLOOR)
+  }
+  return parsed.data
+}
+
+/** Read each floor field once; a field that cannot be read makes the floor malformed. */
+function readRouteFloorFields(floor: RouteFloor): Record<keyof RouteFloor, unknown> {
+  try {
+    return {
+      revision: floor.revision,
+      digest: floor.digest,
+    }
+  } catch (cause) {
+    fail("invalid_request", MALFORMED_ROUTE_FLOOR, { cause })
   }
 }
 

@@ -12,6 +12,8 @@
 
 import { generateNonce } from "./nonce.js"
 import {
+  copyList,
+  readMinTcb,
   requireVerified,
   validateCollateralPolicy,
   validatePins,
@@ -52,8 +54,9 @@ import {
   MAX_ROUTE_PUBLICATION_BYTES,
   checkRouteFloor,
   importRouteOperatorKeys,
+  parseRouteFloor,
   parseRouteOperatorKeys,
-  validateRouteFloor,
+  readRouteFloor,
   verifySignedRoutes,
   type PublishedRoutes,
   type RouteFloor,
@@ -414,6 +417,7 @@ export class C8sClient {
     } else if (opts.operatorKeys !== undefined) {
       fail("invalid_request", "operatorKeys requires taImages")
     }
+    const tdxTcbStatuses = copyList(opts.tdxTcbStatuses)
     if (opts.taCollateral !== undefined) {
       if (this.taImages === undefined) {
         fail("invalid_request", "taCollateral requires taImages")
@@ -421,12 +425,13 @@ export class C8sClient {
       if (opts.taCollateral === null || typeof opts.taCollateral !== "object") {
         fail("invalid_request", "taCollateral must be an object")
       }
-      const { tdxCollateral, tdxTcbStatuses } = opts.taCollateral
+      const { tdxCollateral } = opts.taCollateral
+      const taTcbStatuses = copyList(opts.taCollateral.tdxTcbStatuses)
       validateCollateral(false, true, "tdx", { tdxCollateral })
-      validateTdxTcbPolicy(true, "tdx", tdxTcbStatuses)
+      validateTdxTcbPolicy(true, "tdx", taTcbStatuses)
       this.taCollateral = {
         tdxCollateral: tdxCollateral ?? opts.tdxCollateral,
-        tdxTcbStatuses: tdxTcbStatuses ?? opts.tdxTcbStatuses,
+        tdxTcbStatuses: taTcbStatuses ?? tdxTcbStatuses,
       }
     }
     // At least one anchor: a pinned mesh CA (specific-cluster), pinned
@@ -444,22 +449,25 @@ export class C8sClient {
           "against the mesh leaf's matched-workload stamp (deployment-class), or both",
       )
     }
-    validateRouteDigests(opts.routeDigests)
-    if (opts.routeDigests !== undefined && opts.routeOperatorKeys !== undefined) {
+    const routeDigests = copyList(opts.routeDigests)
+    const routeOperatorKeys = opts.routeOperatorKeys
+    validateRouteDigests(routeDigests)
+    if (routeDigests !== undefined && routeOperatorKeys !== undefined) {
       throw new C8sVerifyError(
         "invalid_request",
         "pass one of routeDigests and routeOperatorKeys: each is a complete route digest check",
       )
     }
-    if (opts.routeFloor !== undefined && opts.routeOperatorKeys === undefined) {
+    const routeFloor = readRouteFloor(opts)
+    if (routeFloor !== undefined && routeOperatorKeys === undefined) {
       throw new C8sVerifyError("invalid_request", "routeFloor requires routeOperatorKeys")
     }
-    validateRouteFloor(opts.routeFloor)
-    if (opts.routeOperatorKeys !== undefined) {
-      this.routeKeys = importRouteOperatorKeys(parseRouteOperatorKeys(opts.routeOperatorKeys))
+    const floor = parseRouteFloor(routeFloor)
+    if (routeOperatorKeys !== undefined) {
+      this.routeKeys = importRouteOperatorKeys(parseRouteOperatorKeys(routeOperatorKeys))
       // connect awaits it; until then, keep a rejection from going unhandled.
       this.routeKeys.catch(() => undefined)
-      this.floor = opts.routeFloor && { ...opts.routeFloor }
+      this.floor = floor
     }
     let baseUrl = opts.baseUrl
     while (baseUrl.endsWith("/")) {
@@ -492,19 +500,19 @@ export class C8sClient {
       initDataHash: opts.initDataHash,
       sandboxId: opts.sandboxId,
       tdxImage: opts.tdxImage,
-      minTcb: opts.minTcb,
+      minTcb: readMinTcb(opts),
       snpCrl: opts.snpCrl,
       snpVlekCrl: opts.snpVlekCrl,
       tdxCollateral: opts.tdxCollateral,
-      tdxTcbStatuses: opts.tdxTcbStatuses,
-      routeDigests: opts.routeDigests,
+      tdxTcbStatuses,
+      routeDigests,
     }
     const platform = this.policy.platform ?? (this.taImages === undefined ? "snp" : "tdx")
     validatePlatform(platform)
     if (this.taImages === undefined) {
       validatePins(this.policy)
     }
-    validateCollateralPolicy(platform, this.policy)
+    this.policy.minTcb = validateCollateralPolicy(platform, this.policy).minTcb
   }
 
   private _url(path: string): string {
