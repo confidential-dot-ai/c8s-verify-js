@@ -1,5 +1,5 @@
-import wasm from "c8s-verify/wasm/attestation_wasm_bg.wasm";
-import { createPublishedClient, initVerifier, type TdxCollateral } from "c8s-verify";
+import wasm from "@confidential.ai/c8s-verify/wasm/attestation_wasm_bg.wasm";
+import { createPublishedClient, initVerifier, type TdxCollateral } from "@confidential.ai/c8s-verify";
 import { OPERATOR_KEYS_PEM, TA_IMAGES_JSON } from "./pins";
 import { type CachedVerdict, validateCachedVerdict } from "./verdict"
 

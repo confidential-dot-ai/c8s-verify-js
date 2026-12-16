@@ -1,9 +1,9 @@
 {
-  "name": "c8s-verify",
-  "version": "0.3.0",
+  "name": "@confidential.ai/c8s-verify",
+  "version": "0.1.0",
   "description": "Verify that a remote API is running in a C8s TEE-attested cluster, and establish a post-quantum over-encrypted channel to the attested Load Balancer.",
   "type": "module",
-  "license": "Apache-2.0",
+  "license": "MIT OR Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/confidential-dot-ai/c8s-verify-js.git"
@@ -37,6 +37,8 @@
     "dist",
     "src",
     "!src/wasm",
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
     "PROTOCOL.md",
     "README.md"
   ],
@@ -63,7 +65,7 @@
     "zod": "4.6.7"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=20.19.0"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.4",
