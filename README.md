@@ -247,7 +247,8 @@ error envelope, `details.code`. On 401 `channel_error`, 503
 the session: the `Session` erases its request secret, `session.ended` names
 the code, and later requests fail without being sent, so the embedding app
 re-runs `client.connect()` to attest a fresh session. The `Session` also
-erases its secret 5 hours after the handshake and on `session.close()`.
+erases its secret on `session.close()`, and on its first use (a request or
+`session.ended`) 5 hours or more after the handshake.
 On 400 `request_replayed` the router refused a request ID it had already
 accepted, whose first copy may have run, or a timestamp 120 seconds or more
 behind the newest it accepted: check the clocks of the session's holders. `session.exporter` exposes the

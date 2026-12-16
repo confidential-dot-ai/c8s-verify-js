@@ -808,8 +808,8 @@ authenticates its backend.
 A non-200 response from the tunnel endpoint is not authenticated: it is an
 availability signal. The router answers with its JSON error envelope
 (`{"error": "<code>", "message": "..."}`), except for errors nginx answers
-itself (413, 429, 5xx pages). `Session.fetch` reads at most 4 KiB of the body
-and fails with `channel_error`, `details.status` and, for the envelope,
+itself (413, 429, 5xx pages). `Session.fetch` stops reading the body once it
+holds 4 KiB, parses only that prefix, and fails with `channel_error`, `details.status` and, for the envelope,
 `details.code`. A holder MUST stop using a session that returns 401
 `channel_error`, 503 `route_digest_changed` or 503 `router_digest_changed`:
 it marks the session ended, erases its request secret, and fails later

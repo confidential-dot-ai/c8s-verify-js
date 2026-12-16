@@ -789,8 +789,9 @@ export class C8sClient {
  * An established, verified, over-encrypted session with the LB. It erases its
  * request secret once closed, once the router ends the session (HTTP 401
  * `channel_error`, 503 `route_digest_changed` or `router_digest_changed`),
- * and 5 hours after the handshake, the router's default maximum age; later
- * requests fail with `channel_error` without being sent.
+ * and on its first use 5 hours or more after the handshake, the router's
+ * default maximum age; later requests fail with `channel_error` without being
+ * sent.
  */
 export class Session {
   readonly baseUrl: string
