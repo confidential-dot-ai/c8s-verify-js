@@ -42,12 +42,40 @@ export interface Rtmr3Binding extends BindingPin {
   journal?: string[]
 }
 
-/** A validated copy of `list`, a list of canonical digests. */
-function digests(name: string, list: unknown): string[] {
-  if (!Array.isArray(list) || list.length > MAX_EXTENDS) {
+/** The own `length` of `list` if it is an array of at most MAX_EXTENDS entries. */
+function boundedLength(name: string, list: unknown): number {
+  const length: unknown = Array.isArray(list)
+    ? Object.getOwnPropertyDescriptor(list, "length")?.value
+    : undefined
+  if (typeof length !== "number" || length > MAX_EXTENDS) {
     fail("invalid_request", `${name} must be an array of at most ${MAX_EXTENDS} digests`)
   }
-  const copy = [...(list as unknown[])]
+  return length
+}
+
+/** The data value at `index` of `list`, read without running caller code. */
+function ownEntry(name: string, list: object, index: number): unknown {
+  const entry = Object.getOwnPropertyDescriptor(list, index)
+  if (entry === undefined || !Object.hasOwn(entry, "value")) {
+    fail("invalid_request", `${name} entry ${index} is missing or an accessor`)
+  }
+  return entry.value
+}
+
+/** A copy of `list`'s indexed entries, bypassing any custom iterator. */
+function indexedEntries(name: string, list: unknown): unknown[] {
+  const length = boundedLength(name, list)
+  return Array.from(
+    {
+      length,
+    },
+    (_, i) => ownEntry(name, list as object, i),
+  )
+}
+
+/** A validated copy of `list`, a list of canonical digests. */
+function digests(name: string, list: unknown): string[] {
+  const copy = indexedEntries(name, list)
   for (const d of copy) {
     if (typeof d !== "string" || !CANONICAL_SHA256_DIGEST.test(d)) {
       fail(

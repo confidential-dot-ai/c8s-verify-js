@@ -151,6 +151,47 @@ test("an RTMR[3] binding pin holds for the anchor and the quoted digests", async
   }
 })
 
+test("an RTMR[3] binding pin reads indexed entries, not a custom iterator", async () => {
+  const shortIterator = [...manifest.digests]
+  shortIterator[Symbol.iterator] = () => manifest.digests.slice(0, 3).values()
+  assert.equal(await rtmr3Expected(ANCHOR, shortIterator), manifest.expected_rtmr3_hex)
+  const r = await verifyEvidence(EVIDENCE, {
+    ...PINNED,
+    rtmr3Binding: {
+      anchor: ANCHOR,
+      extends: shortIterator,
+    },
+  })
+  assert.deepEqual(r.rtmr3Extends, manifest.digests)
+})
+
+test("an RTMR[3] binding pin with a missing or accessor entry is refused", async () => {
+  const missing = [...manifest.digests]
+  Reflect.deleteProperty(missing, 1)
+  const accessor = [...manifest.digests]
+  Object.defineProperty(accessor, 1, {
+    get: () => manifest.digests[1],
+  })
+  for (const [name, list] of [
+    ["missing", missing],
+    ["accessor", accessor],
+  ] as const) {
+    await assert.rejects(
+      verifyEvidence(EVIDENCE, {
+        ...PINNED,
+        rtmr3Binding: {
+          anchor: ANCHOR,
+          extends: list,
+        },
+      }),
+      (e: unknown) =>
+        code("invalid_request")(e) && (e as Error).message.includes("missing or an accessor"),
+      name,
+    )
+    await assert.rejects(rtmr3Expected(ANCHOR, list), code("invalid_request"), name)
+  }
+})
+
 test("an RTMR[3] binding pin the quote does not hold fails with rtmr3_denied", async () => {
   const other = "-----BEGIN PUBLIC KEY-----\nnot the anchor\n-----END PUBLIC KEY-----\n"
   const cases: { name: string; pin: VerifyEvidenceOptions["rtmr3Binding"]; failure: string }[] = [
