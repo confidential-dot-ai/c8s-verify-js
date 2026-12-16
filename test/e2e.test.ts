@@ -105,6 +105,34 @@ test("end-to-end: identity-bound attestation and transcript-keyed channel", asyn
       `http://localhost:${port}/.well-known/c8s/attest-pq?nonce=x&pq=false`,
     )
     assert.equal(selector.status, 400)
+
+    // The client's clock stamps requests and runs the session's deadline.
+    let now = Math.floor(Date.now() / 1000)
+    const clocked = await new C8sClient({
+      baseUrl: `http://localhost:${port}`,
+      measurements: DEMO_MEASUREMENTS,
+      requireFreshness: DEMO_REQUIRE_FRESHNESS,
+      meshCaPem,
+      routeDigests: [DEMO_ROUTE_DIGEST],
+      now: () => now,
+    }).connect()
+    assert.equal(
+      (
+        await clocked.fetch("/v1/echo", {
+          method: "POST",
+          body: "x",
+        })
+      ).status,
+      200,
+    )
+    now += 5 * 60 * 60
+    await assert.rejects(
+      clocked.fetch("/v1/echo", {
+        method: "POST",
+        body: "x",
+      }),
+    )
+    assert.equal(clocked.ended, "expired")
   } finally {
     server.kill()
   }

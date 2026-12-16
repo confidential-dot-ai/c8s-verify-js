@@ -236,7 +236,8 @@ authenticate. Read the body from `res.body`, a `ReadableStream<Uint8Array>`
 opened frame by frame as you read it, or with `await res.bytes()` or
 `await res.text()`. A response cut short errors the stream with
 `channel_error`, even after earlier bytes were delivered. Pass `signal` to
-abort the request; cancelling `res.body` cancels the outer response.
+abort the request: the request, or a body still being read, rejects with the
+signal's reason. Cancelling `res.body` cancels the outer response.
 
 The LB keeps the session for its `--session-ttl` idle window (default 5
 minutes, refreshed on use) and retires it unconditionally at
@@ -248,7 +249,9 @@ the session: the `Session` erases its request secret, `session.ended` names
 the code, and later requests fail without being sent, so the embedding app
 re-runs `client.connect()` to attest a fresh session. The `Session` also
 erases its secret on `session.close()`, and on its first use (a request or
-`session.ended`) 5 hours or more after the handshake.
+`session.ended`) 5 hours or more after the handshake. Both the deadline and
+request timestamps read the client's `now` option (Unix seconds), which
+defaults to the system clock.
 On 400 `request_replayed` the router refused a request ID it had already
 accepted, whose first copy may have run, or a timestamp 120 seconds or more
 behind the newest it accepted: check the clocks of the session's holders. `session.exporter` exposes the

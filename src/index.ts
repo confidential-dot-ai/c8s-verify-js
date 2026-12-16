@@ -178,6 +178,8 @@ export interface C8sClientOptions {
   workloadName?: string
   at?: Date
   fetch?: typeof fetch
+  /** The session clock, in Unix seconds: request timestamps and the erasure deadline. */
+  now?: () => number
   wellKnownPrefix?: string
   /**
    * Expected TDX RTMR[3] (96 hex chars), pinned out of band. Optional but
@@ -375,6 +377,7 @@ export class C8sClient {
   private readonly published: PublishedCache = {}
   private readonly operatorKeys: string = ""
   private readonly taCollateral?: CollateralPolicy
+  private readonly now: () => number
   private floor?: RouteFloor
 
   constructor(opts: C8sClientOptions) {
@@ -466,6 +469,7 @@ export class C8sClient {
       throw new C8sVerifyError("invalid_request", "no fetch implementation available")
     }
     this.fetch = f
+    this.now = opts.now ?? (() => Date.now() / 1000)
     this.policy = {
       measurements: opts.measurements,
       platform: opts.platform,
@@ -636,7 +640,7 @@ export class C8sClient {
    * derive the over-encrypted channel. The session is live on return.
    */
   async connect(): Promise<Session> {
-    const establishedAt = Date.now() / 1000
+    const establishedAt = this.now()
     const keyPair = await generateXWingKeyPair()
     const { attestation, routes } = await this.attest(
       (nonce) => this.fetchAttestation(nonce, keyPair),
@@ -660,6 +664,7 @@ export class C8sClient {
       attestation,
       routes,
       establishedAt,
+      now: this.now,
     })
   }
 
