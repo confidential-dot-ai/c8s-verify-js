@@ -232,13 +232,19 @@ async function parseKey(pem: string, at: string): Promise<Key> {
   return keys[0]
 }
 
-/** Whether one of keys signed body (operatorauth.VerifyDetached). */
-async function signedBy(keys: Key[], body: Uint8Array, sig: string): Promise<boolean> {
-  const der = goBase64(sig.trim(), STD_ALPHABET, true)
+/** A chain entry's raw body and the detached signature over it. */
+interface SignedEntry {
+  body: Uint8Array
+  sig: string
+}
+
+/** Whether one of keys signed the entry's body (operatorauth.VerifyDetached). */
+async function signedBy(keys: Key[], entry: SignedEntry): Promise<boolean> {
+  const der = goBase64(entry.sig.trim(), STD_ALPHABET, true)
   if (der === undefined || der.length === 0) {
     return false
   }
-  const data = concatBytes(SIGN_DOMAIN, body)
+  const data = concatBytes(SIGN_DOMAIN, entry.body)
   for (const { key, curve } of keys) {
     try {
       const raw = ecdsaDerToRaw(der, CURVE_BYTES[curve])
@@ -263,9 +269,9 @@ async function signedBy(keys: Key[], body: Uint8Array, sig: string): Promise<boo
 }
 
 /** Verify one entry after state (undefined: the genesis) and return the state after it. */
-async function apply(state: State | undefined, body: Uint8Array, sig: string): Promise<State> {
+async function apply(state: State | undefined, entry: SignedEntry): Promise<State> {
   const b = decoding("entry body", () => {
-    const get = object(parseStrictJson(body), "entry body", [
+    const get = object(parseStrictJson(entry.body), "entry body", [
       "v",
       "cluster",
       "seq",
@@ -287,7 +293,7 @@ async function apply(state: State | undefined, body: Uint8Array, sig: string): P
   })
   const at = `entry ${b.seq} (${b.type})`
   const payload = (names: string[]) => decoding(at, () => object(b.payload, at, names))
-  const entryHash = bytesToHex(sha256(concatBytes(ENTRY_DOMAIN, body)))
+  const entryHash = bytesToHex(sha256(concatBytes(ENTRY_DOMAIN, entry.body)))
   let next: State
   if (state === undefined) {
     if (b.seq !== 0 || b.prev !== "0".repeat(64) || b.type !== "genesis") {
@@ -304,7 +310,7 @@ async function apply(state: State | undefined, body: Uint8Array, sig: string): P
       caPem: str(get("ca_key"), "ca_key"),
     }))
     const operatorKeys = await parseKeys(operatorPem, "genesis operator keys")
-    if (!(await signedBy(operatorKeys, body, sig))) {
+    if (!(await signedBy(operatorKeys, entry))) {
       denied("genesis: signature does not verify")
     }
     checkEndpoints(endpoints)
@@ -339,7 +345,7 @@ async function apply(state: State | undefined, body: Uint8Array, sig: string): P
   if (b.type === "member") {
     signers = [...signers, ...(await Promise.all(state.members.map((m) => parseKey(m, at))))]
   }
-  if (!(await signedBy(signers, body, sig))) {
+  if (!(await signedBy(signers, entry))) {
     denied(`entry ${b.seq}: signature does not verify`)
   }
   next = {
@@ -554,7 +560,7 @@ async function getBytes(f: typeof fetch, url: string): Promise<Uint8Array> {
 
 interface Chain {
   state: State
-  genesis: { body: Uint8Array; sig: string }
+  genesis: SignedEntry
   /** The digest of every allowlist of the chain. */
   policies: string[]
 }
@@ -579,7 +585,7 @@ async function readChain(f: typeof fetch, url: string, kept?: Chain): Promise<Ch
       if (list?.kind !== "array") {
         throw new Error("entries must be an array")
       }
-      return list.items.map((e, i) => {
+      return list.items.map((e, i): SignedEntry => {
         const get = object(e, `entries[${i}]`, ["body", "sig"])
         return {
           body: base64(get("body"), "body"),
@@ -595,7 +601,7 @@ async function readChain(f: typeof fetch, url: string, kept?: Chain): Promise<Ch
     }
     for (const e of entries) {
       genesis ??= e
-      state = await apply(state, e.body, e.sig)
+      state = await apply(state, e)
       if (state.policy !== undefined && state.policySeq === state.seq) {
         policies.push(`sha256:${await allowlistDigestHex(state.policy)}`)
       }
@@ -661,7 +667,7 @@ export async function publishedPolicy(
   // signature ties the chain to your operator. A kept chain keeps its genesis.
   if (kept.chain === undefined) {
     const keys = await parseKeys(operatorKeys, "operatorKeys")
-    if (!(await signedBy(keys, chain.genesis.body, chain.genesis.sig))) {
+    if (!(await signedBy(keys, chain.genesis))) {
       denied("the chain's genesis is signed by none of the operator keys you trust")
     }
   }
