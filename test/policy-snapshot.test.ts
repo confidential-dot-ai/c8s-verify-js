@@ -278,7 +278,20 @@ test("a hidden or inherited undefined register reaches validation", () => {
       1: REG("a"),
     },
   )
-  for (const rtmrs of [hidden, inherited]) {
+  const selfDeleting = Object.defineProperty(
+    {
+      1: REG("a"),
+    },
+    2,
+    {
+      get(this: Record<string, unknown>) {
+        delete this[2]
+        return undefined
+      },
+      configurable: true,
+    },
+  )
+  for (const rtmrs of [hidden, inherited, selfDeleting]) {
     const copy = snapshotPolicy({ rtmrs }).rtmrs as object
     assert.ok(Object.hasOwn(copy, "2"))
   }
@@ -312,30 +325,48 @@ test("an empty measurement list stays empty", () => {
   )
 })
 
-test("a list hiding its entries behind a zero length does not empty the allowlist", () => {
-  const measurements = new Proxy([REG("a")], {
+test("a list whose length disagrees with its entries does not empty the allowlist", () => {
+  const hidden = new Proxy([REG("a")], {
     get(target, key) {
       return key === "length" ? 0 : (Reflect.get(target, key) as unknown)
     },
   })
-  let kept: unknown
-  try {
-    kept = snapshotPolicy({ measurements }).measurements
-  } catch (e) {
-    kept = e instanceof C8sVerifyError && e.code
+  const inverted = new Proxy([] as string[], {
+    get(target, key) {
+      if (key === "length") {
+        return 1
+      }
+      return key === "0" ? REG("a") : (Reflect.get(target, key) as unknown)
+    },
+  })
+  for (const measurements of [hidden, inverted]) {
+    let kept: unknown
+    try {
+      kept = snapshotPolicy({ measurements }).measurements
+    } catch (e) {
+      kept = e instanceof C8sVerifyError && e.code
+    }
+    assert.ok(kept === "invalid_request" || String(kept) === REG("a"), String(kept))
   }
-  assert.ok(kept === "invalid_request" || String(kept) === REG("a"), String(kept))
 })
 
 test("a sparse list is refused at its first hole, before later entries are read", () => {
   let reads = 0
   const sparse = () =>
-    Object.defineProperty(new Array<string>(3), 2, {
-      get() {
-        reads += 1
-        throw new Error("read past the hole")
+    new Proxy(
+      Object.defineProperty(new Array<string>(3), 2, {
+        get() {
+          reads += 1
+          throw new Error("read past the hole")
+        },
+      }),
+      {
+        ownKeys(target) {
+          reads += 1
+          return Reflect.ownKeys(target)
+        },
       },
-    })
+    )
   for (const policy of [
     {
       measurements: sparse(),

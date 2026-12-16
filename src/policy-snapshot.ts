@@ -35,16 +35,24 @@ function isIndexFrom(key: string | symbol, length: number): boolean {
   return typeof key === "string" && /^(?:0|[1-9]\d*)$/.test(key) && Number(key) >= length
 }
 
-/** The list's own length, refused when an own indexed entry lies beyond it. */
+/** The list's own length, refused unless the observed length agrees with it. */
 function listLength(list: unknown[]): number {
   const length: unknown = Object.getOwnPropertyDescriptor(list, "length")?.value
-  if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0) {
+  if (
+    typeof length !== "number" ||
+    !Number.isSafeInteger(length) ||
+    length < 0 ||
+    list.length !== length
+  ) {
     throw new TypeError("invalid pin list length")
   }
-  if (Reflect.ownKeys(list).some((key) => isIndexFrom(key, length))) {
+  return length
+}
+
+function rejectEntriesBeyond(list: unknown[], length: number): void {
+  if (list[length] !== undefined || Reflect.ownKeys(list).some((key) => isIndexFrom(key, length))) {
     throw new TypeError("a list has entries beyond its length")
   }
-  return length
 }
 
 /**
@@ -60,6 +68,7 @@ function copyList(value: unknown, copyEntry: Copy): unknown {
   for (let i = 0; i < length; i++) {
     copy.push(copyEntry(value[i]))
   }
+  rejectEntriesBeyond(value, length)
   return copy
 }
 
@@ -110,8 +119,9 @@ function copyInheritedRegister(
   rtmrs: Record<string, unknown>,
   key: string,
 ): void {
+  const present = key in rtmrs
   const register = rtmrs[key]
-  if (register !== undefined || key in rtmrs) {
+  if (present || register !== undefined) {
     copy[key] = register
   }
 }
