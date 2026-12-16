@@ -16,7 +16,7 @@ import {
   type AttestLBOptions,
   type VerifyPolicy,
 } from "../src/verify.js";
-import { base64UrlToBytes, bytesToHex } from "../src/base64.js";
+import { base64UrlToBytes, bytesToHex, hexToBytes } from "../src/base64.js";
 import { C8sVerifyError } from "../src/errors.js";
 import { generateNonce } from "../src/nonce.js";
 import { DEMO_MEASUREMENTS } from "../demo/config.js";
@@ -159,4 +159,89 @@ test("attestLB GETs attest-lb with a fresh nonce and returns the verdict", async
   assert.equal(r.verdict, "verified");
   assert.equal(r.servingLeafSha256, bytesToHex(LEAF));
   await assert.rejects(client.attestLB(OTHER_LEAF), code("identity_binding"));
+});
+
+const VECTORS = join(dirname(fileURLToPath(import.meta.url)), "..", "test-vectors");
+
+interface RouteVectors {
+  operator_public_key_pem: string;
+  valid: { envelope: string; route_digest: string; revision: number }[];
+}
+
+function lbRouteNode(routeDigests: string[], publications: string[]): typeof fetch {
+  let attests = 0;
+  let fetches = 0;
+  return async (input) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    if (url.pathname.endsWith("/.well-known/c8s/routes")) {
+      const body = publications[fetches++];
+      if (body === undefined) throw new Error("unexpected publication fetch");
+      return new Response(body, { status: 200 });
+    }
+    if (url.pathname.endsWith("/.well-known/c8s/attest-lb")) {
+      const digest = routeDigests[attests++];
+      if (digest === undefined) throw new Error("unexpected attest-lb call");
+      const nonce = base64UrlToBytes(url.searchParams.get("nonce") ?? "");
+      const { evidence } = JSON.parse(
+        await readFile(join(FIXTURES, "c8s-verify-v1", "tdx-bundle.json"), "utf8"),
+      ) as { evidence: AttestationBundle["evidence"] };
+      const { bundle } = await buildLBBundle(nonce, LEAF, {
+        evidence,
+        platform: "tdx",
+        routeDigest: hexToBytes(digest),
+      });
+      return Response.json(bundle);
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+}
+
+test("attestLB re-fetches a mismatched route publication and raises the floor", async () => {
+  const v = JSON.parse(
+    await readFile(join(VECTORS, "route_v2_vectors.json"), "utf8"),
+  ) as RouteVectors;
+  const [r12, r13] = v.valid;
+  const { meshCaPem } = await buildLBBundle(generateNonce(), LEAF);
+  const client = injectVerifiers(
+    new Client({
+      ...fixtureCollateral("tdx"),
+      baseUrl: "http://lb.test",
+      meshCaPem,
+      platform: "tdx",
+      tdxImage: TDX_IMAGE,
+      routeOperatorKeys: v.operator_public_key_pem,
+      fetch: lbRouteNode([r13.route_digest], [r12.envelope, r13.envelope]),
+    }),
+    quoting({ rtmr3: () => "00".repeat(48) }),
+  );
+  const r = await client.attestLB(LEAF);
+  assert.equal(r.routePolicy, "operator-signed");
+  assert.equal(r.routeRevision, r13.revision);
+  assert.equal(r.routeDigest, r13.route_digest);
+  assert.deepEqual(client.routeFloor, { revision: r13.revision, digest: r13.route_digest });
+});
+
+test("attestLB retries once when the first route publication is below the floor", async () => {
+  const v = JSON.parse(
+    await readFile(join(VECTORS, "route_v2_vectors.json"), "utf8"),
+  ) as RouteVectors;
+  const [r12, r13] = v.valid;
+  const { meshCaPem } = await buildLBBundle(generateNonce(), LEAF);
+  const client = injectVerifiers(
+    new Client({
+      ...fixtureCollateral("tdx"),
+      baseUrl: "http://lb.test",
+      meshCaPem,
+      platform: "tdx",
+      tdxImage: TDX_IMAGE,
+      routeOperatorKeys: v.operator_public_key_pem,
+      routeFloor: { revision: r13.revision, digest: r13.route_digest },
+      fetch: lbRouteNode([r12.route_digest, r13.route_digest], [r12.envelope, r13.envelope]),
+    }),
+    quoting({ rtmr3: () => "00".repeat(48) }),
+  );
+  const r = await client.attestLB(LEAF);
+  assert.equal(r.routeRevision, r13.revision);
+  assert.equal(r.routeDigest, r13.route_digest);
+  assert.deepEqual(client.routeFloor, { revision: r13.revision, digest: r13.route_digest });
 });

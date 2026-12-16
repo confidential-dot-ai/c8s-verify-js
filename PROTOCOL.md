@@ -308,19 +308,23 @@ failure:
 | F5 | The claims carry numeric `iat` and `exp` with `exp` − `iat` in (0, 300] seconds (c8s `MaxTokenValidity`, both truncated to whole seconds), `htm` `PUT`, `htu` `/routes`, and `pbh`, the unpadded base64url SHA-256 of the decoded manifest bytes. Whether `exp` or `nbf` has passed is not checked: the token authorized a past write. | `route_manifest_denied` |
 | F6 | The manifest bytes satisfy the `c8s.routes/v1` schema of c8s `pkg/routes`. | `route_manifest_denied` |
 
-Then the connection is checked in this order:
+Then the connection is checked in this order (the same C1–C4 steps, including
+the below-floor single retry and floor raising, apply to `attest-lb` once its
+transcript verifies; `attest-lb` derives no channel and creates no router
+session):
 
 | Step | Check | Error code |
 |---|---|---|
 | C1 | SHA-256 of the first manifest equals the transcript's `route_digest`. If not, the client fetches once more (F1–F6) and continues with that manifest. A first fetch that fails F1–F6 is final, as in `c8s verify`. | — |
 | C2 | The re-fetched manifest's digest equals the transcript's `route_digest`. | `route_denied` |
-| C3 | After the channel is derived, the manifest's revision is not below the client's floor. If it is, the whole connection is retried once, since a replica may lag behind; a second failure is final, with `details.reason` `below_floor`. | `route_manifest_denied` |
+| C3 | After the channel is derived (or after the transcript verifies, for `attest-lb`), the manifest's revision is not below the client's floor. If it is, the whole handshake is retried once, since a replica may lag behind; a second failure is final, with `details.reason` `below_floor`. | `route_manifest_denied` |
 | C4 | A manifest at the floor's revision has the floor's digest. Not retried; `details.reason` `revision_conflict`. | `route_manifest_denied` |
 
 An accepted manifest then raises the floor; rollback is decided by the floor
-alone. A connection refused after admission leaves its router session unused
-until the idle TTL retires it. `Session.fetch` refuses with `route_unmatched` a request whose sealed
-`Host` and path the manifest routes to no backend, under the router's
+alone. For `attest-pq`, a connection refused after admission leaves its router
+session unused until the idle TTL retires it (no session is created for
+`attest-lb`). `Session.fetch` refuses with `route_unmatched` a request whose
+sealed `Host` and path the manifest routes to no backend, under the router's
 matching rules (reserved router paths are not applied).
 
 The transcript's `"c8s-verify/v1"` domain tag is the original protocol name and

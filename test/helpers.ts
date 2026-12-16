@@ -177,6 +177,7 @@ export async function buildLBBundle(
     platform?: string;
     frontDoorMode?: string;
     signedServingLeafSha256?: Uint8Array;
+    routeDigest?: Uint8Array;
   } = {},
 ): Promise<{ bundle: AttestationBundle; meshCaPem: string }> {
   const fixtures = await loadFixtures();
@@ -187,7 +188,7 @@ export async function buildLBBundle(
     opts.signedServingLeafSha256 ?? servingLeafSha256,
     fixtures.leafDer,
     fixtures.caDer,
-    TEST_ROUTE_DIGEST,
+    opts.routeDigest ?? TEST_ROUTE_DIGEST,
     fixtures.leafKeyPem,
   );
   const bundle: AttestationBundle = {

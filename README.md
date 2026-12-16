@@ -449,20 +449,27 @@ const verdict = await client.attestLB(observedLeafSha256); // optional: the leaf
 ```
 
 The verdict is a statement about a leaf hash, not about one connection or
-session, so it can be cached and shared between processes. A client whose
-transport does not expose the certificate (Workers `fetch()`) can still run
-`attestLB` in the background and send the two `X-C8s-Expect-*` headers on
-plain HTTPS: that verifies the endpoint, and each request fails closed when
-the router's route manifest or allowlist changes since the verdict, but it
-does not bind the TLS connection to the attested leaf.
+session, so it can be cached and shared between processes. For an attested TLS
+channel, every connection carrying application traffic MUST compare the peer
+certificate it observes against `verdict.servingLeafSha256` and refuse any
+other leaf.
 
-On Cloudflare Workers, import the WASM verifier as a module and pass it to
-`initVerifier` once; runtime compilation and module-relative URLs are not
-available there. `fetch` needs no injection, and the Worker fetches the Intel
-PCS collateral itself:
+Running `attestLB()` without inspecting the peer certificate (for example over
+Workers `fetch()`) verifies only the returned evidence and the leaf it names —
+it does not authenticate the HTTPS connection or make application requests fail
+closed against a TLS-terminating MITM, because an attacker who can terminate
+HTTPS for the origin can relay the attestation challenge and still read or
+modify application traffic even when `X-C8s-Expect-*` headers are sent.
+Certificate-blind clients that need an attested channel should use `attest-pq`
+(`connect()`).
+
+On Cloudflare Workers, import the WASM verifier as a module from the exported
+`"c8s-verify/wasm"` subpath and pass it to `initVerifier` once; runtime
+compilation and module-relative URLs are not available there. `fetch` needs no
+injection, and the Worker fetches the Intel PCS collateral itself:
 
 ```js
-import wasm from "c8s-verify/src/wasm/attestation_wasm_bg.wasm";
+import wasm from "c8s-verify/wasm";
 import { C8sClient, initVerifier } from "c8s-verify";
 await initVerifier(wasm);
 const verdict = await new C8sClient({
@@ -470,13 +477,15 @@ const verdict = await new C8sClient({
   taImages: taImagesJson,
   operatorKeys: operatorKeysPem,
   tdxCollateral,
-}).attestLB();
-``` Without
-`observedLeafSha256` the verdict binds the leaf the response names; that is
-safe because the evidence commits it, and a connection presenting any other
-leaf must be refused. Only front-door modes `ta` and `acme` are accepted:
-a WebPKI serving key is visible to the host, which could terminate TLS outside
-the TEE with the same leaf.
+}).attestLB(); // pass observedLeafSha256 when your transport exposes the peer cert
+```
+
+When `observedLeafSha256` is omitted, the verdict still commits the leaf the
+evidence names, so the caller MUST compare every subsequent connection's peer
+certificate against `verdict.servingLeafSha256` (and refuse any other leaf) to
+bind application traffic to the attested router. Only front-door modes `ta` and
+`acme` are accepted: a WebPKI serving key is visible to the host, which could
+terminate TLS outside the TEE with the same leaf.
 
 ## Judging the node's policy history
 
