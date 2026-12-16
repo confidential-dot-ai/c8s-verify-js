@@ -517,6 +517,35 @@ test("rejects a bundle with malformed base64url fields with a typed error", asyn
 
 // --- verifyEvidence: bare SNP evidence (no bundle / nonce / session / cert) ---
 
+test("verifyEvidence defaults to SNP and warns about both missing pins", async () => {
+  const { snpEvidence } = await loadFixtures();
+  const result = await verifyEvidence(snpEvidence, {});
+  assert.equal(result.platform, "snp");
+  assert.equal(result.verdict, "verified");
+  assert.equal(result.warnings.length, 2);
+  assert.ok(result.warnings.some((warning) => warning.includes("measurement allowlist")));
+  assert.ok(result.warnings.some((warning) => warning.includes("expectedReportData")));
+});
+
+test("verifyEvidence ignores measured policies on SNP without a register pin", async () => {
+  const { snpEvidence } = await loadFixtures();
+  const result = await verifyEvidence(snpEvidence, {
+    platform: "snp",
+    measurements: DEMO_MEASUREMENTS,
+    measuredPolicies: ["not a digest"],
+  });
+  assert.equal(result.measuredPolicies, undefined);
+  assert.equal(result.verdict, "verified");
+});
+
+test("verifyEvidence refuses a TDX collateral policy on SNP", async () => {
+  const { snpEvidence } = await loadFixtures();
+  await assert.rejects(
+    verifyEvidence(snpEvidence, { platform: "snp", tdxTcbStatuses: ["UpToDate"] }),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+  );
+});
+
 test("verifyEvidence verifies bare SNP evidence", async () => {
   const { snpEvidence } = await loadFixtures();
   const r = await verifyEvidence(snpEvidence, {
