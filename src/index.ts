@@ -36,6 +36,7 @@ import {
 } from "./keyagreement.js"
 import {
   SESSION_MAX_AGE_LIMIT_SECONDS,
+  DEFAULT_PREFIX,
   SESSION_MAX_AGE_SECONDS,
   Tunnel,
   originHost,
@@ -44,6 +45,7 @@ import {
   type TunnelResponse,
 } from "./tunnel.js"
 import type { Expect } from "./envelope.js"
+import { shareSession, type SharedSession } from "./holder.js"
 import { bytesToBase64Url } from "./base64.js"
 import { C8sVerifyError, fail } from "./errors.js"
 import type { TdxImage } from "./manifest.js"
@@ -138,8 +140,7 @@ export { initVerifier, collateralNeeded, evaluateEnvelope, verifyEnvelope } from
 export type { Evidence, SnpEvidence, AzSnpEvidence, AzTdxEvidence, TdxEvidence } from "./hcl.js"
 export type { PreparedRequest, RequestInit, TunnelResponse } from "./tunnel.js"
 export type { Expect } from "./envelope.js"
-
-const WELL_KNOWN = "/.well-known/c8s"
+export type { SharedSession } from "./holder.js"
 
 export interface C8sClientOptions {
   baseUrl: string
@@ -371,6 +372,17 @@ interface SessionOptions {
   idleTtlSeconds?: number
   /** The clock, in Unix seconds. */
   now?: () => number
+  /** The raw request secret, kept for `share()`; the session overwrites it when it ends. */
+  shareableSecret?: Uint8Array
+}
+
+export interface ConnectOptions {
+  /**
+   * Keep the raw request secret so `Session.share()` can hand the session to
+   * other holders. Default false: the secret then exists only as a
+   * non-extractable WebCrypto key.
+   */
+  shareable?: boolean
 }
 
 export class C8sClient {
@@ -470,7 +482,7 @@ export class C8sClient {
     }
     this.baseUrl = baseUrl
     originHost(this.baseUrl)
-    this.prefix = opts.wellKnownPrefix ?? WELL_KNOWN
+    this.prefix = opts.wellKnownPrefix ?? DEFAULT_PREFIX
     this.allowPartial = opts.allowPartial === true
     const f = opts.fetch ?? globalThis.fetch?.bind(globalThis)
     if (!f) {
@@ -647,7 +659,8 @@ export class C8sClient {
    * returned evidence (which commits both sides of it), decapsulate, and
    * derive the over-encrypted channel. The session is live on return.
    */
-  async connect(): Promise<Session> {
+  async connect(options: ConnectOptions = {}): Promise<Session> {
+    const shareable = options?.shareable === true
     const establishedAt = this.now()
     const keyPair = await generateXWingKeyPair()
     let bundle: AttestationBundle | undefined
@@ -659,7 +672,7 @@ export class C8sClient {
     const sharedSecret = await xwingDecapsulate(keyPair, attestation.keyExchange.xwingCt)
     let session: Awaited<ReturnType<typeof deriveSession>>
     try {
-      session = await deriveSession(sharedSecret, attestation.keyAgreementContext)
+      session = await deriveSession(sharedSecret, attestation.keyAgreementContext, shareable)
     } finally {
       sharedSecret.fill(0)
     }
@@ -676,6 +689,7 @@ export class C8sClient {
       maxAgeSeconds: lifetime(bundle?.session_max_age),
       idleTtlSeconds: lifetime(bundle?.session_idle_ttl),
       now: this.now,
+      shareableSecret: session.rawRequestSecret,
     })
   }
 
@@ -839,6 +853,9 @@ export class Session {
    */
   readonly idleTtlSeconds?: number
   private readonly tunnel: Tunnel
+  private readonly establishedAt: number
+  private readonly shareable: boolean
+  private shareableSecret?: Uint8Array
 
   constructor(o: SessionOptions) {
     const now = o.now ?? (() => Date.now() / 1000)
@@ -848,14 +865,21 @@ export class Session {
       SESSION_MAX_AGE_LIMIT_SECONDS,
     )
     this.idleTtlSeconds = o.idleTtlSeconds
+    this.establishedAt = o.establishedAt ?? now()
+    this.shareable = o.shareableSecret !== undefined
+    this.shareableSecret = o.shareableSecret
     this.tunnel = new Tunnel({
       baseUrl: o.baseUrl,
       prefix: o.prefix,
       fetch: o.fetch,
       sessionId: o.sessionId,
       requestSecret: o.requestSecret,
-      expiresAt: (o.establishedAt ?? now()) + this.maxAgeSeconds,
+      expiresAt: this.establishedAt + this.maxAgeSeconds,
       now,
+      onEnd: () => {
+        this.shareableSecret?.fill(0)
+        this.shareableSecret = undefined
+      },
       admit:
         routes &&
         ((host, path) => {
@@ -940,6 +964,29 @@ export class Session {
   /** Erase the request secret; later requests fail without being sent. */
   close(): void {
     this.tunnel.close()
+  }
+
+  /**
+   * Hand the session to other holders: the session ID, the request secret and
+   * the handshake time, as plain JSON for `openHolder` of
+   * `@confidential.ai/c8s-verify/holder`. Never the exporter. Every holder can
+   * read and forge all of the session's traffic, and relies on this session's
+   * attestation. Throws `invalid_request` unless the session was connected
+   * with `{ shareable: true }`, and `channel_error` once it ended.
+   */
+  share(): SharedSession {
+    if (!this.shareable) {
+      fail("invalid_request", "the session is not shareable: connect with { shareable: true }")
+    }
+    const ended = this.ended
+    if (ended !== undefined || this.shareableSecret === undefined) {
+      fail("channel_error", `the session ended (${ended}): connect again`, {
+        details: {
+          ended,
+        },
+      })
+    }
+    return shareSession(this.sessionId, this.shareableSecret, this.establishedAt)
   }
 }
 

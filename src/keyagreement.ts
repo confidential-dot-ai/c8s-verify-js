@@ -61,7 +61,8 @@ export async function deriveSessionSecrets(
 
 /**
  * Derive a session's secrets: the request secret as a non-extractable HKDF
- * key, its raw bytes overwritten, and the exporter.
+ * key, and the exporter. The raw request secret is overwritten unless
+ * `shareable`, which returns it as `rawRequestSecret` for the caller to erase.
  *
  * @param sharedSecret 32-byte X-Wing shared secret
  * @param identityTranscript verified 48-byte identity transcript hash (salt)
@@ -69,12 +70,16 @@ export async function deriveSessionSecrets(
 export async function deriveSession(
   sharedSecret: Uint8Array,
   identityTranscript: Uint8Array,
-): Promise<{ requestSecret: CryptoKey; exporter: Uint8Array }> {
+  shareable = false,
+): Promise<{ requestSecret: CryptoKey; exporter: Uint8Array; rawRequestSecret?: Uint8Array }> {
   const { requestSecret, exporter } = await deriveSessionSecrets(sharedSecret, identityTranscript)
   try {
     return {
       requestSecret: await importRequestSecret(requestSecret),
       exporter,
+      ...(shareable && {
+        rawRequestSecret: requestSecret.slice(),
+      }),
     }
   } finally {
     requestSecret.fill(0)
