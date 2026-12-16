@@ -304,7 +304,7 @@ test("rejects a nonce mismatch", async () => {
   )
 })
 
-test("rejects tampered hardware evidence (signature fails in WASM)", async () => {
+test("rejects tampered hardware evidence (signature fails)", async () => {
   const nonce = generateNonce()
   const { bundle, meshCaPem } = await buildBundle(nonce, {
     tamperReport: true,
@@ -446,7 +446,7 @@ test("rejects a bundle that does not echo the client's encapsulation key", async
   )
 })
 
-// --- protocol gates (all fail before / independently of the WASM verifier) ---
+// --- protocol gates (all fail before / independently of the hardware verifier) ---
 
 test("rejects an unexpected bundle version", async () => {
   const nonce = generateNonce()
@@ -913,7 +913,7 @@ async function stampFor(name: string): Promise<Uint8Array> {
 }
 
 /**
- * The WASM verifier, with the report bound to the check's transcript: the
+ * The hardware verifier, with the report bound to the check's transcript: the
  * recorded fixtures predate it, and a derived mesh CA needs the binding.
  */
 const transcriptBound: Verifiers = {

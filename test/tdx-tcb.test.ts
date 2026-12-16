@@ -1,6 +1,6 @@
-// TDX TCB-status policy: caller-supplied Intel PCS collateral, verified in
-// WASM against Intel's signatures and the clock, and the TCB levels the
-// caller accepts.
+// TDX TCB-status policy: caller-supplied Intel PCS collateral, verified
+// against Intel's signatures and the clock, and the TCB levels the caller
+// accepts.
 
 import { test } from "node:test"
 import assert from "node:assert/strict"
@@ -17,11 +17,11 @@ import {
 import { enforceTdxTcb } from "../src/tdx-tcb.js"
 import { C8sVerifyError } from "../src/errors.js"
 import { generateNonce } from "../src/nonce.js"
-import type { Evidence } from "../src/hcl.js"
+import type { Evidence } from "../src/evidence-types.js"
 import { buildBundle } from "./helpers.js"
-import { heldCollateral } from "../src/collateral.js"
-import { collateralNeeded, evaluateEnvelope, verifyEnvelope } from "../src/wasm-loader.js"
-import { OCT_2026, pinClock, tdxCollateral, wasmVerify } from "./collateral.js"
+import { collateralNeeded, verifyEnvelope } from "../src/wasm-loader.js"
+import type { FirmwareAssessment } from "@confidential.ai/attestation-js"
+import { hardwareVerify, OCT_2026, pinClock, tdxCollateral } from "./collateral.js"
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures")
 
@@ -117,29 +117,18 @@ test("the verifier's own default accepts only an UpToDate TCB", async (t) => {
   const collateral = {
     tdxCollateral: tdxCollateral("00806f050000"),
   }
-  await assert.rejects(wasmVerify("az-tdx", az, {}, collateral), (e: unknown) => {
-    const { kind, failures, result } = e as {
+  await assert.rejects(hardwareVerify("az-tdx", az, {}, collateral), (e: unknown) => {
+    const { kind, failures, firmware } = e as {
       kind?: string
       failures: string[]
-      result: { passed: boolean; tcb_status: { tcb_status: string } }
+      firmware?: FirmwareAssessment
     }
     return (
       kind === "policy_rejected" &&
       failures.join() === "tcb_status_accepted" &&
-      result.passed === false &&
-      result.tcb_status.tcb_status === "OutOfDate"
+      firmware?.status === "OutOfDate"
     )
   })
-  // evaluate reports the same verdict as a value, for reports only.
-  const envelope = JSON.stringify({
-    platform: "az-tdx",
-    evidence: az,
-  })
-  const needed = JSON.parse(await collateralNeeded(envelope)) as string[]
-  const held = JSON.stringify(heldCollateral(needed, collateral))
-  const report = JSON.parse(await evaluateEnvelope(envelope, '{"az-tdx":{}}', held))
-  assert.equal(report.passed, false)
-  assert.equal(report.tcb_status_accepted, false)
 })
 
 test("expired collateral fails with collateral_denied", async (t) => {

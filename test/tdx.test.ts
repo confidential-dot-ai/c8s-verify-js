@@ -12,12 +12,13 @@ import {
   type VerifyEvidenceOptions,
   type WasmVerifyResult,
 } from "../src/verify.js"
+import type { HardwareResult } from "../src/hardware.js"
 import { C8sVerifyError } from "../src/errors.js"
 import { verifyTdxEvidence } from "../src/index.js"
 import { base64UrlToBytes, bytesToHex, utf8ToBytes } from "../src/base64.js"
 import { extendRegister, MAX_MEASURED_POLICIES } from "../src/rtmr3.js"
-import type { Evidence, TdxEvidence } from "../src/hcl.js"
-import { OCT_2026, pinClock, tdxCollateral, wasmVerify as wasmVerifyWith } from "./collateral.js"
+import type { Evidence, TdxEvidence } from "../src/evidence-types.js"
+import { hardwareVerify, OCT_2026, pinClock, tdxCollateral } from "./collateral.js"
 
 pinClock(OCT_2026)
 const TDX_COLLATERAL = tdxCollateral("00a06d080000")
@@ -56,7 +57,7 @@ const LEAF_SPKI_HEX =
   "32cd2529acbba3966502eedb415a1f0898371a35388ec4bdb9f435e9437afba215f6a488c3b582f72a98b3" +
   "686c35ff4f"
 
-// MRTD (TD launch measurement) surfaced by the verifier as claims.launch_digest.
+// MRTD (TD launch measurement) surfaced by the verifier as claims.launchDigest.
 // This is what a client would pin for the guest image on this cluster.
 const TDX_MRTD =
   "9309eaae9c151e766de0f97b1d1aaeb76b8c8c366080803943fb566521c8f0cf00a142d8b7b0683ed1d42c5a27198ba1"
@@ -74,20 +75,20 @@ async function tlsCertAnchor(): Promise<Uint8Array> {
   return new Uint8Array(h.digest())
 }
 
-// --- The WASM verifier on bare TDX: direct DCAP verification, no vTPM ---
+// --- The hardware verifier on bare TDX: direct DCAP verification, no vTPM ---
 //
 // It verifies the TD quote's ECDSA signature, the DCAP chain to the pinned
 // Intel SGX Root CA and Intel's collateral, rejects debug TDs, replays the CC
 // event log against RTMR0-3, and binds report_data directly.
 
-/** Run the WASM verifier on bare TDX evidence with the fixture's collateral. */
-function wasmVerify(evidence: TdxEvidence, params: Record<string, unknown> = {}) {
-  return wasmVerifyWith(
+/** Run the hardware verifier on bare TDX evidence with the fixture's collateral. */
+function verifyTdx(evidence: TdxEvidence, requirements: Record<string, unknown> = {}) {
+  return hardwareVerify(
     "tdx",
     evidence,
     {
-      accepted_tcb_statuses: ["UpToDate"],
-      ...params,
+      acceptedTcbStatuses: ["UpToDate"],
+      ...requirements,
     },
     {
       tdxCollateral: TDX_COLLATERAL,
@@ -95,29 +96,32 @@ function wasmVerify(evidence: TdxEvidence, params: Record<string, unknown> = {})
   )
 }
 
-test("the WASM verifier verifies a live-captured bare-metal TDX bundle", async () => {
+const listed = (result: HardwareResult, check: string) =>
+  (result.checks as readonly string[]).includes(check)
+
+test("the hardware verifier verifies a live-captured bare-metal TDX bundle", async () => {
   const { evidence } = await tdxBundle()
-  const out = await wasmVerify(evidence)
+  const out = await verifyTdx(evidence)
   assert.equal(out.platform, "tdx")
-  assert.equal(out.passed, true, "TD quote signature + DCAP chain + collateral must verify")
-  assert.equal(out.report_data_match, null, "no expected anchor → freshness not enforced, null")
-  assert.equal(out.crl_ok, true)
-  assert.equal(out.claims.launch_digest, TDX_MRTD, "MRTD surfaces as claims.launch_digest")
+  assert.equal(listed(out, "report_data_match"), false, "no expected anchor → not compared")
+  assert.equal(listed(out, "crl_ok"), true)
+  assert.equal(out.claims.launchDigest, TDX_MRTD, "MRTD surfaces as claims.launchDigest")
 })
 
-test("the WASM verifier binds report_data to the tls-cert anchor (SPKI ‖ nonce)", async () => {
+test("the hardware verifier binds report_data to the tls-cert anchor (SPKI ‖ nonce)", async () => {
   const { evidence } = await tdxBundle()
-  const out = await wasmVerify(evidence, {
-    report_data: Buffer.from(await tlsCertAnchor()).toString("base64"),
+  const out = await verifyTdx(evidence, {
+    challenge: await tlsCertAnchor(),
   })
-  assert.equal(out.report_data_match, true, "SHA-384(SPKI ‖ nonce) must match report_data")
+  assert.equal(listed(out, "report_data_match"), true, "SHA-384(SPKI ‖ nonce) must match")
+  assert.equal(out.challengeBinding, "report_data")
 })
 
-test("the WASM verifier fails closed (throws) on a freshness mismatch", async () => {
+test("the hardware verifier fails closed (throws) on a freshness mismatch", async () => {
   const { evidence } = await tdxBundle()
   await assert.rejects(
-    wasmVerify(evidence, {
-      report_data: Buffer.alloc(48).toString("base64"),
+    verifyTdx(evidence, {
+      challenge: new Uint8Array(48),
     }),
     (e: unknown) =>
       (e as { kind?: unknown }).kind === "policy_rejected" &&
@@ -125,24 +129,28 @@ test("the WASM verifier fails closed (throws) on a freshness mismatch", async ()
   )
 })
 
-test("the WASM verifier fails closed on a tampered CC event log", async () => {
+test("the hardware verifier fails closed on a tampered CC event log", async () => {
   const { evidence } = await tdxBundle()
-  // Truncate the event log deep into the measured events: the replay of what
-  // remains against RTMR0-3 must fail, even though the quote itself is
-  // untouched and genuine. (Flipping a byte in an event's *data* would not do —
-  // per-event digests are precomputed in the log, so only the digests enter
-  // the replay; and cutting in the zero-padded tail of the CCEL region would
-  // leave the measured prefix intact.)
   const raw = Buffer.from(evidence.cc_eventlog!, "base64")
+  const changed = Buffer.from(raw)
+  const firstDigest = 32 + changed.readUInt32LE(28) + 14
+  changed[firstDigest] = changed.readUInt8(firstDigest) ^ 1
+  await assert.rejects(
+    verifyTdx({
+      ...evidence,
+      cc_eventlog: changed.toString("base64"),
+    }),
+    /does not replay RTMR/,
+  )
   const truncated = raw.subarray(0, 1024).toString("base64")
   await assert.rejects(
-    wasmVerify({
+    verifyTdx({
       ...evidence,
       cc_eventlog: truncated,
     }),
     (e: unknown) =>
       (e as { kind?: unknown }).kind === "verification_failed" &&
-      /eventlog integrity/i.test((e as Error).message),
+      /truncated event log/i.test((e as Error).message),
   )
 })
 
@@ -675,7 +683,7 @@ test("enforceRtmr3Pin without measured policies compares the claim exactly", asy
 const D1 = "sha256:" + "1".repeat(64)
 
 // The live TD's RTMR[3] equals the pin, so the list is accepted without a
-// replay. The pin then skips the WASM comparison: a wrong pin is denied by
+// replay. The pin then skips the verifier's comparison: a wrong pin is denied by
 // the replay in JS, not by the verifier's own RTMR[3] check.
 test('verifyEvidence platform:"tdx" accepts a measured list when RTMR[3] equals the pin', async () => {
   const { evidence } = await tdxBundle()
@@ -783,7 +791,7 @@ test("an image pinned by hand does not admit an RTMR[3] pin, as in c8s verify", 
   )
 })
 
-test("a wrong RTMR[3] pin goes through WASM without a list and through the replay with one", async () => {
+test("a wrong RTMR[3] pin goes through the verifier without a list and through the replay with one", async () => {
   const { evidence } = await tdxBundle()
   const base = {
     platform: "tdx",
