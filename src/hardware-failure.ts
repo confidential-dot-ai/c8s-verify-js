@@ -54,13 +54,13 @@ function messageOf(e: unknown): string {
 /** The rules a policy rejection names, with the expired record named as a collateral rule. */
 function brokenRules(failure: VerifierFailure): BrokenRules {
   const failures = Array.isArray(failure.failures) ? failure.failures.map(String) : []
-  if (failure.expired?.length) {
+  if (Array.isArray(failure.expired) && failure.expired.length > 0) {
     const index = failures.indexOf("collateral expired")
     if (index >= 0) {
       failures.splice(index, 1)
     }
     for (const name of failure.expired) {
-      failures.push(`collateral ${name}`)
+      failures.push(`collateral ${String(name)}`)
     }
   }
   if (failure.belowFloor) {
@@ -89,7 +89,7 @@ const DENIALS = {
         : firmware?.status
     return [
       "tcb_denied",
-      `TDX TCB status is ${status}, not one of the accepted ${accepted.join(", ")}: genuine silicon, but platform firmware or configuration the policy does not accept`,
+      `TDX TCB status is ${status ?? "unreported"}, not one of the accepted ${accepted.join(", ")}: genuine silicon, but platform firmware or configuration the policy does not accept`,
       {
         status,
         fmspc: firmware?.fmspc,

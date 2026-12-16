@@ -3,9 +3,10 @@
 
 import { test } from "node:test"
 import assert from "node:assert/strict"
+import { runInNewContext } from "node:vm"
 
 import { verifyHardwareWith, type HardwarePolicy, type VerifyHardware } from "../src/hardware.js"
-import { enforceTdxTcb, validateTdxTcbPolicy } from "../src/tdx-tcb.js"
+import { enforceTdxTcb, validateTdxTcbPolicy, type TdxTcbStatus } from "../src/tdx-tcb.js"
 import type { FirmwareAssessment } from "@confidential.ai/attestation-js"
 import { C8sVerifyError } from "../src/errors.js"
 
@@ -72,6 +73,7 @@ test("mutating a verifier TCB rejection does not widen the default policy", asyn
 
 test("mutating an enforced TCB rejection does not widen the default policy", () => {
   const accepted = validateTdxTcbPolicy(true, "tdx", undefined)!
+  assert.ok(Object.isFrozen(accepted))
   appendOutOfDate(caught(() => enforceTdxTcb(FIRMWARE, accepted)))
   assert.throws(
     () => enforceTdxTcb(FIRMWARE, validateTdxTcbPolicy(true, "tdx", undefined)!),
@@ -122,4 +124,49 @@ test("transferring the challenge while verification is pending still yields a ty
   const e = await rejection(verifyHardwareWith(verify, challengePolicy(challenge)))
   assert.equal(e.code, "report_data_mismatch")
   assert.equal(e.details.expected, "cd".repeat(64))
+})
+
+test("mutating the caller's TCB list does not widen the validated policy", () => {
+  const listed: TdxTcbStatus[] = ["UpToDate"]
+  const accepted = validateTdxTcbPolicy(true, "tdx", listed)!
+  listed.push("OutOfDate")
+  assert.ok(Object.isFrozen(accepted))
+  assert.throws(
+    () => enforceTdxTcb(FIRMWARE, accepted),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "tcb_denied",
+  )
+})
+
+test("a challenge from another realm is snapshotted too", async () => {
+  const challenge = runInNewContext("new Uint8Array(64).fill(0xab)") as Uint8Array
+  assert.equal(challenge instanceof Uint8Array, false)
+  const verify = pendingReportDataRejection(() => challenge.fill(0))
+  const e = await rejection(verifyHardwareWith(verify, challengePolicy(challenge)))
+  assert.equal(e.details.expected, "ab".repeat(64))
+})
+
+test("a challenge transferred before verification begins is an invalid request", async () => {
+  const challenge = new Uint8Array(64)
+  structuredClone(challenge.buffer, {
+    transfer: [challenge.buffer],
+  })
+  const verify = pendingReportDataRejection(() => undefined)
+  const e = await rejection(verifyHardwareWith(verify, challengePolicy(challenge)))
+  assert.equal(e.code, "invalid_request")
+})
+
+test("an init-data rejection reports the pin as it was when verification began", async () => {
+  const initData = new Uint8Array(32).fill(0xab)
+  const verify: VerifyHardware = async () => {
+    await Promise.resolve()
+    initData.fill(0)
+    throw Object.assign(new Error("policy rejected"), {
+      kind: "policy_rejected",
+      failures: ["init_data_match"],
+      observed: {},
+    })
+  }
+  const e = await rejection(verifyHardwareWith(verify, { ...tdxPolicy(), initData }))
+  assert.equal(e.code, "init_data_denied")
+  assert.equal(e.details.expected, "ab".repeat(32))
 })

@@ -3,6 +3,7 @@
 
 import { test } from "node:test"
 import assert from "node:assert/strict"
+import { isDeepStrictEqual } from "node:util"
 
 import type { HardwareRequest } from "@confidential.ai/attestation-js"
 import { verifyEvidenceWith, type VerifyEvidenceOptions } from "../src/verify.js"
@@ -34,7 +35,11 @@ const TDX = {
 }
 
 /** A verifier that records the request it is handed, then refuses. */
-function capturing(): { verify: VerifyHardware; request: () => HardwareRequest } {
+function capturing(): {
+  verify: VerifyHardware
+  called: () => boolean
+  request: () => HardwareRequest
+} {
   let seen: HardwareRequest | undefined
   const verify = (request: HardwareRequest) => {
     seen = request
@@ -46,7 +51,11 @@ function capturing(): { verify: VerifyHardware; request: () => HardwareRequest }
   }
   return {
     verify: verify,
-    request: () => seen!,
+    called: () => seen !== undefined,
+    request: () => {
+      assert.ok(seen, "the verifier was not called")
+      return seen
+    },
   }
 }
 
@@ -56,25 +65,26 @@ function answering(result: unknown): VerifyHardware {
 }
 
 test("two pins on one register are refused before the verifier runs", async () => {
-  const pin = {
-    anchorDigest: HEX32("ee"),
-  }
   const cases = [
     {
       platform: "snp",
       initData: hexToBytes(HEX32("aa")),
-      hostDataPin: pin,
+      hostDataPin: {
+        anchorDigest: HEX32("ee"),
+      },
     },
     {
       platform: "tdx",
       rtmrs: {
         3: HEX48("04"),
       },
-      rtmr3Pin: pin,
+      rtmr3Pin: {
+        anchorDigest: HEX48("ee"),
+      },
     },
   ]
   for (const c of cases) {
-    const { verify, request } = capturing()
+    const { verify, called } = capturing()
     await assert.rejects(
       verifyHardwareWith(verify, {
         evidence: {},
@@ -85,7 +95,7 @@ test("two pins on one register are refused before the verifier runs", async () =
       (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
       c.platform,
     )
-    assert.equal(request(), undefined, c.platform)
+    assert.equal(called(), false, c.platform)
   }
 })
 
@@ -250,6 +260,12 @@ test("collateral reaches the verifier as its vendor's records", async () => {
   const snp = capturing()
   await assert.rejects(verifyEvidenceWith(snp.verify, {}, SNP))
   assert.deepEqual(snp.request().collateral, SNP)
+  const vlek = capturing()
+  const VLEK = {
+    snpVlekCrl: SNP.snpCrl,
+  }
+  await assert.rejects(verifyEvidenceWith(vlek.verify, {}, VLEK))
+  assert.deepEqual(vlek.request().collateral, VLEK)
   const tdx = capturing()
   await assert.rejects(
     verifyEvidenceWith(
@@ -415,9 +431,7 @@ test("each verifier answer maps to its c8s-verify error code", async () => {
     },
   ]
   for (const c of cases) {
-    const verify = (() => {
-      throw c.thrown
-    }) as VerifyHardware
+    const verify = (() => Promise.reject(c.thrown as Error)) as VerifyHardware
     await assert.rejects(
       verifyEvidenceWith(
         verify,
@@ -751,7 +765,7 @@ const REQUIRED_CHECKS: {
     policy: {
       platform: "tdx",
       reportData: REPORT_DATA,
-      initData: hexToBytes(HEX48("aa")),
+      initData: hexToBytes(HEX32("aa")),
       measurements: [IMAGE.mrtd],
       rtmrs: {
         1: IMAGE.rtmr1,
@@ -776,7 +790,9 @@ const REQUIRED_CHECKS: {
       platform: "tdx",
       measurements: [],
       rtmrs: {},
-      rtmr3Pin: BINDING_PIN,
+      rtmr3Pin: {
+        anchorDigest: HEX48("ee"),
+      },
     },
     codes: {
       crl_ok: "collateral_denied",
@@ -842,7 +858,7 @@ test("the SNP generation reaches the verifier as AMD's name, and an unknown one 
     }),
     (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
   )
-  assert.equal(unknown.request(), undefined)
+  assert.equal(unknown.called(), false)
 })
 
 /** A verifier that rejects every request on policy, carrying `rejection`. */
@@ -860,35 +876,53 @@ function rejecting(rejection: Record<string, unknown>): VerifyHardware {
 test("a policy rejection reports what the evidence showed", async () => {
   const observed = {
     reportData: "0a".repeat(64),
-    initData: HEX48("0b"),
+    initData: HEX32("0b"),
     launchDigest: HEX48("0c"),
     rtmrs: [HEX48("10"), HEX48("11"), HEX48("12"), HEX48("13")],
+  }
+  const snpBinding = {
+    ...SNP,
+    measurements: [],
+    hostDataBinding: {
+      anchorDigest: HEX32("ee"),
+    },
   }
   const cases = [
     {
       failure: "report_data_match",
       want: "report_data_mismatch",
       got: observed.reportData,
+      opts: {
+        ...imagePolicy,
+        expectedReportData: REPORT_DATA,
+      },
     },
     {
       failure: "host_data_binding_match",
       want: "init_data_denied",
       got: observed.initData,
+      opts: snpBinding,
     },
     {
       failure: "rtmr_match[1]",
       want: "rtmr_denied",
       got: HEX48("11"),
+      opts: imagePolicy,
     },
     {
       failure: "rtmr_match[2]",
       want: "rtmr_denied",
       got: HEX48("12"),
+      opts: imagePolicy,
     },
     {
       failure: "rtmr_match[3]",
       want: "rtmr3_denied",
       got: HEX48("13"),
+      opts: {
+        ...imagePolicy,
+        expectedRtmr3: HEX48("04"),
+      },
     },
   ]
   for (const c of cases) {
@@ -899,7 +933,7 @@ test("a policy rejection reports what the evidence showed", async () => {
           observed,
         }),
         {},
-        imagePolicy,
+        c.opts,
       ),
       (e: unknown) => e instanceof C8sVerifyError && e.code === c.want && e.details.got === c.got,
       c.failure,
@@ -932,8 +966,10 @@ test("an expired record is named among the broken rules", async () => {
     (e: unknown) =>
       e instanceof C8sVerifyError &&
       e.code === "collateral_denied" &&
-      JSON.stringify(e.details.failures) ===
-        JSON.stringify(["collateral tcb-info 00a06d080000", "collateral root-crl"]),
+      isDeepStrictEqual(e.details.failures, [
+        "collateral tcb-info 00a06d080000",
+        "collateral root-crl",
+      ]),
   )
 })
 
@@ -951,7 +987,7 @@ test("missing collateral names the records to fetch", async () => {
     (e: unknown) =>
       e instanceof C8sVerifyError &&
       e.code === "collateral_required" &&
-      JSON.stringify(e.details.missing) === JSON.stringify([url]),
+      isDeepStrictEqual(e.details.missing, [url]),
   )
 })
 

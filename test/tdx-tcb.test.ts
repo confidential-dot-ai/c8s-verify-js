@@ -199,6 +199,26 @@ test("an evidence failure is not reported as a collateral failure", async (t) =>
   )
 })
 
+test("an explicitly undefined event log verifies as an omitted one", async (t) => {
+  pinClock(OCT_2026, t)
+  const { quote } = (await evidence()) as { quote: string }
+  const omitted = {
+    quote,
+  }
+  const undefinedLog = {
+    quote,
+    cc_eventlog: undefined,
+  }
+  for (const ev of [omitted, undefinedLog]) {
+    const r = await verifyEvidence(ev, {
+      platform: "tdx",
+      tdxImage: TDX_IMAGE,
+      tdxCollateral: collateral(),
+    })
+    assert.equal(r.tdxTcb?.status, "UpToDate", JSON.stringify(Object.keys(ev)))
+  }
+})
+
 test("TCB policies the verifier could not enforce are refused upfront", async () => {
   const good = collateral()
   const ev = await evidence()
@@ -359,6 +379,15 @@ test("enforceTdxTcb refuses a status outside the accepted set and a missing one"
   )
   const absent = null as unknown as undefined
   assert.throws(() => enforceTdxTcb(absent, ["UpToDate"]), code("collateral_denied"))
+  for (const field of ["status", "fmspc", "advisoryIds"] as const) {
+    const malformed: Partial<FirmwareAssessment> = { ...tcb }
+    delete malformed[field]
+    assert.throws(
+      () => enforceTdxTcb(malformed as FirmwareAssessment, ["UpToDate", "OutOfDate"]),
+      code("collateral_denied"),
+      field,
+    )
+  }
   assert.throws(() => enforceTdxTcb(undefined, ["UpToDate"]), code("collateral_denied"))
 })
 

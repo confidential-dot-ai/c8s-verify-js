@@ -306,9 +306,17 @@ verifier names (`report_data_match`, `tcb_status_accepted`, `crl_ok`, ...).
 KDS nor Intel PCS sends CORS headers, so the caller fetches the collateral
 (server-side or through a cache) and passes the bytes. Every verdict needs it:
 without it, verification fails with `collateral_required`, and
-`details.missing` lists the vendor URLs. The bytes need no
-transport trust; the verifier checks each piece against its pinned vendor
-roots.
+`details.missing` lists the URLs to fetch, built from the evidence:
+
+- SEV-SNP: one AMD KDS CRL URL, `vcek` or `vlek` by the report's signing key,
+  for the chip's generation. A passed CRL of another generation counts as
+  missing.
+- TDX: one Intel URL for each absent record, so all four when
+  `tdxCollateral` is not passed: TCB Info for the quote's FMSPC, QE Identity,
+  the PCK CRL of the PCK's CA, and the Intel SGX Root CA CRL.
+
+The bytes need no transport trust; the verifier checks each piece against
+its pinned vendor roots.
 
 - `snpCrl` (SEV-SNP): the DER AMD KDS CRL for the deployment's generation,
   `https://kdsintf.amd.com/vcek/v1/<product>/crl`.
@@ -367,9 +375,10 @@ Breaking changes:
   `.wasm` asset from your build.
 - Call `verifyEvidence` with `snpCrl`, `snpVlekCrl` or `tdxCollateral`, or use
   the high-level client for the endpoint. Every verdict needs that collateral.
-- On `az-snp` and `az-tdx`, `expectedReportData` or `initDataHash` without
-  `measurements` fails with `measurement_incomplete`: the paravisor's vTPM
-  signs both.
+- On `az-snp` and `az-tdx`, a matching `expectedReportData` or `initDataHash`
+  without `measurements` (or `tdxImage` on `az-tdx`) fails with
+  `measurement_incomplete`: the paravisor's vTPM signs both. A mismatch still
+  fails with `report_data_mismatch` or `init_data_denied`.
 - On `az-tdx`, a pinned policy history is always `partial`.
 
 Use `az-snp` and a complete HCL and TPM proof for Azure SNP. Explicit or default
@@ -395,7 +404,9 @@ quote and compares `expectedReportData` with its `extraData`. A match proves
 only the vTPM quote fresh: not the hardware report, nor that both come from the
 same boot. On bare hardware it compares `expectedReportData` with the hardware
 report's `report_data`. `verifySnpEvidence` rejects Azure HCL reports.
-On every platform a match proves only that the bytes are equal. It proves
+`expectedReportData` is 1 to 64 bytes. On bare SNP and TDX the verifier
+zero-pads it to 64 bytes, so `[1]` and `[1, 0]` match the same report; use a
+fixed challenge length. Azure compares the vTPM nonce exactly. A match proves
 freshness only when `expectedReportData` commits a fresh, unpredictable
 challenge generated for this check.
 

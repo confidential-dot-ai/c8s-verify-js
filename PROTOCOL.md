@@ -562,7 +562,8 @@ object (pseudocode):
 
 A requirement is present only when the policy sets it. The verifier checks the
 evidence's signature and certificate chain to its pinned vendor roots, the CC
-event log against RTMR0–3 when present, every vendor record against the
+event log against RTMR0–2 when present (RTMR3 is checked only by an RTMR3 pin
+or binding), every vendor record against the
 vendor's signature and the current clock, and every requirement. It resolves
 only when every rule held:
 

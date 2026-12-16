@@ -85,6 +85,39 @@ test("a pin for another platform is refused before the verifier runs", async () 
   }
 })
 
+test("only a TDX event log that is an undefined value is dropped from the request", async () => {
+  const sent: unknown[] = []
+  const verify: VerifyHardware = (request) => {
+    sent.push(request.evidence)
+    return Promise.reject(new Error("refused"))
+  }
+  const evidence = {
+    quote: "q",
+    cc_eventlog: undefined,
+  }
+  const accessor = Object.defineProperty({ ...evidence }, "cc_eventlog", {
+    enumerable: true,
+    get: () => undefined,
+  })
+  const quote = Object.defineProperty({ ...evidence }, "quote", {
+    enumerable: true,
+    get: () => "q",
+  })
+  for (const sample of [accessor, quote]) {
+    await assert.rejects(
+      verifyHardwareWith(verify, {
+        ...POLICY,
+        platform: "tdx",
+        evidence: sample,
+      }),
+      hasCode("verification_failed"),
+    )
+  }
+  assert.equal(sent[0], accessor)
+  assert.equal(Object.hasOwn(sent[1] as object, "cc_eventlog"), false)
+  assert.equal(typeof Object.getOwnPropertyDescriptor(sent[1], "quote")?.get, "function")
+})
+
 test("each platform's defaults reach the verifier", async () => {
   const cases = [
     {
