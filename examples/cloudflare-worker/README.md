@@ -186,26 +186,29 @@ attest-pq session that `refresh-session.ts` verified.
    `UPSTREAM_BASE_URL`, `FMSPC`, `PCK_CA`, `CF_ACCOUNT_ID`, `KV_NAMESPACE_ID`
    and `CF_API_TOKEN` (a token allowed to read and write that namespace) set.
 
-KV key `c8s:session` holds one record: `session.share()`, the digests the
-refresher verified since the handshake (hex) and the SHA-256 of the mesh CA
-the handshake verified. The Worker reads it, opens the session with
+KV key `c8s:session` holds one record: `session.share()` and the digests
+the refresher verified since the handshake (hex). The Worker reads it, opens the session with
 `openHolder` from `@confidential.ai/c8s-verify/holder`, names the record's
 digests in `holder.expect`, and streams the decrypted response back.
 
-Each run of `refresh-session.ts` acts on what KV holds:
+Each run of `refresh-session.ts` acts on what KV holds (the decisions are in
+`refresh.ts`):
 
-- No session, or one at 0.8 of its maximum age (the bundle's
+- No readable session, or one at 0.8 of its maximum age (the bundle's
   `session_max_age`, 5 hours by default): it verifies the router with
   `createPublishedClient(...).connect({ shareable: true })` and stores a new
   record that expires with the session. Rotating early leaves the Worker a
   live session while the next handshake runs.
-- A digest change the Worker reported: it verifies the new digest and adds it
-  to the record, so the session carries on without a handshake. A route
+- A route digest change the Worker reported: it verifies the new digest and
+  adds it to the record, so the session carries on without a handshake. The
   digest must be that of the manifest the router publishes at
-  `/.well-known/c8s/routes` under your operator's keys; a router digest must
-  come, through `routerDigest`, from a mesh leaf issued by the CA the
-  handshake verified. A digest it cannot verify triggers a new handshake,
-  which applies the full policy.
+  `/.well-known/c8s/routes` (at most 4 MiB) under your operator's keys. A
+  digest it cannot verify triggers a new handshake, which applies the full
+  policy.
+- A router digest change the Worker reported: a new handshake. The new stamp
+  must head the operator-signed allowlist chain, which only the full policy
+  checks; `routerDigest` alone proves only that the leaf comes from the mesh
+  CA.
 - A session the router retired: a new handshake.
 
 The Worker reports through KV key `c8s:signal`, writing it only when its

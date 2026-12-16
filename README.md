@@ -509,12 +509,18 @@ handshake, and never later than the maximum age after the holder opened it.
 A holder cannot verify a new digest: the holder entry point carries no
 verifier. On `router_digest_changed`, the full client verifies the refusal's
 leaf with `routerDigest`, which checks it against the mesh CA you trust and
-returns the allowlist digest it is stamped with (empty when unstamped):
+returns the allowlist digest it is stamped with (empty when unstamped). It
+does not check that digest against your policy: name it only when it is the
+digest of an allowlist you accept, as the handshake requires, and connect
+again otherwise:
 
 ```js
 import { routerDigest } from "@confidential.ai/c8s-verify";
 
 const digest = await routerDigest(err.details.taCertPem, meshCaPem);
+if (!acceptedAllowlistDigests.has(toHex(digest))) {
+  throw err; // connect again: the handshake applies the full policy
+}
 holder.expect = { router: [digest] };
 ```
 

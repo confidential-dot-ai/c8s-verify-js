@@ -891,8 +891,9 @@ client keeps the raw request secret only when connected with
   `expect_router` as the client does. Verifying them needs the full client:
   `routerDigest(taCertPem, meshCaPem)` of the main entry point checks a
   `router_digest_changed` leaf against the mesh CA the handshake trusted and
-  returns its allowlist digest, and a route digest is checked against the
-  route manifest the operator signed.
+  returns its allowlist digest, which must still be one the policy accepts
+  (an empty digest names an unstamped leaf), and a route digest is checked
+  against the route manifest the operator signed.
 - **Stop on error.** Each holder applies the stop rule of
   [Failure handling](#failure-handling) on its own: closing one holder leaves
   the others live, and each learns that the router ended the session from its
