@@ -464,12 +464,13 @@ Certificate-blind clients that need an attested channel should use `attest-pq`
 (`connect()`).
 
 On Cloudflare Workers, import the WASM verifier as a module from the exported
-`"c8s-verify/wasm"` subpath and pass it to `initVerifier` once; runtime
-compilation and module-relative URLs are not available there. `fetch` needs no
-injection, and the Worker fetches the Intel PCS collateral itself:
+`"c8s-verify/wasm/attestation_wasm_bg.wasm"` subpath and pass it to
+`initVerifier` once; runtime compilation and module-relative URLs are not
+available there. `fetch` needs no injection, and the Worker fetches the Intel
+PCS collateral itself:
 
 ```js
-import wasm from "c8s-verify/wasm";
+import wasm from "c8s-verify/wasm/attestation_wasm_bg.wasm";
 import { C8sClient, initVerifier } from "c8s-verify";
 await initVerifier(wasm);
 const verdict = await new C8sClient({
