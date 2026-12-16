@@ -189,9 +189,15 @@ The [historical test captures](test/fixtures/c8s-verify-v1/) use the older
     "mesh_ca_sha256": "<b64url SHA-256 of issuing CA DER>",
     "signature": "<b64url ASN.1 DER ECDSA signature>"
   },
-  "measured_policies": ["sha256:<64 hex>"]            // optional, TDX: allowlist policies extended into RTMR[3], in order
+  "measured_policies": ["sha256:<64 hex>"],           // optional, TDX: allowlist policies extended into RTMR[3], in order
+  "session_idle_ttl": 300,                            // optional: seconds an unused session lives
+  "session_max_age": 18000                            // optional: seconds a session lives after the handshake
 }
 ```
+
+`session_idle_ttl` and `session_max_age` are outside the transcript. The
+client uses them for scheduling and as the erasure deadline only (see
+Session lifetime).
 
 In `ta` mode the router presents its TA-issued mesh leaf as its public HTTPS
 certificate. In `acme` mode HTTPS uses a separate in-guest ACME key. In
@@ -681,13 +687,14 @@ Notation: `||` is concatenation, `be64`/`be32` are big-endian integers, all
 HKDF is HKDF-SHA256.
 
 **Per-request keys.** Each request gets a fresh 16-byte random request ID and
-the holder's clock at sealing, in whole Unix seconds (`timestamp`, uint64).
+the holder's clock at sealing, in whole Unix seconds (`timestamp`, uint64),
+corrected by the offset a `clock_skew` refusal taught it (see Clock below).
 The router picks a fresh 16-byte random response ID for each response.
 
 | Key (AES-256-GCM) | HKDF `ikm` | `salt` | `info` (exact ASCII) |
 |---|---|---|---|
-| request key | `request_secret` | `request_id` | `c8s-verify/v2/c2s` |
-| response key | `request_secret` | `request_id \|\| response_id` | `c8s-verify/v2/s2c` |
+| request key | `request_secret` | `request_id \|\| be64(timestamp)` | `c8s-verify/v2/c2s` |
+| response key | `request_secret` | `request_id \|\| be64(timestamp) \|\| response_id` | `c8s-verify/v2/s2c` |
 
 **Frames.** The frames of one request or one response are numbered from 0:
 
@@ -740,21 +747,42 @@ authenticates. `Session.fetch` resolves once frame 0 authenticates, and opens
 each later frame only when the consumer reads, never more than one frame
 ahead; cancelling the body cancels the outer response.
 
-**Replay.** The router keeps a replay window per session over the holders'
-timestamps, never its own clock. It remembers the request IDs it accepted
-within the window and refuses, with 400 `request_replayed`, a remembered
-request ID or a timestamp 120 seconds or more behind the newest it accepted.
-Holders share no counter; their clocks must agree within that window. A
-refused retry may mean the first copy already ran: seal it again, under a new
-request ID, only if repeating it is safe.
+**Replay and clock.** The router keeps a replay window per session over the
+holders' timestamps. It remembers the request IDs it accepted stamped after
+`high - 120`, where `high` is the newest timestamp it accepted, and applies
+the first rule that matches:
+
+| Rule | Refusal |
+|---|---|
+| request ID remembered | 400 `request_replayed` |
+| timestamp at or below `high - 120` | 400 `request_expired` |
+| timestamp more than 60 seconds ahead of the router's clock | 400 `clock_skew`, with `time` |
+| accepting would remember more request IDs than the window's bound | 503 `tunnel_busy` |
+
+A refusal records nothing. The router's clock serves the `clock_skew` rule
+only, so holders share no counter but their clocks must agree within 120
+seconds. After `clock_skew`, a holder keeps the offset between `time` and its
+own clock and adds it to later timestamps. The window-full refusal is
+transient: the same sealed request succeeds once older IDs leave the window.
 
 **Envelopes.** The entire request is sealed — method, path, headers, and
 body — so a TLS-terminating proxy in front of the LB sees only ciphertext
-(not even the path or `Authorization` header). The request plaintext and the
-response head are CBOR (RFC 8949) maps; `body` is a CBOR byte string,
-absent or empty when there is no body. Headers ride as an ordered array of
-`[name, value]` pair arrays, so duplicate fields (`Set-Cookie`) and field
-order survive the tunnel:
+(not even the path or `Authorization` header). The request plaintext and
+frame 0 of the response are each one definite-length CBOR (RFC 8949) map
+with text keys, none repeated. Both ends refuse a map that breaks this or
+carries a listed member of another CBOR type, and ignore unknown members.
+Headers ride as an ordered array of `[name, value]` text pairs, so duplicate
+fields (`Set-Cookie`) and field order survive the tunnel.
+
+| Envelope | Member | CBOR type |
+|---|---|---|
+| request | `method`, `path` | text string |
+| request | `headers` | array of `[name, value]` text pairs; absent when empty |
+| request | `body` | byte string; absent when empty |
+| request | `expect_route` | optional array of 1 to 8 byte strings of 32 bytes |
+| request | `expect_router` | optional array of 1 to 8 byte strings |
+| response head | `status` | unsigned integer |
+| response head | `headers` | array of `[name, value]` text pairs; absent means empty |
 
 ```cbor
 // request (frame 0 of the request)
@@ -765,6 +793,32 @@ order survive the tunnel:
 // response head (frame 0 of the response); the body follows in raw frames
 { "status": 200, "headers": [["set-cookie", "a=1"], ["set-cookie", "b=2"]] }
 ```
+
+`expect_route` and `expect_router` name the route digests and router
+(allowlist) digests the request may be routed under, in place of those the
+handshake bound; an empty router digest names the empty digest. They let a
+holder keep a session across a route manifest or allowlist change it has
+verified. `Session.fetch` validates them before sealing (`invalid_request`).
+
+**Refusals.** Once a request authenticates, the router refuses it with a
+sealed response: one final frame 0 with `status` and `error`, and no
+`headers`. A frame 0 with `error` that is not final, or that has `headers`,
+is malformed. The codes:
+
+| Status | `error` | Members | Meaning |
+|---|---|---|---|
+| 400 | `channel_error` | | the plaintext is not a well-formed envelope |
+| 401 | `channel_error` | | the session is retired |
+| 400 | `request_replayed` | | an earlier copy of this request was accepted; its response is lost |
+| 400 | `request_expired` | | the timestamp is behind the replay window; says nothing about an earlier copy |
+| 400 | `clock_skew` | `time`: the router's clock, Unix seconds | the timestamp is ahead of the router's clock |
+| 503 | `tunnel_busy` | | the replay window or the router's budget is full |
+| 503 | `route_digest_changed` | `route_digest`: 32 bytes | another route manifest is applied |
+| 503 | `router_digest_changed` | `ta_cert_pem`: the mesh leaf and CA | the router's leaf renewed under another allowlist digest |
+
+`Session.fetch` surfaces a refusal as `channel_error` with
+`details.sealed: true`, `details.status`, `details.code` and, by code,
+`details.time`, `details.routeDigest` or `details.taCertPem`.
 
 The router routes a tunnelled request by the `Host` header sealed in the
 envelope, never by the outer request's host. The envelope MUST carry exactly
@@ -780,10 +834,12 @@ passes, matches no manifest host, and gets 404.
 
 **Session lifetime.** The session (and its request secret) is established once —
 one attest-pq round trip — and reused for every subsequent tunnel request; no
-per-request re-attestation. Two independent limits retire it:
+per-request re-attestation. Two independent limits retire it, and the bundle
+states both:
 
-- **Idle TTL** (`--session-ttl`, default 5 minutes), refreshed on use.
-- **Absolute max age** (`--session-max-age`, default 5 hours), never
+- **Idle TTL** (`session_idle_ttl`), refreshed on use. Only the router
+  enforces it; `Session.idleTtlSeconds` exposes it for scheduling.
+- **Absolute max age** (`session_max_age`, default 5 hours), never
   refreshed: however busy a session is, its keys retire this long after
   establishment. Without it, whoever keeps requests flowing could keep one
   request secret alive indefinitely.
@@ -794,8 +850,10 @@ A tunnel request on an unknown or expired session returns HTTP 401
 A holder erases its request secret when it is closed, when the session ended
 (below), and no later than the session's maximum age after it received the
 session; for the client that ran the handshake, that period starts at the
-handshake. The deadline is enforced on use: past it, a request fails without
-being sent. A response whose key is already derived may complete.
+handshake. The maximum age is the bundle's `session_max_age`, at most 24
+hours, else 5 hours (`Session.maxAgeSeconds`). The deadline is enforced on
+use: past it, a request fails without being sent. A response whose key is
+already derived may complete.
 
 **Termination and forwarding.** The router's `c8s ta-attest` sidecar opens the
 request inside the TEE. It forwards the HTTP request according to the applied
@@ -807,17 +865,36 @@ authenticates its backend.
 
 A non-200 response from the tunnel endpoint is not authenticated: it is an
 availability signal. The router answers with its JSON error envelope
-(`{"error": "<code>", "message": "..."}`), except for errors nginx answers
-itself (413, 429, 5xx pages). `Session.fetch` stops reading the body once it
-holds 4 KiB, parses only that prefix, and fails with `channel_error`, `details.status` and, for the envelope,
-`details.code`. A holder MUST stop using a session that returns 401
-`channel_error`, 503 `route_digest_changed` or 503 `router_digest_changed`:
-it marks the session ended, erases its request secret, and fails later
-requests without sending them (`details.ended` names the code). Other codes
-leave the session live: 400 `request_replayed` (see Replay above), 503
-`tunnel_busy` (back off and retry), 400 `channel_error` (a malformed request,
-or one that fails authentication: a router on the earlier record layer answers
-this to every request).
+(`{"error": "<code>", "message": "..."}`) when it cannot seal: an unknown
+session (401 `channel_error`), a body over 8 MiB (413), a request that fails
+authentication (400 `channel_error`, also what a router on an earlier record
+layer answers), or no tunnel budget (503 `tunnel_busy`). nginx answers some
+errors itself (413, 429, 5xx pages). `Session.fetch` stops reading the body
+once it holds 4 KiB, parses only that prefix, and fails with `channel_error`,
+`details.sealed: false`, `details.status` and, for the envelope,
+`details.code`.
+
+A holder MUST stop using a session that answers 401 `channel_error`, sealed
+or not: it marks the session ended, erases its request secret, and fails
+later requests without sending them (`details.ended` names the code). Every
+other refusal leaves the session live, including the digest refusals: after
+`route_digest_changed` or `router_digest_changed`, verify the new digest and
+name it in `expect_route` or `expect_router`, or connect again.
+
+What a holder may conclude about a request it sent:
+
+- An unsealed answer says nothing about whether the router accepted the
+  request: anyone on the path can forge it.
+- To repeat a request that must not run twice, send the same sealed bytes
+  again (`Session.prepare`, then `send()`), never a request sealed anew: the
+  router runs one request ID at most once.
+- `request_replayed` means an earlier copy was accepted and its response is
+  lost.
+- `request_expired` says nothing about an earlier copy.
+- After a digest refusal, `clock_skew` or `tunnel_busy`, the router did not
+  run the request, so sealing it again is safe. `Session.fetch` with
+  `repeatable: true` seals it again once after `clock_skew`; without it, the
+  error reaches the caller.
 
 The client MUST fail closed. Typed errors (mirroring c8s error codes) include:
 `invalid_request`, `nonce_mismatch`, `verification_failed` (signature/chain/JsError),
@@ -883,7 +960,12 @@ and the request secret and exporter byte for byte. Given fixed inputs, the
 record layer is deterministic too: it MUST reproduce the request secret and
 exporter, the request and response keys, the sealed request body for the
 vector's request ID and timestamp, and the response body for the vector's
-response ID, and open every response frame to its plaintext.
+response ID, and open every response frame to its plaintext. The further
+cases pin a head-only response, a body across a full frame, one sealed
+refusal per member shape, a request carrying `expect_route` and
+`expect_router`, and inputs that MUST fail: a flipped `final` byte, swapped
+frames and a trailing byte (framing or authentication), and envelopes that
+repeat a key or mistype a member.
 `test/vectors.test.ts` runs these checks here; `TestTunnelGoldenVectors` runs
 them in Go.
 

@@ -239,22 +239,55 @@ opened frame by frame as you read it, or with `await res.bytes()` or
 abort the request: the request, or a body still being read, rejects with the
 signal's reason. Cancelling `res.body` cancels the outer response.
 
-The LB keeps the session for its `--session-ttl` idle window (default 5
-minutes, refreshed on use) and retires it unconditionally at
-`--session-max-age` (default 5 hours). A non-200 outer response fails with
-`channel_error`, carrying `details.status` and, when the router sent its JSON
-error envelope, `details.code`. On 401 `channel_error`, 503
-`route_digest_changed` or 503 `router_digest_changed` the router has ended
-the session: the `Session` erases its request secret, `session.ended` names
-the code, and later requests fail without being sent, so the embedding app
-re-runs `client.connect()` to attest a fresh session. The `Session` also
-erases its secret on `session.close()`, and on its first use (a request or
-`session.ended`) 5 hours or more after the handshake. Both the deadline and
-request timestamps read the client's `now` option (Unix seconds), which
-defaults to the system clock.
-On 400 `request_replayed` the router refused a request ID it had already
-accepted, whose first copy may have run, or a timestamp 120 seconds or more
-behind the newest it accepted: check the clocks of the session's holders. `session.exporter` exposes the
+The bundle states the session's idle TTL and maximum age;
+`session.idleTtlSeconds` and `session.maxAgeSeconds` expose them. Only the
+router enforces the idle TTL: schedule a request or a new handshake before
+it lapses. The `Session` erases its secret on `session.close()`, and on its
+first use (a request or `session.ended`) `maxAgeSeconds` or more after the
+handshake: the bundle's `session_max_age`, at most 24 hours, else 5 hours.
+Both the deadline and request timestamps read the client's `now` option (Unix
+seconds), which defaults to the system clock.
+
+A refusal fails with `channel_error`. `details.sealed` says whether the
+router authenticated it:
+
+- Sealed: the router opened the request and refused it. `details.status` and
+  `details.code` are authentic, with `details.time` (`clock_skew`),
+  `details.routeDigest` (`route_digest_changed`) or `details.taCertPem`
+  (`router_digest_changed`).
+- Unsealed: a non-200 outer response, with `details.status` and, when the
+  body is the router's JSON error envelope, `details.code`. Anyone on the
+  path can forge it: it says nothing about whether the request ran.
+
+Only 401 `channel_error`, sealed or not, ends the session: the `Session`
+erases its request secret, `session.ended` names the code, and later requests
+fail without being sent, so the embedding app re-runs `client.connect()`.
+
+The router runs one request ID at most once. To retry a request that must
+not run twice, prepare it once and send the same bytes again:
+
+```ts
+const request = await session.prepare("/v1/payments", { method: "POST", body });
+let res;
+try {
+  res = await request.send();
+} catch {
+  res = await request.send(); // the same sealed bytes
+}
+```
+
+A `request_replayed` refusal of the repeat means an earlier copy ran and its
+response is lost; `request_expired` says nothing about an earlier copy. After
+`clock_skew` the session stamps later requests with the router's clock; pass
+`repeatable: true` to `session.fetch` to have it seal the request again once
+on its own. A 503 `tunnel_busy` refusal, the replay window or the router's
+budget being full, asks you to back off.
+
+After `route_digest_changed` or `router_digest_changed` the session stays
+live. Verify the new digest, then name it for later requests with
+`session.expect = { route: [digest] }` (or `router`), or per request with
+`fetch(path, { expect })`; sealing the refused request again is then safe.
+`session.exporter` exposes the
 32-byte channel-binding exporter (also forwarded to the backend as the
 `X-C8s-Exporter` header), so an application can bind bearer tokens to this
 exact attested channel.
