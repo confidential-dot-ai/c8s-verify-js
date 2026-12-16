@@ -34,9 +34,9 @@ entirely on the returned payload:
    LB's ciphertext), the session id, the client's nonce, the exact mesh leaf,
    and the issuing mesh CA.
 2. The client verifies the evidence **directly in the browser** with the
-   `attestation-rs` verifier compiled to WASM (bundled AMD ARK/ASK and Intel
-   TDX roots, the VCEK inline, AMD/Intel revocation collateral supplied by the
-   caller — no network during verification).
+   TypeScript `@confidential.ai/attestation-js` verifier (pinned AMD
+   ARK/ASK and Intel TDX roots, the VCEK inline, AMD/Intel revocation
+   collateral supplied by the caller — no network during verification).
 3. The client checks the measurement against its pinned allowlist, checks that the
    served mesh leaf chains to a **mesh CA** that is either pinned out of band
    (*specific-cluster*) or *derived from the identity transcript's commitment*
@@ -173,7 +173,7 @@ The [historical test captures](test/fixtures/c8s-verify-v1/) use the older
   "platform": "snp",            // "snp" | "az-snp" | "az-tdx" | "tdx"
   "generation": "genoa",        // declared AMD gen (milan|genoa|turin), must name the VEK chain the verifier used; empty for the other platforms
   "nonce": "<echoed b64url>",   // MUST equal the request nonce
-  "evidence": {                 // attestation-rs SnpEvidence shape (std base64 fields)
+  "evidence": {                 // SnpEvidence shape (std base64 fields)
     "attestation_report": "<base64 of the 1184-byte SNP report>",
     "cert_chain": { "vcek": "<base64 DER VCEK>" }
   },
@@ -249,7 +249,8 @@ the history as `c8s verify --pin-policy` does:
   the policies it enforced.
 - A pinned history stays `partial` when the leaf carries no stamp, when the
   stamp is only vouched for by a CA the client did not pin, or when no nonce of
-  this check binds the quote (a saved bundle), since a policy pushed after the
+  this check binds the hardware report (a saved bundle, or any az-tdx bundle,
+  whose nonce binds only the vTPM quote), since a policy pushed after the
   quote is not shown.
 
 The RTMR[3] pin is the bare seed, given as the register value or derived from
@@ -377,7 +378,7 @@ authentication.
 
 Azure CVMs do not hand back a bare SNP report; the guest receives an **HCL report**
 (the SNP report wrapped by the paravisor, with the vTPM AK public key in its runtime
-data) plus a **vTPM quote**. The `evidence` object then has the attestation-rs
+data) plus a **vTPM quote**. The `evidence` object then has the
 `AzSnpEvidence` shape (base64url fields):
 
 ```jsonc
@@ -399,9 +400,13 @@ vTPM quote's `extraData`**. The SNP `report_data` instead binds the AK to the TE
 carries the session binding. The client computes the binding specified above and
 passes it as `expected_report_data`; the verifier checks it against the quote's
 `extraData`. A passing `report_data_match`
-therefore proves the same freshness + key-binding property, now rooted in the AK
-rather than the bare report. `generation` is not required in the bundle for
-az-snp.
+therefore proves the same freshness + key-binding property for the quote, now
+rooted in the AK rather than the bare report. It does not date the SNP report or
+prove that both come from the same boot. As everywhere, matching bytes prove
+freshness only when the expected bytes commit a fresh, unpredictable challenge.
+The verifier accepts a matching binding only with the paravisor's launch digest
+pinned in `measurements`; a mismatch fails as `report_data_mismatch` whether or
+not it is pinned. `generation` is not required in the bundle for az-snp.
 
 The `generation` field, the bare-SNP `evidence.attestation_report`/`cert_chain`
 shape, and `platform: "az-snp"` are mutually exclusive with the bare-`snp` shape
@@ -409,7 +414,7 @@ above: a bundle is one or the other.
 
 #### `platform: "az-tdx"` (Azure Confidential VM, Intel TDX)
 
-Same vTPM construction as az-snp — the `evidence` object has the attestation-rs
+Same vTPM construction as az-snp — the `evidence` object has the
 `AzTdxEvidence` shape:
 
 ```jsonc
@@ -429,7 +434,7 @@ not applicable and is empty.
 
 #### `platform: "tdx"` (bare-metal Intel TDX)
 
-The `evidence` object has the attestation-rs `TdxEvidence` shape:
+The `evidence` object has the `TdxEvidence` shape:
 
 ```jsonc
 "evidence": {
@@ -443,8 +448,8 @@ The identity binding is carried directly in the TD quote's 64-byte
 is verified against the PCK chain embedded in the quote up to the bundled
 Intel root. The DCAP collateral checks (PCK CRLs, TCB status, TD QE
 identity) run on collateral the caller supplies (`tdxCollateral`, see the
-WASM verifier I/O below); without it verification fails.
-`claims.launch_digest` is the TD launch measurement (MRTD);
+hardware verifier I/O below); without it verification fails.
+The client returns `claims.launch_digest` for the TD launch measurement (MRTD);
 `generation` is not applicable and is empty. The runtime measurement
 registers surface as `claims.platform_data.rtmr_0`…`rtmr_3`, each 96
 lowercase hex chars.
@@ -521,111 +526,91 @@ explicit `workloadName` pin (mismatch ⇒ `workload_denied`), and resolve the
 stamped name as a key lookup in the held document's `workloads` map (absent ⇒
 `workload_unresolved`).
 
-## WASM verifier I/O (`attestation-rs` `attestation-wasm`)
+## Hardware verifier I/O (`@confidential.ai/attestation-js`)
 
 ```
-collateral_needed(envelopeJson: string) -> Promise<string (JSON array of URLs)> | throws
-verify(envelopeJson: string, policiesJson: string,
-       collateralJson: string) -> Promise<string (JSON)> | throws
-evaluate(envelopeJson: string, policiesJson: string,
-         collateralJson: string) -> Promise<string (JSON)> | throws
+verifyHardware(request: HardwareRequest) -> Promise<HardwareResult> | throws
 ```
 
-`envelopeJson` is `{ "platform": "<snp|az-snp|tdx|az-tdx>", "evidence": { … } }`,
-the evidence object in the shapes above. `collateral_needed` lists the vendor
-URLs whose responses the verifier needs: on SEV-SNP the AMD KDS CRL
-(`https://kdsintf.amd.com/vcek/v1/<product>/crl`, or `vlek` for a
-VLEK-signed report), and the VEK's own URL when the evidence carries no VEK;
-on TDX the Intel PCS v4 TCB
-Info for the quote's FMSPC, the TD QE Identity, the PCK CRL of the PCK
-certificate's issuing CA, and the Intel SGX Root CA CRL. The JS layer answers
-the VCEK CRL from `snpCrl`, the VLEK CRL from `snpVlekCrl` and the Intel
-pieces from `tdxCollateral` as `collateralJson` (a VEK URL has no answer: c8s
-evidence carries its VEK),
-`[{ "url", "body" (base64), "issuer_chain" (PEM, URL-decoded header) }]`, and
-fails with `collateral_required` before calling `verify` when one is missing.
+The request names one platform (`snp`, `az-snp`, `tdx` or `az-tdx`), the
+evidence object in that platform's shape above, the requirements, and the
+vendor records. The verifier checks only that platform: Azure HCL evidence
+under `snp` fails as `verification_failed`. The JS layer passes this typed
+object (pseudocode):
 
-`policiesJson` holds the params of the one accepted platform, in the
-attestation-rs `Policies` shape. The JS layer sends:
-
-```jsonc
+```text
 {
-  "<platform>": {
-    "report_data": "<base64>",          // freshness anchor, when enforced
+  "platform": "<snp|az-snp|tdx|az-tdx>",
+  "evidence": { … },
+  "requirements": {
+    "challenge": Uint8Array,            // freshness anchor, when enforced
+    "measurements": ["<hex sha-384>"],  // launch digest on SEV-SNP, MRTD on TDX
+    "initDataHash": Uint8Array(32),     // HOST_DATA, MRCONFIGID, or PCR[8] on Azure
     // SEV-SNP platforms
-    "host_data": "<base64 32 bytes>",   // initDataHash (PCR[8] on az-snp)
-    "launch_digest": ["<base64 48 bytes>"],
-    "min_tcb": { "bootloader": N, "tee": N, "snp": N, "microcode": N, "fmc"?: N },
-    "host_data_binding": { "anchor" | "anchor_digest": "<base64>" },
+    "minTcb": { "bootloader": N, "tee": N, "snp": N, "microcode": N, "fmc"?: N },
+    "hostDataBinding": { "anchor" | "anchorDigest": … },  // snp only
     // TDX platforms
-    "init_data": "<base64 32 bytes>",   // initDataHash (PCR[8] on az-tdx)
-    "mrtd": ["<base64 48 bytes>"],
-    "rtmr1": ["…"], "rtmr2": ["…"], "rtmr3": ["…"],
-    "accepted_tcb_statuses": ["UpToDate"],
-    "rtmr3_binding": { "anchor" | "anchor_digest": "<base64>", "extends": ["sha256:<hex>"] }
-  }
+    "acceptedTcbStatuses": ["UpToDate"],
+    "rtmr1": "<hex>", "rtmr2": "<hex>", "rtmr3": "<hex>",
+    "rtmr3Binding": { "anchor" | "anchorDigest": …, "extends" | "journal": ["sha256:<hex>"] }
+  },
+  "collateral": { "snpCrl"?, "snpVlekCrl"?, "generation"? }   // SEV-SNP: DER AMD KDS CRLs
+             | { "tcbInfo", "tcbInfoIssuerChain", "qeIdentity", "qeIdentityIssuerChain",
+                 "pckCrl", "pckCrlIssuerChain", "rootCaCrl" }  // TDX: Intel PCS v4
 }
 ```
 
-The verifier checks the evidence's signature and certificate chain to its
-bundled vendor roots, the CC event log against RTMR0–3 when present, every
-piece of collateral against the vendor's signature, and every param. `verify`
-returns the verdict only when every rule held, with `passed: true`:
+A requirement is present only when the policy sets it. The verifier checks the
+evidence's signature and certificate chain to its pinned vendor roots, the CC
+event log against RTMR0–3 when present, every vendor record against the
+vendor's signature and the current clock, and every requirement. It resolves
+only when every rule held:
 
 ```jsonc
 {
   "platform": "tdx",
-  "passed": true,
-  "report_data_match": true,      // null when no report_data was asked for
-  "mrtd_match": true,             // launch_digest_match on SEV-SNP
-  "rtmr_match": [null, true, true, null],
-  "crl_ok": true,                 // no CRL revokes the VEK's ASK/ASVK, or the PCK chain
-  "tcb_status": { "tcb_status": "UpToDate", "fmspc": "<hex>", "advisory_ids": [] },
-  "tcb_status_accepted": true,
-  "rtmr3_binding_match": null,
-  "collateral": [{ "name": "tcb-info 70a06d070000", "current": true, … }],
+  "checks": ["crl_ok", "tcb_status_accepted", "mrtd_match", "rtmr_match[1]", …],
+  "collateral": [{ "name": "tcb-info 70a06d070000", "current": true, "stale": false, … }],
+  "firmware": { "status": "UpToDate", "fmspc": "<hex>", "advisoryIds": [], … },  // TDX
+  "generation": "Genoa", "endorsementKey": "VCEK", "reportVersion": 5,           // SEV-SNP
+  "measuredPrefix": ["sha256:<hex>"],  // with an rtmr3Binding journal
   "claims": {
-    "launch_digest": "<hex sha-384>",   // MRTD on TDX
-    "report_data": "<hex 64 bytes>",
-    "init_data": "<hex>",
-    "platform_data": { "rtmr_0": "<hex>", … }
+    "launchDigest": "<hex sha-384>",   // MRTD on TDX
+    "reportData": "<hex 64 bytes>",
+    "initData": "<hex>",
+    "platformData": { "rtmr_0": "<hex>", … }
   }
 }
 ```
 
 It throws an `Error` with a `kind`: `policy_rejected` for genuine evidence
-that broke a rule — a param mismatch, a revoked key, a TCB status not
-accepted, or collateral past its nextUpdate plus 7 days' grace or below its
-version floor — with `failures`, the rules broken, and `result`, the verdict
-above with `passed: false`; `collateral_unavailable` for a missing piece;
-`bad_request` for params it cannot apply; `platform_not_allowed`; and
+that broke a rule — a requirement mismatch, a revoked key, a TCB status not
+accepted, or collateral past its nextUpdate or below its version floor — with
+`failures`, the rules broken; `collateral_required` for a missing record;
+`invalid_request` for requirements or records it cannot apply; and
 `verification_failed` for evidence or collateral that is not genuine.
-`evaluate` returns the `policy_rejected` verdict instead of throwing, for
-reports; it is not an acceptance decision. Both judge time at the JS clock.
 
-The JS layer accepts a verdict only if it lists the collateral it used and
-every piece has `current: true`. attestation-rs passes a piece up to 7 days
-past its nextUpdate (`stale: true`); the JS layer refuses it with
-`collateral_denied` and `collateral <name> not current` in
-`details.failures`.
+The JS policy layer accepts the evidence iff `verifyHardware` resolved for the
+requested platform, `checks` lists every check it asked for (a check missing
+from a verifier build that ignored a requirement fails closed), every listed
+collateral piece is current and not stale, and, with a `generation` declared
+or pinned on `snp`, `generation` names it. It maps `policy_rejected` to its
+error codes by the most significant failure: collateral or `crl_ok` →
+`collateral_denied`, `tcb_status_accepted` or `min_tcb_met` → `tcb_denied`,
+`tpm_measurement_required` (an Azure challenge or `initDataHash` that matches
+without a `measurements` pin; a mismatch fails as its own check first) →
+`measurement_incomplete`,
+`report_data_match` → `report_data_mismatch`, `init_data_match`,
+`host_data_match` or `host_data_binding_match` → `init_data_denied`,
+`launch_digest_match` or `mrtd_match` → `measurement_denied`,
+`rtmr_match[1|2]` → `rtmr_denied`, `rtmr_match[3]` or `rtmr3_binding_match` →
+`rtmr3_denied`, anything else → `verification_failed`. Every such error
+carries `details.failures`.
 
-The JS policy layer accepts the evidence iff `verify` returned and every check
-it asked for reads `true` (a field left `null` by a verifier build that
-ignored a param fails closed). It maps `policy_rejected` to its error codes by
-the most significant failure: collateral or `crl_ok` → `collateral_denied`,
-`tcb_status_accepted` or `min_tcb_met` → `tcb_denied`, `report_data_match` →
-`report_data_mismatch`, `init_data_match`, `host_data_match` or
-`host_data_binding_match` → `init_data_denied`, `launch_digest_match` or
-`mrtd_match` → `measurement_denied`, `rtmr_match[1|2]` → `rtmr_denied`,
-`rtmr_match[3]` or `rtmr3_binding_match` → `rtmr3_denied`, anything else →
-`verification_failed`. Every such error carries `details.failures` and
-`details.result`.
-
-With an `rtmr3Binding` journal, the JS layer leaves `rtmr3_binding` out of the
-params and, once `verify` passed, calls the WASM `match_binding_prefix` (or
-`match_launch_file_digest_prefix`) on the verdict to find the journal prefix
-RTMR[3] proves; no prefix fails with `rtmr3_denied`, with `details.failures`
-`["rtmr3_binding_match"]` and the verdict as `details.result`.
+With an `rtmr3Binding` journal, the verifier replays the journal from the
+anchor's seed against the signed RTMR[3] and returns the matching prefix as
+`measuredPrefix`; no prefix fails with `rtmr3_denied`. The JS layer reports
+the prefix only when it is a prefix of the caller's journal.
 
 ## Over-encryption channel (post-quantum hybrid)
 
@@ -756,10 +741,10 @@ authenticates its backend.
 ## Failure handling
 
 The client MUST fail closed. Typed errors (mirroring c8s error codes) include:
-`invalid_request`, `nonce_mismatch`, `verification_failed` (signature/chain/JsError),
+`invalid_request`, `nonce_mismatch`, `verification_failed` (signature, chain or collateral),
 `report_data_mismatch`, `measurement_denied`, `measurement_incomplete` (TDX
 deployment-class verdict without the platform-complete mrtd+rtmr1+rtmr2 image
-tuple), `rtmr_denied` (an RTMR[1]/RTMR[2] image-tuple register differs from the
+tuple, or a matching Azure vTPM check without a paravisor measurement pin), `rtmr_denied` (an RTMR[1]/RTMR[2] image-tuple register differs from the
 pin, or the claims carry no comparable value), `rtmr3_denied` (RTMR[3] equals
 neither the pin nor the pin extended by a prefix of `measured_policies`, that
 list is malformed, or RTMR[3] is not the `rtmr3Binding` pin's), `invalid_cert` /
@@ -789,7 +774,7 @@ The hardware verifier adds `tcb_denied` (a TCB below `minTcb`, or a TDX TCB
 status outside `tdxTcbStatuses`), `collateral_denied` (a revoked certificate in the VEK or PCK chain,
 or expired or below-floor collateral) and `collateral_required` (collateral
 the verifier needs was not supplied); a rejection by its policy carries
-`details.failures` and `details.result` (see the WASM verifier I/O).
+`details.failures` (see the hardware verifier I/O).
 `_denied` means a check ran and failed; `_not_attested` means the leaf never
 carried the stamp, which is a lifecycle state rather than an attack.
 

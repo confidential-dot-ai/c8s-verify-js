@@ -147,14 +147,13 @@ post-quantum as long as ML-KEM-768 remains secure.
 
 ## Library
 
-`c8s-verify` is a zero-build ES-module library (browser + Node ≥ 20). Verification
-of the LB's hardware evidence runs in your browser via the
-[`attestation-rs`](https://github.com/confidential-dot-ai/attestation-rs) TEE
-verifier compiled to WebAssembly — AMD SEV-SNP and Intel TDX, bare metal or
-Azure vTPM-wrapped (bundled AMD/Intel trust roots, no network; you supply the
-vendor revocation collateral, see below). The runtime
-dependencies are [`mlkem-wasm`](https://github.com/dchest/mlkem-wasm) for
-ML-KEM-768, [`@noble/hashes`](https://github.com/paulmillr/noble-hashes)
+`c8s-verify` is a zero-build ES-module library (browser + Node ^20.19 or
+≥ 22.12). Verification of the LB's hardware evidence runs in your browser via
+the TypeScript `@confidential.ai/attestation-js` verifier — AMD SEV-SNP and
+Intel TDX, bare metal or Azure vTPM-wrapped (pinned AMD/Intel trust roots, no
+network; you supply the vendor revocation collateral, see below). The other
+runtime dependencies are [`mlkem-wasm`](https://github.com/dchest/mlkem-wasm)
+for ML-KEM-768, [`@noble/hashes`](https://github.com/paulmillr/noble-hashes)
 for the SHA-3 primitives the X-Wing combiner needs,
 [`yaml`](https://eemeli.org/yaml/) to parse the Trust Authority's launch file,
 and [`zod`](https://zod.dev) (`zod/mini`) to check `routeFloor`, `minTcb`
@@ -283,7 +282,7 @@ and keeping a floor are then yours. Without either option, `routePolicy` is
 
 What is verified, and in what order: nonce + `xwing_ek` echo → response version
 is exactly `c8s/attest-pq/v1` → served leaf chains to the pinned or
-transcript-derived mesh CA → in WASM, every hardware rule at once: signature,
+transcript-derived mesh CA → in the hardware verifier, every hardware rule at once: signature,
 certificate chain and revocation collateral (SEV-SNP VCEK or TDX DCAP, per the
 policy `platform`), launch measurement ∈ a non-empty allowlist, register and
 binding pins, TCB policy, and `report_data` committing the key exchange,
@@ -295,22 +294,21 @@ operator-signed published manifest's (only with `routeOperatorKeys`).
 The same transcript is the HKDF context. Any failure throws a typed
 `C8sVerifyError` and no channel is established.
 
-**Fail-closed verification.** The WASM verifier accepts evidence only when
+**Fail-closed verification.** The hardware verifier accepts evidence only when
 every rule held; genuine evidence that broke one is rejected, not reported.
 The error's code names the most significant rule (`report_data_mismatch`,
 `measurement_denied`, `rtmr_denied`, `rtmr3_denied`, `init_data_denied`,
-`tcb_denied`, `collateral_denied`), `details.failures` lists every rule the
-verifier names (`report_data_match`, `tcb_status_accepted`,
-`collateral amd-crl genoa`, ...), and `details.result` is its whole verdict.
-`connect` fails the same way, before any channel exists. For a report rather
-than a decision, `evaluateEnvelope` returns the verdict with `passed: false`.
+`tcb_denied`, `collateral_denied`), and `details.failures` lists every rule the
+verifier names (`report_data_match`, `tcb_status_accepted`, `crl_ok`, ...).
+`connect` fails the same way, before any channel exists.
 
-**Revocation collateral.** WASM does no network I/O, and neither AMD KDS nor
-Intel PCS sends CORS headers, so the caller fetches the collateral (server-side
-or through a cache) and passes the bytes. Every verdict needs it: without it,
-verification fails with `collateral_required`, naming the vendor URLs in
-`details.missing`. The bytes need no transport trust; the verifier checks
-each piece against its bundled vendor roots.
+**Revocation collateral.** The verifier does no network I/O, and neither AMD
+KDS nor Intel PCS sends CORS headers, so the caller fetches the collateral
+(server-side or through a cache) and passes the bytes. Every verdict needs it:
+without it, verification fails with `collateral_required`, and
+`details.missing` lists the vendor URLs. The bytes need no
+transport trust; the verifier checks each piece against its pinned vendor
+roots.
 
 - `snpCrl` (SEV-SNP): the DER AMD KDS CRL for the deployment's generation,
   `https://kdsintf.amd.com/vcek/v1/<product>/crl`.
@@ -325,9 +323,8 @@ each piece against its bundled vendor roots.
 A revoked certificate in the endorsement chain (on SEV-SNP, the AMD CRL
 lists the VEK's issuing ASK or ASVK; on TDX, Intel's CRLs list the PCK
 certificate or its CA), or collateral past its nextUpdate or below the
-verifier's version floor, fails with `collateral_denied`. attestation-rs
-passes collateral up to 7 days past its nextUpdate; this library allows no
-such grace, so fetch fresh collateral before nextUpdate;
+verifier's version floor, fails with `collateral_denied`. No grace period
+applies past nextUpdate, so fetch fresh collateral before nextUpdate;
 collateral that is not the vendor's fails with `verification_failed`. The
 verifier judges collateral and vendor certificates at the current clock: `at`
 applies to the mesh certificate chain only.
@@ -355,6 +352,29 @@ with `init_data_denied`. The helpers `parseJournal`, `rtmr3Expected`,
 `hostData`, `launchFileDigest` and `canonicalDigest` compute the same values
 offline.
 
+### Migrating from the WASM verifier
+
+For a policy rejection inspect the client error code and `details.failures`.
+The verifier can include authenticated observations for a failed rule, but
+`details.result` (the raw WASM verdict) is not available.
+
+Breaking changes:
+
+- Node must be `^20.19.0` or `>=22.12.0`.
+- Import only from `c8s-verify`: the `c8s-verify/wasm` subpath and the
+  `initVerifier`, `collateralNeeded`, `evaluateEnvelope` and `verifyEnvelope`
+  exports are removed, with no direct equivalents. Remove the attestation
+  `.wasm` asset from your build.
+- Call `verifyEvidence` with `snpCrl`, `snpVlekCrl` or `tdxCollateral`, or use
+  the high-level client for the endpoint. Every verdict needs that collateral.
+- On `az-snp` and `az-tdx`, `expectedReportData` or `initDataHash` without
+  `measurements` fails with `measurement_incomplete`: the paravisor's vTPM
+  signs both.
+- On `az-tdx`, a pinned policy history is always `partial`.
+
+Use `az-snp` and a complete HCL and TPM proof for Azure SNP. Explicit or default
+`snp` requires a bare report. Keep the separate X-Wing channel dependency.
+
 ### Lower-level: verifying bare evidence
 
 If you obtain TEE evidence through your own transport, choose the verifier for
@@ -371,23 +391,28 @@ Pass `(evidence, options)` with a plain object of enumerable data
 properties. These functions reject `platform` and unsupported options.
 Pass `expectedReportData` as a `Uint8Array` (wrap a Web Crypto digest with
 `new Uint8Array(digest)` first). For Azure, the verifier checks the vTPM
-quote and compares `expectedReportData` with its `extraData`. On bare hardware
-it compares `expectedReportData` with the hardware report's `report_data`.
-`verifySnpEvidence` rejects Azure HCL reports.
+quote and compares `expectedReportData` with its `extraData`. A match proves
+only the vTPM quote fresh: not the hardware report, nor that both come from the
+same boot. On bare hardware it compares `expectedReportData` with the hardware
+report's `report_data`. `verifySnpEvidence` rejects Azure HCL reports.
+On every platform a match proves only that the bytes are equal. It proves
+freshness only when `expectedReportData` commits a fresh, unpredictable
+challenge generated for this check.
+
+On Azure, `expectedReportData` and `initDataHash` require the paravisor's
+launch digest from a trusted build in `measurements` (or `tdxImage` on az-tdx),
+because the paravisor's vTPM signs both. Without it a mismatch still fails as
+such, with `report_data_mismatch` or `init_data_denied`. A value that matches
+fails with `measurement_incomplete`.
 
 If your trusted configuration selects the platform at runtime, keep using
 `verifyEvidence` with `platform` set to `"snp"`, `"tdx"`, `"az-snp"` or `"az-tdx"`.
-It defaults to `"snp"`, which can unwrap an Azure SNP report without checking the vTPM.
+It defaults to `"snp"`, which takes a bare SNP report only: Azure SNP evidence
+verifies as `"az-snp"`, with its vTPM quote.
 
-These functions check hardware evidence, not cluster identity. They warn rather
-than fail if you omit the image pin (`measurements` or `tdxImage`) or
-`expectedReportData`. Check the verdict and warnings before relying on the result.
-
-The raw WASM entry points are exported too: `collateralNeeded`
-lists the vendor URLs an envelope needs, `verifyEnvelope` accepts it under
-attestation-rs `Policies` or throws, and `evaluateEnvelope` returns the
-verdict for reports. They apply attestation-rs's rules as they are, 7-day
-collateral grace included; check `collateral[].current` yourself.
+These functions check hardware evidence, not cluster identity. Apart from the
+Azure rule above, they warn rather than fail if you omit the image pin
+(`measurements` or `tdxImage`) or `expectedReportData`. Check the verdict and warnings before relying on the result.
 
 ```js
 import { verifySnpEvidence } from "c8s-verify";
@@ -493,16 +518,11 @@ HTTPS for the origin can relay the attestation challenge and still read or
 modify application traffic. Certificate-blind clients that need an attested
 channel should use `attest-pq` (`connect()`).
 
-On Cloudflare Workers, import the WASM verifier as a module from the exported
-`"c8s-verify/wasm/attestation_wasm_bg.wasm"` subpath and pass it to
-`initVerifier` once; runtime compilation and module-relative URLs are not
-available there. `fetch` needs no injection, and the Worker fetches the Intel
-PCS collateral itself:
+On Cloudflare Workers, `fetch` needs no injection, and the Worker fetches the
+Intel PCS collateral itself:
 
 ```js
-import wasm from "c8s-verify/wasm/attestation_wasm_bg.wasm";
-import { createPublishedClient, initVerifier } from "c8s-verify";
-await initVerifier(wasm);
+import { createPublishedClient } from "c8s-verify";
 const verdict = await createPublishedClient({
   baseUrl: "https://lb.example.com",
   taImages: taImagesJson,
@@ -561,11 +581,13 @@ or `"partial"` with the gaps in `notProven`. It covers nothing else, so
 | History and the leaf's stamped policy all pinned, `meshCaPem` set, live check | `verified`: the node enforced only pinned documents since boot |
 | An entry, or the leaf's stamped policy, not pinned | fails, `policy_history_not_pinned` |
 | `pinPolicies` but nothing replays | fails, `policy_history_absent` |
-| Pinned, but an unstamped leaf, no `meshCaPem`, or no nonce binding the quote | `partial` |
+| Pinned, but an unstamped leaf, no `meshCaPem`, or no nonce binding the hardware report (always on az-tdx) | `partial` |
 
 `verifyEvidence` takes the same option. Bare evidence carries no leaf, and
-only you know whether `expectedReportData` commits a fresh nonce: set
-`nonceBound: true` when it does, or a pinned history stays `partial`.
+only you know whether `expectedReportData` commits a fresh, unpredictable
+nonce: set `nonceBound: true` when it does, or a pinned history stays
+`partial`. On az-tdx the nonce dates only the vTPM quote, not the TD quote
+carrying RTMR[3], so a pinned history stays `partial` there too.
 
 Checking the documents' operator signatures (`c8s verify --trust-operator`)
 is not supported yet: pin the documents you reviewed.
@@ -629,11 +651,13 @@ CA-vouched, so parse it only off a chain-verified leaf.
 
 ## Demo
 
-A self-contained mock LB lets you run the whole flow offline:
+Fetch the fixtures and dependencies before going offline. The browser
+check pins its clock to the recorded CRL window. An interactive demo
+at the current time needs a current CRL.
 
 ```sh
+git submodule update --init vendor/attestation-rs
 npm install
-npm run build:wasm     # generate the WASM verifier from vendor/attestation-rs (once)
 npm run build:demo     # compile the browser demo
 npm run demo           # serve the mock LB and demo on http://localhost:8799
 ```
@@ -652,7 +676,7 @@ serves the recorded CRL and pins the page clock.
 ## Tests
 
 ```sh
-npm run build:wasm             # once, if you haven't already (see Demo above)
+git submodule update --init vendor/attestation-rs   # once: the recorded collateral the tests read
 npm test                       # runs the TypeScript sources via tsx under node:test — crypto, X.509, verification, end-to-end
 npm run browser-check          # headless-Chromium run of the demo (needs `npx playwright install chromium`)
 ```
@@ -665,7 +689,7 @@ browser-check` compiles a browser bundle first (`npm run build:demo`).
 
 ## Status
 
-- **Implemented (client):** the TypeScript library (`src/`), the WASM verifier wiring, the
+- **Implemented (client):** the TypeScript library (`src/`), the hardware verifier wiring, the
   PQ over-encryption channel, the mock LB, the browser demo, and the test suite.
 - **Implemented (server):** the Go router's `c8s ta-attest` sidecar serves
   `/.well-known/c8s/attest-pq` and the encrypted tunnel behind nginx. Each

@@ -18,9 +18,8 @@ streaming) on the cached verdict's TTL.
 3. Set `UPSTREAM_BASE_URL`, `FMSPC`, and `PCK_CA` (`"platform"` or
    `"processor"`, matching your TDX host's PCK issuing CA) in
    `cloudflare.config.ts`.
-4. Deploy on a **Cloudflare Workers Paid** plan with `cf deploy`. The Workers
-   Free plan caps CPU at 10 ms per invocation, whereas a single `attestLB()`
-   cron run uses ~1–2 s of CPU.
+4. Deploy on a **Cloudflare Workers Paid** plan with `cf deploy`. Measure
+   `attestLB()` CPU time with your evidence before setting the cron budget.
 
 *(Note: `examples/` is excluded from the root repo's `tsc`/`eslint` and is
 compiled by the Worker's own toolchain during `cf deploy`.)*
@@ -31,7 +30,7 @@ compiled by the Worker's own toolchain during `cf deploy`.)*
 router and the Trust Authority. If your Trust Authority runs on a different
 FMSPC than your router, pass `taCollateral: { tdxCollateral: taTdxCollateral }`
 alongside `tdxCollateral`; supplying collateral for the wrong FMSPC fails with
-`collateral_required`.
+`verification_failed`.
 
 ## Verifying the deployment
 
