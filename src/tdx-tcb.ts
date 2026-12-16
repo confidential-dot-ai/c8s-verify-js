@@ -33,7 +33,7 @@ const TCB_STATUSES: readonly TdxTcbStatus[] = [
 const REFUSED: readonly TdxTcbStatus[] = ["Revoked", "NoMatchingLevel"]
 
 /** Accepted when the caller names no levels. */
-const DEFAULT_ACCEPTED: readonly TdxTcbStatus[] = ["UpToDate"]
+const DEFAULT_ACCEPTED: readonly TdxTcbStatus[] = Object.freeze(["UpToDate"])
 
 /** The TCB status a verdict evaluated from Intel's collateral. */
 export interface TdxTcbResult {
@@ -104,7 +104,10 @@ export function enforceTdxTcb(
       "tcb_denied",
       `TDX TCB status is ${denied}, not one of the accepted ${accepted.join(", ")}: genuine silicon, but platform firmware or configuration the policy does not accept`,
       {
-        details: { ...result, accepted },
+        details: {
+          ...result,
+          accepted: [...accepted],
+        },
       },
     )
   }

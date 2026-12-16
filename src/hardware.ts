@@ -123,6 +123,12 @@ export async function verifyHardwareWith(
   verify: VerifyHardware,
   policy: HardwarePolicy,
 ): Promise<HardwareResult> {
+  if (policy.reportData instanceof Uint8Array) {
+    policy = {
+      ...policy,
+      reportData: new Uint8Array(policy.reportData),
+    }
+  }
   const { request, checks } = prepareRequest(policy)
   let result: HardwareResult
   try {
@@ -171,6 +177,10 @@ function prepareRequest(p: HardwarePolicy): PreparedRequest {
       }
     case "az-snp":
       refuseTdxPins(p)
+      refuseForeignPins(p.platform, {
+        generation: p.generation,
+        hostDataPin: p.hostDataPin,
+      })
       return {
         request: {
           platform: "az-snp",
@@ -182,6 +192,9 @@ function prepareRequest(p: HardwarePolicy): PreparedRequest {
       }
     case "tdx":
       refuseSnpPins(p)
+      refuseForeignPins(p.platform, {
+        generation: p.generation,
+      })
       return {
         request: {
           platform: "tdx",
@@ -193,6 +206,9 @@ function prepareRequest(p: HardwarePolicy): PreparedRequest {
       }
     case "az-tdx":
       refuseSnpPins(p)
+      refuseForeignPins(p.platform, {
+        generation: p.generation,
+      })
       return {
         request: {
           platform: "az-tdx",

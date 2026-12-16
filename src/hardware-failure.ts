@@ -93,7 +93,7 @@ const DENIALS = {
       {
         status,
         fmspc: firmware?.fmspc,
-        accepted,
+        accepted: [...accepted],
       },
     ]
   },
@@ -137,7 +137,7 @@ const DENIALS = {
   ],
   initData: (_, policy) => [
     "init_data_denied",
-    "the evidence commits an init-data digest other than initDataHash",
+    "the evidence does not authenticate the expected initDataHash",
     {
       expected: policy.initData && bytesToHex(policy.initData),
     },
