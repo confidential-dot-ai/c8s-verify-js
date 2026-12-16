@@ -15,6 +15,7 @@ import {
 } from "@confidential.ai/attestation-js"
 import { C8sVerifyError, fail } from "./errors.js"
 import { CANONICAL_SHA256_DIGEST } from "./formats.js"
+import { isUint8Array } from "./hardware.js"
 
 /** The most digests a pin or a journal may list. */
 export const MAX_EXTENDS = 4096
@@ -124,8 +125,9 @@ function anchorCopy(name: string, anchor: unknown): string | Uint8Array {
   if (typeof anchor === "string" && anchor.length > 0) {
     return anchor
   }
-  if (anchor instanceof Uint8Array && anchor.length > 0) {
-    return new Uint8Array(anchor)
+  const copy = isUint8Array(anchor) ? new Uint8Array(anchor) : undefined
+  if (copy !== undefined && copy.length > 0) {
+    return copy
   }
   fail("invalid_request", `${name}.anchor must be a non-empty string or byte array`)
 }
@@ -160,19 +162,20 @@ export function resolveLaunchPin(name: string, pin: BindingPin, digestBytes: 32 
 /** Validate an RTMR[3] binding pin before any evidence is read. */
 export function resolveBinding(name: string, pin: Rtmr3Binding): BindingRequirement {
   const launch = resolveLaunchPin(name, pin, 48)
-  if (pin.journal !== undefined) {
-    if (pin.extends !== undefined) {
+  const { extends: extended, journal } = pin
+  if (journal !== undefined) {
+    if (extended !== undefined) {
       fail("invalid_request", `${name}: set extends or journal, not both`)
     }
     return {
       ...launch,
-      journal: digests(`${name}.journal`, pin.journal),
+      journal: digests(`${name}.journal`, journal),
     }
   }
-  if (pin.extends !== undefined) {
+  if (extended !== undefined) {
     return {
       ...launch,
-      extends: digests(`${name}.extends`, pin.extends),
+      extends: digests(`${name}.extends`, extended),
     }
   }
   return launch

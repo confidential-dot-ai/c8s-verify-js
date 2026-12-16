@@ -1,13 +1,15 @@
 import { resolveBinding, type Rtmr3Binding } from "./binding.js"
 import type { TdxCollateral } from "./collateral.js"
 import { C8sVerifyError, fail } from "./errors.js"
+import { isUint8Array } from "./hardware.js"
+import { requireTdxImage, type TdxImage } from "./manifest.js"
 import type { SnpMinTcb, VerifyPolicy } from "./verify.js"
 
 type Copy = (value: unknown) => unknown
 
 /** A private copy of `value`, its bytes moved off any caller or shared buffer. */
 function copyBytes(value: unknown): unknown {
-  if (value instanceof Uint8Array) {
+  if (isUint8Array(value)) {
     return new Uint8Array(value)
   }
   return structuredClone(value)
@@ -15,7 +17,12 @@ function copyBytes(value: unknown): unknown {
 
 function copyByteList(value: unknown): unknown {
   if (Array.isArray(value)) {
-    return Array.from(value, copyBytes)
+    return Array.from(
+      {
+        length: value.length,
+      },
+      (_, i) => copyBytes(value[i]),
+    )
   }
   return structuredClone(value)
 }
@@ -30,6 +37,21 @@ function copyMinTcb(value: unknown): unknown {
   }
   const { bootloader, tee, snp, microcode, fmc } = value as Partial<SnpMinTcb>
   return { bootloader, tee, snp, microcode, fmc }
+}
+
+/** Own enumerable keys plus registers 1-3 by name, each read once. */
+function copyRtmrs(value: unknown): unknown {
+  if (!isRecord(value) || Array.isArray(value)) {
+    return structuredClone(value)
+  }
+  const copy: Record<string, unknown> = {}
+  for (const key of new Set([...Object.keys(value), "1", "2", "3"])) {
+    const pin = value[key]
+    if (pin !== undefined) {
+      copy[key] = structuredClone(pin)
+    }
+  }
+  return copy
 }
 
 function copyRtmr3Binding(value: unknown): unknown {
@@ -79,13 +101,13 @@ const POLICY_KEYS: Record<keyof VerifyPolicy, Copy> = {
   at: structuredClone,
   expectedRtmr3: structuredClone,
   operatorPublicKeyPem: structuredClone,
-  rtmrs: structuredClone,
+  rtmrs: copyRtmrs,
   rtmr3Binding: copyRtmr3Binding,
   hostDataBinding: copyHostDataBinding,
   pinPolicies: copyByteList,
   initDataHash: structuredClone,
   sandboxId: structuredClone,
-  tdxImage: structuredClone,
+  tdxImage: (value) => requireTdxImage("tdxImage", value as TdxImage),
   routeDigests: structuredClone,
   minTcb: copyMinTcb,
   snpCrl: copyBytes,
