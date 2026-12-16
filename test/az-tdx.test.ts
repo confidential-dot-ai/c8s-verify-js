@@ -1,47 +1,47 @@
-import { test } from "node:test";
-import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
-import { fileURLToPath } from "node:url";
-import { dirname, join } from "node:path";
+import { test } from "node:test"
+import assert from "node:assert/strict"
+import { readFile } from "node:fs/promises"
+import { fileURLToPath } from "node:url"
+import { dirname, join } from "node:path"
 
 import {
   verifyAttestation,
   verifyEvidence as verifyEvidenceAnyTime,
   type VerifyEvidenceOptions,
-} from "../src/verify.js";
-import { generateNonce } from "../src/nonce.js";
-import { buildBundle } from "./helpers.js";
-import { C8sVerifyError } from "../src/errors.js";
-import { verifyAzureTdxEvidence, type AzureTdxEvidence } from "../src/index.js";
-import type { Evidence, AzTdxEvidence } from "../src/hcl.js";
-import { OCT_2026, pinClock, tdxCollateral, wasmVerify } from "./collateral.js";
+} from "../src/verify.js"
+import { generateNonce } from "../src/nonce.js"
+import { buildBundle } from "./helpers.js"
+import { C8sVerifyError } from "../src/errors.js"
+import { verifyAzureTdxEvidence, type AzureTdxEvidence } from "../src/index.js"
+import type { Evidence, AzTdxEvidence } from "../src/hcl.js"
+import { OCT_2026, pinClock, tdxCollateral, wasmVerify } from "./collateral.js"
 
-pinClock(OCT_2026);
+pinClock(OCT_2026)
 // Intel grades the fixture's TDX module OutOfDate, so every check accepts it.
 const COLLATERAL = {
   tdxCollateral: tdxCollateral("00806f050000"),
   tdxTcbStatuses: ["UpToDate" as const, "OutOfDate" as const],
-};
+}
 
 function verifyEvidence(evidence: Evidence, opts: VerifyEvidenceOptions) {
-  return verifyEvidenceAnyTime(evidence, { ...COLLATERAL, ...opts });
+  return verifyEvidenceAnyTime(evidence, { ...COLLATERAL, ...opts })
 }
 
 // Run from source via tsx; fixtures live alongside this file in test/fixtures.
-const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
+const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures")
 
 // A recorded Azure TDX (az-tdx) attestation: an HCL report wrapping the TD
 // report, the Intel-signed TD quote, and the vTPM quote. Copied verbatim from
 // attestation-rs' recorded fixture (test_data/az_tdx/evidence-v1.json), the same
 // bundle the Rust and Go verifiers exercise. The envelope is { platform, evidence }.
 async function tdxEvidence(): Promise<Evidence> {
-  return JSON.parse(await readFile(join(FIX, "az-tdx-evidence.json"), "utf8")).evidence as Evidence;
+  return JSON.parse(await readFile(join(FIX, "az-tdx-evidence.json"), "utf8")).evidence as Evidence
 }
 
 // MRTD (TD launch measurement) surfaced by the verifier as claims.launch_digest.
 // This is what a client would pin for the workload/node image on Azure TDX.
 const TDX_MRTD =
-  "024a32b070383331181619fa387cb4d55d1e38879f989933055ccad5bc2db795d1737b66205949d15469dc8c1ba7ab7b";
+  "024a32b070383331181619fa387cb4d55d1e38879f989933055ccad5bc2db795d1737b66205949d15469dc8c1ba7ab7b"
 
 // --- The WASM verifier on az-tdx: full verification including the vTPM quote ---
 //
@@ -50,30 +50,35 @@ const TDX_MRTD =
 // TD quote's ECDSA signature, DCAP chain and Intel collateral, the TD debug
 // policy, and the freshness anchor in the quote's extraData.
 
-const wasmParams = { accepted_tcb_statuses: COLLATERAL.tdxTcbStatuses };
+const wasmParams = {
+  accepted_tcb_statuses: COLLATERAL.tdxTcbStatuses,
+}
 
 test("the WASM verifier verifies the TD quote + vTPM quote of a recorded az-tdx bundle", async () => {
-  const out = await wasmVerify("az-tdx", await tdxEvidence(), wasmParams, COLLATERAL);
-  assert.equal(out.platform, "az-tdx");
-  assert.equal(out.passed, true, "TD quote signature + DCAP chain + collateral must verify");
-  assert.equal(out.report_data_match, null, "no expected anchor → freshness not enforced, null");
-  assert.equal(out.tcb_status?.tcb_status, "OutOfDate");
-  assert.equal(out.claims.launch_digest, TDX_MRTD, "MRTD surfaces as claims.launch_digest");
-});
+  const out = await wasmVerify("az-tdx", await tdxEvidence(), wasmParams, COLLATERAL)
+  assert.equal(out.platform, "az-tdx")
+  assert.equal(out.passed, true, "TD quote signature + DCAP chain + collateral must verify")
+  assert.equal(out.report_data_match, null, "no expected anchor → freshness not enforced, null")
+  assert.equal(out.tcb_status?.tcb_status, "OutOfDate")
+  assert.equal(out.claims.launch_digest, TDX_MRTD, "MRTD surfaces as claims.launch_digest")
+})
 
 test("the WASM verifier fails closed (throws) on an az-tdx freshness mismatch", async () => {
   await assert.rejects(
     wasmVerify(
       "az-tdx",
       await tdxEvidence(),
-      { ...wasmParams, report_data: Buffer.alloc(48).toString("base64") },
+      {
+        ...wasmParams,
+        report_data: Buffer.alloc(48).toString("base64"),
+      },
       COLLATERAL,
     ),
     (e: unknown) =>
       (e as { kind?: unknown }).kind === "policy_rejected" &&
       (e as { failures: string[] }).failures.includes("report_data_match"),
-  );
-});
+  )
+})
 
 // --- Policy layer routing: verifyEvidence with platform:"az-tdx" ---
 
@@ -81,17 +86,19 @@ test("verifyEvidence(platform:az-tdx) verifies and pins the MRTD", async () => {
   const res = await verifyEvidence(await tdxEvidence(), {
     platform: "az-tdx",
     measurements: [TDX_MRTD],
-  });
-  assert.equal(res.ok, true);
-  assert.equal(res.platform, "az-tdx");
-  assert.equal(res.measurement, TDX_MRTD);
-});
+  })
+  assert.equal(res.ok, true)
+  assert.equal(res.platform, "az-tdx")
+  assert.equal(res.measurement, TDX_MRTD)
+})
 
 test("verifyEvidence(platform:az-tdx) needs no generation (TDX collateral is Intel PCS/DCAP)", async () => {
-  const res = await verifyEvidence(await tdxEvidence(), { platform: "az-tdx" });
-  assert.equal(res.ok, true);
-  assert.equal(res.platform, "az-tdx");
-});
+  const res = await verifyEvidence(await tdxEvidence(), {
+    platform: "az-tdx",
+  })
+  assert.equal(res.ok, true)
+  assert.equal(res.platform, "az-tdx")
+})
 
 test("verifyEvidence(platform:az-tdx) denies an MRTD outside the allowlist", async () => {
   await assert.rejects(
@@ -100,8 +107,8 @@ test("verifyEvidence(platform:az-tdx) denies an MRTD outside the allowlist", asy
       measurements: ["00".repeat(48)],
     }),
     (e: unknown) => e instanceof C8sVerifyError && e.code === "measurement_denied",
-  );
-});
+  )
+})
 
 test("verifyEvidence(platform:az-tdx) fails closed when the freshness anchor is wrong", async () => {
   await assert.rejects(
@@ -110,17 +117,19 @@ test("verifyEvidence(platform:az-tdx) fails closed when the freshness anchor is 
       expectedReportData: new Uint8Array(48),
     }),
     (e: unknown) => e instanceof C8sVerifyError && e.code === "report_data_mismatch",
-  );
-});
+  )
+})
 
 test("verifyEvidence(platform:az-tdx) warns (does not fail) when no anchor is supplied", async () => {
-  const res = await verifyEvidence(await tdxEvidence(), { platform: "az-tdx" });
-  assert.equal(res.reportDataMatch, null);
+  const res = await verifyEvidence(await tdxEvidence(), {
+    platform: "az-tdx",
+  })
+  assert.equal(res.reportDataMatch, null)
   assert.ok(
     res.warnings.some((w) => w.includes("report_data freshness")),
     "should warn that freshness was not verified",
-  );
-});
+  )
+})
 
 // --- az-tdx is TDX for policy purposes, not a platform of its own ---
 //
@@ -132,43 +141,65 @@ test("verifyEvidence(platform:az-tdx) warns (does not fail) when no anchor is su
 // deployment on MRTD-only policy with no pin available and no warning. The
 // recorded fixture's registers are all-zero, so the tuple below is the TD's
 // real image tuple, not a placeholder.
-const AZ_TDX_ZERO = "00".repeat(48);
-const AZ_TDX_IMAGE = { mrtd: TDX_MRTD, rtmr1: AZ_TDX_ZERO, rtmr2: AZ_TDX_ZERO };
+const AZ_TDX_ZERO = "00".repeat(48)
+const AZ_TDX_IMAGE = {
+  mrtd: TDX_MRTD,
+  rtmr1: AZ_TDX_ZERO,
+  rtmr2: AZ_TDX_ZERO,
+}
 
 test("verifyAzureTdxEvidence matches Azure TDX status, image checks and missing-pin warnings", async () => {
-  const evidence = (await tdxEvidence()) as AzureTdxEvidence;
-  for (const options of [{}, { tdxImage: AZ_TDX_IMAGE, expectedRtmr3: AZ_TDX_ZERO }]) {
+  const evidence = (await tdxEvidence()) as AzureTdxEvidence
+  for (const options of [
+    {},
+    {
+      tdxImage: AZ_TDX_IMAGE,
+      expectedRtmr3: AZ_TDX_ZERO,
+    },
+  ]) {
     assert.deepEqual(
       await verifyAzureTdxEvidence(evidence, { ...COLLATERAL, ...options }),
-      await verifyEvidence(evidence, { platform: "az-tdx", ...options }),
-    );
+      await verifyEvidence(evidence, {
+        platform: "az-tdx",
+        ...options,
+      }),
+    )
   }
-  const wrongImage = { ...AZ_TDX_IMAGE, rtmr1: "ff".repeat(48) };
+  const wrongImage = {
+    ...AZ_TDX_IMAGE,
+    rtmr1: "ff".repeat(48),
+  }
   await assert.rejects(
-    verifyAzureTdxEvidence(evidence, { ...COLLATERAL, tdxImage: wrongImage }),
+    verifyAzureTdxEvidence(evidence, {
+      ...COLLATERAL,
+      tdxImage: wrongImage,
+    }),
     (e: unknown) => e instanceof C8sVerifyError && e.code === "rtmr_denied",
-  );
-});
+  )
+})
 
 test("verifyEvidence(platform:az-tdx) enforces the full image tuple", async () => {
   const res = await verifyEvidence(await tdxEvidence(), {
     platform: "az-tdx",
     tdxImage: AZ_TDX_IMAGE,
-  });
-  assert.equal(res.ok, true);
-  assert.deepEqual(res.rtmrsPinned, [`1:${AZ_TDX_ZERO}`, `2:${AZ_TDX_ZERO}`]);
-  assert.ok(!res.warnings.some((w) => w.includes("not platform-complete")));
-});
+  })
+  assert.equal(res.ok, true)
+  assert.deepEqual(res.rtmrsPinned, [`1:${AZ_TDX_ZERO}`, `2:${AZ_TDX_ZERO}`])
+  assert.ok(!res.warnings.some((w) => w.includes("not platform-complete")))
+})
 
 test("verifyEvidence(platform:az-tdx) denies a wrong RTMR[1] even though MRTD matches", async () => {
   await assert.rejects(
     verifyEvidence(await tdxEvidence(), {
       platform: "az-tdx",
-      tdxImage: { ...AZ_TDX_IMAGE, rtmr1: "ff".repeat(48) },
+      tdxImage: {
+        ...AZ_TDX_IMAGE,
+        rtmr1: "ff".repeat(48),
+      },
     }),
     (e: unknown) => e instanceof C8sVerifyError && e.code === "rtmr_denied",
-  );
-});
+  )
+})
 
 // The vTPM entry point takes no RTMR[3] argument, so the pin is enforced
 // against the verified claim. It must hold both ways round: a matching pin
@@ -178,9 +209,9 @@ test("verifyEvidence(platform:az-tdx) enforces an RTMR[3] pin from the verified 
     platform: "az-tdx",
     tdxImage: AZ_TDX_IMAGE,
     expectedRtmr3: AZ_TDX_ZERO,
-  });
-  assert.equal(res.ok, true);
-  assert.ok(res.rtmrsPinned?.includes(`3:${AZ_TDX_ZERO}`));
+  })
+  assert.equal(res.ok, true)
+  assert.ok(res.rtmrsPinned?.includes(`3:${AZ_TDX_ZERO}`))
 
   await assert.rejects(
     verifyEvidence(await tdxEvidence(), {
@@ -189,8 +220,8 @@ test("verifyEvidence(platform:az-tdx) enforces an RTMR[3] pin from the verified 
       expectedRtmr3: "ff".repeat(48),
     }),
     (e: unknown) => e instanceof C8sVerifyError && e.code === "rtmr3_denied",
-  );
-});
+  )
+})
 
 // Without the tuple the policy is incomplete on az-tdx for the same reason it
 // is on bare TDX, so the warning has to be there to be acted on.
@@ -198,37 +229,39 @@ test("verifyEvidence(platform:az-tdx) warns when the image policy is not platfor
   const res = await verifyEvidence(await tdxEvidence(), {
     platform: "az-tdx",
     measurements: [TDX_MRTD],
-  });
+  })
   assert.ok(
     res.warnings.some((w) => w.includes("not platform-complete")),
     `expected the platform-completeness warning, got: ${JSON.stringify(res.warnings)}`,
-  );
-});
+  )
+})
 
 test("verifyEvidence(platform:az-tdx) rejects tampered evidence (HW verification fails)", async () => {
-  const evidence = (await tdxEvidence()) as AzTdxEvidence;
+  const evidence = (await tdxEvidence()) as AzTdxEvidence
   // Flip a byte deep in the HCL report (base64url) — verification must break.
-  const h = evidence.hcl_report!;
-  const i = Math.floor(h.length / 2);
-  evidence.hcl_report = h.slice(0, i) + (h[i] === "A" ? "B" : "A") + h.slice(i + 1);
+  const h = evidence.hcl_report!
+  const i = Math.floor(h.length / 2)
+  evidence.hcl_report = h.slice(0, i) + (h[i] === "A" ? "B" : "A") + h.slice(i + 1)
   await assert.rejects(
-    verifyEvidence(evidence, { platform: "az-tdx" }),
+    verifyEvidence(evidence, {
+      platform: "az-tdx",
+    }),
     (e: unknown) => e instanceof C8sVerifyError && e.code === "verification_failed",
-  );
-});
+  )
+})
 
 // az-tdx has no WASM RTMR[3] argument either way; the measured list is
 // replayed against the verified claim exactly as on bare TDX.
 test("verifyEvidence(platform:az-tdx) enforces an RTMR[3] pin with a measured list", async () => {
-  const measuredPolicies = ["sha256:" + "1".repeat(64)];
+  const measuredPolicies = ["sha256:" + "1".repeat(64)]
   const res = await verifyEvidence(await tdxEvidence(), {
     platform: "az-tdx",
     tdxImage: AZ_TDX_IMAGE,
     expectedRtmr3: AZ_TDX_ZERO,
     measuredPolicies,
-  });
-  assert.equal(res.ok, true);
-  assert.equal(res.measuredPolicies, undefined);
+  })
+  assert.equal(res.ok, true)
+  assert.equal(res.measuredPolicies, undefined)
 
   await assert.rejects(
     verifyEvidence(await tdxEvidence(), {
@@ -241,15 +274,15 @@ test("verifyEvidence(platform:az-tdx) enforces an RTMR[3] pin with a measured li
       e instanceof C8sVerifyError &&
       e.code === "rtmr3_denied" &&
       e.message.includes("does not replay"),
-  );
-});
+  )
+})
 
 // The fixture's vTPM quote signs PCR[8] as all zeros. The verifier requires
 // PCR[8] = SHA256(0^32 || initDataHash), which no digest satisfies, so the
 // fixture can only exercise the denial: a digest, and the raw PCR value itself.
-const INIT_DATA_PINS = ["11".repeat(32), "00".repeat(32)];
+const INIT_DATA_PINS = ["11".repeat(32), "00".repeat(32)]
 const isInitDataDenied = (e: unknown) =>
-  e instanceof C8sVerifyError && e.code === "init_data_denied";
+  e instanceof C8sVerifyError && e.code === "init_data_denied"
 
 test("verifyEvidence(platform:az-tdx) denies an initDataHash PCR[8] does not extend to", async () => {
   for (const initDataHash of INIT_DATA_PINS) {
@@ -261,30 +294,34 @@ test("verifyEvidence(platform:az-tdx) denies an initDataHash PCR[8] does not ext
       }),
       isInitDataDenied,
       initDataHash,
-    );
+    )
   }
-});
+})
 
 test("verifyAttestation(platform:az-tdx) denies an initDataHash PCR[8] does not extend to", async () => {
-  const nonce = generateNonce();
+  const nonce = generateNonce()
   const { bundle, meshCaPem } = await buildBundle(nonce, {
     evidence: await tdxEvidence(),
     platform: "az-tdx",
-  });
-  const zero = "00".repeat(48);
+  })
+  const zero = "00".repeat(48)
   const policy = {
     ...COLLATERAL,
     platform: "az-tdx",
-    tdxImage: { mrtd: TDX_MRTD, rtmr1: zero, rtmr2: zero },
+    tdxImage: {
+      mrtd: TDX_MRTD,
+      rtmr1: zero,
+      rtmr2: zero,
+    },
     requireFreshness: false,
     meshCaPem,
-  };
-  assert.equal((await verifyAttestation(bundle, nonce, policy)).verdict, "verified");
+  }
+  assert.equal((await verifyAttestation(bundle, nonce, policy)).verdict, "verified")
   for (const initDataHash of INIT_DATA_PINS) {
     await assert.rejects(
       verifyAttestation(bundle, nonce, { ...policy, initDataHash }),
       isInitDataDenied,
       initDataHash,
-    );
+    )
   }
-});
+})

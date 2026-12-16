@@ -1,21 +1,21 @@
-import { test } from "node:test";
-import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { test } from "node:test"
+import assert from "node:assert/strict"
+import { readFile } from "node:fs/promises"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
 
-import { parseImageManifest } from "../src/manifest.js";
-import { C8sVerifyError } from "../src/errors.js";
-import { utf8ToBytes } from "../src/base64.js";
+import { parseImageManifest } from "../src/manifest.js"
+import { C8sVerifyError } from "../src/errors.js"
+import { utf8ToBytes } from "../src/base64.js"
 
 // Parser parity: the tables mirror attestation-go runtimemeasure's manifest
 // tests, so the Go and JS parsers cannot drift on what counts as an image pin.
 
-const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures");
+const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures")
 
-const mrtdHex = "1a".repeat(48);
-const rtmr1Hex = "2b".repeat(48);
-const rtmr2Hex = "3c".repeat(48);
+const mrtdHex = "1a".repeat(48)
+const rtmr1Hex = "2b".repeat(48)
+const rtmr2Hex = "3c".repeat(48)
 
 test("parseImageManifest accepts a manifest with extra unknown fields", () => {
   // Extra unknown fields are allowed: build manifests carry other data.
@@ -24,24 +24,32 @@ test("parseImageManifest accepts a manifest with extra unknown fields", () => {
     "mrtd": "${mrtdHex}",
     "rtmr1": "${rtmr1Hex}",
     "rtmr2": "${rtmr2Hex}"
-  }`);
-  assert.deepEqual(img, { mrtd: mrtdHex, rtmr1: rtmr1Hex, rtmr2: rtmr2Hex });
-});
+  }`)
+  assert.deepEqual(img, {
+    mrtd: mrtdHex,
+    rtmr1: rtmr1Hex,
+    rtmr2: rtmr2Hex,
+  })
+})
 
 // A verbatim confos build manifest (schema version 3) nests the tuple under "tdx".
 test("parseImageManifest reads a confos build manifest", async () => {
-  const img = parseImageManifest(await readFile(join(FIX, "confos-tdx-manifest.json")));
+  const img = parseImageManifest(await readFile(join(FIX, "confos-tdx-manifest.json")))
   assert.equal(
     img.mrtd,
     "9309eaae9c151e766de0f97b1d1aaeb76b8c8c366080803943fb566521c8f0cf00a142d8b7b0683ed1d42c5a27198ba1",
-  );
-  assert.equal(img.rtmr1.length, 96);
-  assert.equal(img.rtmr2.length, 96);
-});
+  )
+  assert.equal(img.rtmr1.length, 96)
+  assert.equal(img.rtmr2.length, 96)
+})
 
 test("parseImageManifest accepts the nested and the flat shape", () => {
-  const want = { mrtd: mrtdHex, rtmr1: rtmr1Hex, rtmr2: rtmr2Hex };
-  const tuple = `"mrtd":"${mrtdHex}","rtmr1":"${rtmr1Hex}","rtmr2":"${rtmr2Hex}"`;
+  const want = {
+    mrtd: mrtdHex,
+    rtmr1: rtmr1Hex,
+    rtmr2: rtmr2Hex,
+  }
+  const tuple = `"mrtd":"${mrtdHex}","rtmr1":"${rtmr1Hex}","rtmr2":"${rtmr2Hex}"`
   for (const [name, content] of [
     ["flat", `{${tuple}}`],
     ["nested", `{"version":3,"tdx":{"firmware":{},${tuple}}}`],
@@ -51,16 +59,16 @@ test("parseImageManifest accepts the nested and the flat shape", () => {
       `{"TDX":{"MRTD":"${mrtdHex}","Rtmr1":"${rtmr1Hex}","rtmr2":"${rtmr2Hex}"}}`,
     ],
   ] as const) {
-    assert.deepEqual(parseImageManifest(content), want, name);
+    assert.deepEqual(parseImageManifest(content), want, name)
   }
-});
+})
 
 test("parseImageManifest accepts Uint8Array file bytes verbatim", () => {
   const img = parseImageManifest(
     utf8ToBytes(`{"mrtd":"${mrtdHex}","rtmr1":"${rtmr1Hex}","rtmr2":"${rtmr2Hex}"}`),
-  );
-  assert.equal(img.mrtd, mrtdHex);
-});
+  )
+  assert.equal(img.mrtd, mrtdHex)
+})
 
 test("parseImageManifest rejects anything that is not a full tuple", () => {
   for (const [name, content, wantErr] of [
@@ -132,9 +140,9 @@ test("parseImageManifest rejects anything that is not a full tuple", () => {
       (e: unknown) =>
         e instanceof C8sVerifyError && e.code === "invalid_request" && e.message.includes(wantErr),
       `${name}: expected invalid_request containing ${JSON.stringify(wantErr)}`,
-    );
+    )
   }
-});
+})
 
 // One malformed field must fail the whole parse: a partial pin (say MRTD
 // without RTMR[2]) would silently verify only part of the image.
@@ -142,5 +150,5 @@ test("parseImageManifest is atomic — one bad field fails the whole tuple", () 
   assert.throws(
     () => parseImageManifest(`{"mrtd":"${mrtdHex}","rtmr1":"${rtmr1Hex}","rtmr2":"bad"}`),
     (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
-  );
-});
+  )
+})

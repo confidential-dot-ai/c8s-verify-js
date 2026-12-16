@@ -102,22 +102,29 @@ export type C8sErrorCode =
   // taImages: the chain or the Trust Authority's mesh CA evidence the router
   // publishes could not be read, does not verify, or pins no router check.
   | "published_denied"
-  | "unsupported";
+  | "unsupported"
 
 export interface C8sErrorOptions {
-  cause?: unknown;
-  details?: Record<string, unknown>;
+  cause?: unknown
+  details?: Record<string, unknown>
 }
 
 export class C8sVerifyError extends Error {
-  readonly code: C8sErrorCode;
-  readonly details: Record<string, unknown>;
+  readonly code: C8sErrorCode
+  readonly details: Record<string, unknown>
 
   constructor(code: C8sErrorCode, message: string, opts: C8sErrorOptions = {}) {
-    super(message, opts.cause !== undefined ? { cause: opts.cause } : undefined);
-    this.name = "C8sVerifyError";
-    this.code = code;
-    this.details = opts.details ?? {};
+    super(
+      message,
+      opts.cause !== undefined
+        ? {
+            cause: opts.cause,
+          }
+        : undefined,
+    )
+    this.name = "C8sVerifyError"
+    this.code = code
+    this.details = opts.details ?? {}
   }
 }
 
@@ -125,5 +132,5 @@ export class C8sVerifyError extends Error {
  * Helper to throw a typed error in one expression.
  */
 export function fail(code: C8sErrorCode, message: string, opts?: C8sErrorOptions): never {
-  throw new C8sVerifyError(code, message, opts);
+  throw new C8sVerifyError(code, message, opts)
 }

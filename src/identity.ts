@@ -1,16 +1,16 @@
-import { subtle } from "./crypto-env.js";
+import { subtle } from "./crypto-env.js"
 import {
   base64UrlToBytes,
   bytesToBase64Url,
   concatBytes,
   constantTimeEqual,
   utf8ToBytes,
-} from "./base64.js";
-import { C8sVerifyError, fail } from "./errors.js";
-import { NONCE_BYTES } from "./nonce.js";
-import { verifyECDSASignature, type Certificate } from "./x509.js";
-import { XWING_CT_BYTES, XWING_EK_BYTES } from "./xwing.js";
-import { SESSION_ID_BYTES } from "./channel.js";
+} from "./base64.js"
+import { C8sVerifyError, fail } from "./errors.js"
+import { NONCE_BYTES } from "./nonce.js"
+import { verifyECDSASignature, type Certificate } from "./x509.js"
+import { XWING_CT_BYTES, XWING_EK_BYTES } from "./xwing.js"
+import { SESSION_ID_BYTES } from "./channel.js"
 
 /**
  * Binding identifier of the `attest-pq` response bundle. Each endpoint's
@@ -19,44 +19,44 @@ import { SESSION_ID_BYTES } from "./channel.js";
  * attest-lb verifier, and the retired `c8s-verify/v1` bundle is rejected even
  * when its evidence is otherwise valid.
  */
-export const BINDING_ATTEST_PQ = "c8s/attest-pq/v1";
+export const BINDING_ATTEST_PQ = "c8s/attest-pq/v1"
 /**
  * Binding identifier of the `attest-lb` response bundle, which is also the
  * domain tag of its transcript (c8s pkg/overenc `LBTranscriptHash`).
  */
-export const BINDING_ATTEST_LB = "c8s/attest-lb/v1";
+export const BINDING_ATTEST_LB = "c8s/attest-lb/v1"
 /** SHA-256 length of the serving leaf an attest-lb transcript commits. */
-export const SERVING_LEAF_SHA256_BYTES = 32;
+export const SERVING_LEAF_SHA256_BYTES = 32
 /**
  * Identity-transcript domain tag, shared with c8s pkg/overenc. Deliberately
  * NOT the bundle binding id above: the domain tag (and the HKDF info labels
  * sharing it) predates the endpoint and its bundle version.
  */
-export const TRANSCRIPT_DOMAIN_TAG = "c8s-verify/v1";
-export const IDENTITY_PROOF_ALGORITHM = "ecdsa-sha384";
+export const TRANSCRIPT_DOMAIN_TAG = "c8s-verify/v1"
+export const IDENTITY_PROOF_ALGORITHM = "ecdsa-sha384"
 /** SHA-384 transcript hash length; also the v1 HKDF context length. */
-export const IDENTITY_TRANSCRIPT_BYTES = 48;
+export const IDENTITY_TRANSCRIPT_BYTES = 48
 /** Route digest length: SHA-256 of the route manifest the router applied. */
-export const ROUTE_DIGEST_BYTES = 32;
+export const ROUTE_DIGEST_BYTES = 32
 
-const TRANSCRIPT_DOMAIN = utf8ToBytes(TRANSCRIPT_DOMAIN_TAG);
+const TRANSCRIPT_DOMAIN = utf8ToBytes(TRANSCRIPT_DOMAIN_TAG)
 
 export interface MeshIdentityProof {
-  algorithm: string;
-  leaf_sha256: string;
-  mesh_ca_sha256: string;
-  signature: string;
+  algorithm: string
+  leaf_sha256: string
+  mesh_ca_sha256: string
+  signature: string
 }
 
 function lengthPrefixed(field: Uint8Array): Uint8Array {
-  const out = new Uint8Array(4 + field.length);
-  new DataView(out.buffer, out.byteOffset, 4).setUint32(0, field.length, false);
-  out.set(field, 4);
-  return out;
+  const out = new Uint8Array(4 + field.length)
+  new DataView(out.buffer, out.byteOffset, 4).setUint32(0, field.length, false)
+  out.set(field, 4)
+  return out
 }
 
 async function sha256(input: Uint8Array): Promise<Uint8Array> {
-  return new Uint8Array(await subtle().digest("SHA-256", input));
+  return new Uint8Array(await subtle().digest("SHA-256", input))
 }
 
 /**
@@ -76,40 +76,40 @@ export async function identityTranscriptHash(
   routeDigest: Uint8Array,
 ): Promise<Uint8Array> {
   if (frontDoorMode === "") {
-    fail("identity_binding", "identity transcript requires a front-door mode");
+    fail("identity_binding", "identity transcript requires a front-door mode")
   }
   if (xwingEk.length !== XWING_EK_BYTES) {
     fail(
       "key_binding",
       `identity transcript X-Wing key must be ${XWING_EK_BYTES} bytes, got ${xwingEk.length}`,
-    );
+    )
   }
   if (xwingCt.length !== XWING_CT_BYTES) {
     fail(
       "key_binding",
       `identity transcript X-Wing ciphertext must be ${XWING_CT_BYTES} bytes, got ${xwingCt.length}`,
-    );
+    )
   }
   if (sessionId.length !== SESSION_ID_BYTES) {
     fail(
       "key_binding",
       `identity transcript session id must be ${SESSION_ID_BYTES} bytes, got ${sessionId.length}`,
-    );
+    )
   }
   if (nonce.length !== NONCE_BYTES) {
     fail(
       "identity_binding",
       `identity-bound PQ requires a ${NONCE_BYTES}-byte nonce, got ${nonce.length}`,
-    );
+    )
   }
   if (leafDer.length === 0 || caDer.length === 0) {
-    fail("identity_binding", "identity transcript requires leaf and CA certificates");
+    fail("identity_binding", "identity transcript requires leaf and CA certificates")
   }
   if (routeDigest.length !== ROUTE_DIGEST_BYTES) {
     fail(
       "identity_binding",
       `identity transcript route digest must be ${ROUTE_DIGEST_BYTES} bytes, got ${routeDigest.length}`,
-    );
+    )
   }
 
   // Most-stable fields first so a signer can reuse the hash state across sessions.
@@ -123,8 +123,8 @@ export async function identityTranscriptHash(
     lengthPrefixed(sessionId),
     lengthPrefixed(nonce),
     lengthPrefixed(routeDigest),
-  );
-  return new Uint8Array(await subtle().digest("SHA-384", encoded));
+  )
+  return new Uint8Array(await subtle().digest("SHA-384", encoded))
 }
 
 /**
@@ -143,28 +143,28 @@ export async function lbTranscriptHash(
   routeDigest: Uint8Array,
 ): Promise<Uint8Array> {
   if (frontDoorMode === "") {
-    fail("identity_binding", "attest-lb transcript requires a front-door mode");
+    fail("identity_binding", "attest-lb transcript requires a front-door mode")
   }
   if (nonce.length !== NONCE_BYTES) {
     fail(
       "identity_binding",
       `attest-lb transcript nonce must be ${NONCE_BYTES} bytes, got ${nonce.length}`,
-    );
+    )
   }
   if (servingLeafSha256.length !== SERVING_LEAF_SHA256_BYTES) {
     fail(
       "identity_binding",
       `attest-lb serving leaf hash must be ${SERVING_LEAF_SHA256_BYTES} bytes, got ${servingLeafSha256.length}`,
-    );
+    )
   }
   if (leafDer.length === 0 || caDer.length === 0) {
-    fail("identity_binding", "attest-lb transcript requires leaf and CA certificates");
+    fail("identity_binding", "attest-lb transcript requires leaf and CA certificates")
   }
   if (routeDigest.length !== ROUTE_DIGEST_BYTES) {
     fail(
       "identity_binding",
       `attest-lb transcript route digest must be ${ROUTE_DIGEST_BYTES} bytes, got ${routeDigest.length}`,
-    );
+    )
   }
   const encoded = concatBytes(
     lengthPrefixed(utf8ToBytes(BINDING_ATTEST_LB)),
@@ -174,8 +174,8 @@ export async function lbTranscriptHash(
     lengthPrefixed(await sha256(leafDer)),
     lengthPrefixed(await sha256(caDer)),
     lengthPrefixed(routeDigest),
-  );
-  return new Uint8Array(await subtle().digest("SHA-384", encoded));
+  )
+  return new Uint8Array(await subtle().digest("SHA-384", encoded))
 }
 
 /** Reject anything that is not a SHA-384 transcript hash. */
@@ -184,15 +184,15 @@ export function assertTranscriptLength(transcriptHash: Uint8Array): void {
     fail(
       "identity_binding",
       `identity transcript hash must be ${IDENTITY_TRANSCRIPT_BYTES} bytes, got ${transcriptHash.length}`,
-    );
+    )
   }
 }
 
 function decodeProofField(value: string): Uint8Array {
   try {
-    return base64UrlToBytes(value);
+    return base64UrlToBytes(value)
   } catch (cause) {
-    fail("identity_binding", "mesh identity proof fields must be base64url", { cause });
+    fail("identity_binding", "mesh identity proof fields must be base64url", { cause })
   }
 }
 
@@ -205,11 +205,13 @@ export async function selectPinnedCA(
   proof: MeshIdentityProof,
   pinnedCADers: Uint8Array[],
 ): Promise<Uint8Array | undefined> {
-  const want = decodeProofField(proof.mesh_ca_sha256);
+  const want = decodeProofField(proof.mesh_ca_sha256)
   for (const candidate of pinnedCADers) {
-    if (constantTimeEqual(await sha256(candidate), want)) return candidate;
+    if (constantTimeEqual(await sha256(candidate), want)) {
+      return candidate
+    }
   }
-  return undefined;
+  return undefined
 }
 
 /** Verify certificate fingerprints and proof of possession for a v1 transcript. */
@@ -219,40 +221,42 @@ export async function verifyMeshIdentityProof(
   leaf: Certificate,
   ca: Certificate,
 ): Promise<void> {
-  assertTranscriptLength(transcriptHash);
+  assertTranscriptLength(transcriptHash)
   if (proof.algorithm !== IDENTITY_PROOF_ALGORITHM) {
-    fail("identity_binding", `unsupported mesh identity proof algorithm ${proof.algorithm}`);
+    fail("identity_binding", `unsupported mesh identity proof algorithm ${proof.algorithm}`)
   }
 
   if (!constantTimeEqual(decodeProofField(proof.leaf_sha256), await sha256(leaf.der))) {
-    fail("identity_binding", "mesh identity proof does not commit to the served leaf");
+    fail("identity_binding", "mesh identity proof does not commit to the served leaf")
   }
   if (!constantTimeEqual(decodeProofField(proof.mesh_ca_sha256), await sha256(ca.der))) {
-    fail("identity_binding", "mesh identity proof does not commit to the pinned mesh CA");
+    fail("identity_binding", "mesh identity proof does not commit to the pinned mesh CA")
   }
 
   // The transcript's leading version tag domain-separates this signature.
-  let ok: boolean;
+  let ok: boolean
   try {
     ok = await verifyECDSASignature(
       leaf,
       transcriptHash,
       decodeProofField(proof.signature),
       "SHA-384",
-    );
+    )
   } catch (e) {
     // ecdsaDerToRaw / curve checks throw invalid_cert; the certificate itself
     // already verified, so surface a malformed proof under the precise code.
     if (e instanceof C8sVerifyError && e.code === "invalid_cert") {
-      fail("identity_binding", "mesh identity proof signature is malformed", { cause: e });
+      fail("identity_binding", "mesh identity proof signature is malformed", {
+        cause: e,
+      })
     }
-    throw e;
+    throw e
   }
   if (!ok) {
-    fail("identity_binding", "mesh identity proof-of-possession signature is invalid");
+    fail("identity_binding", "mesh identity proof-of-possession signature is invalid")
   }
 }
 
 export async function certificateHashBase64Url(der: Uint8Array): Promise<string> {
-  return bytesToBase64Url(await sha256(der));
+  return bytesToBase64Url(await sha256(der))
 }

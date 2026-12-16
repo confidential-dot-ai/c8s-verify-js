@@ -10,7 +10,7 @@
 //   console.log(session.attestation.measurement);
 //   const res = await session.fetch("/v1/chat", { method: "POST", body: "..." });
 
-import { generateNonce } from "./nonce.js";
+import { generateNonce } from "./nonce.js"
 import {
   requireVerified,
   validateCollateralPolicy,
@@ -25,29 +25,29 @@ import {
   type LBAttestationResult,
   type SnpMinTcb,
   type VerifyPolicy,
-} from "./verify.js";
+} from "./verify.js"
 import {
   deriveChannel,
   generateXWingKeyPair,
   xwingDecapsulate,
   type XWingKeyPair,
-} from "./keyagreement.js";
-import type { Channel, WireRecord } from "./channel.js";
-import { cborEncode, cborDecode } from "./cbor.js";
-import { bytesToBase64Url, bytesToUtf8, utf8ToBytes } from "./base64.js";
-import { C8sVerifyError, fail } from "./errors.js";
-import type { TdxImage } from "./manifest.js";
-import type { RtmrPins } from "./pins.js";
-import type { BindingPin, Rtmr3Binding } from "./binding.js";
-import { validateCollateral, type TdxCollateral } from "./collateral.js";
-import { validateTdxTcbPolicy, type TdxTcbStatus } from "./tdx-tcb.js";
+} from "./keyagreement.js"
+import type { Channel, WireRecord } from "./channel.js"
+import { cborEncode, cborDecode } from "./cbor.js"
+import { bytesToBase64Url, bytesToUtf8, utf8ToBytes } from "./base64.js"
+import { C8sVerifyError, fail } from "./errors.js"
+import type { TdxImage } from "./manifest.js"
+import type { RtmrPins } from "./pins.js"
+import type { BindingPin, Rtmr3Binding } from "./binding.js"
+import { validateCollateral, type TdxCollateral } from "./collateral.js"
+import { validateTdxTcbPolicy, type TdxTcbStatus } from "./tdx-tcb.js"
 import {
   parseImages,
   publishedPolicy,
   type CollateralPolicy,
   type ImagePin,
   type PublishedCache,
-} from "./published.js";
+} from "./published.js"
 import {
   MAX_ROUTE_PUBLICATION_BYTES,
   checkRouteFloor,
@@ -57,13 +57,13 @@ import {
   verifySignedRoutes,
   type PublishedRoutes,
   type RouteFloor,
-} from "./routes.js";
+} from "./routes.js"
 
-export { C8sVerifyError } from "./errors.js";
-export type { C8sErrorCode } from "./errors.js";
-export { BINDING_ATTEST_LB, BINDING_ATTEST_PQ, TRANSCRIPT_DOMAIN_TAG } from "./identity.js";
-export type { MeshIdentityProof } from "./identity.js";
-export { requireVerified, verifyAttestation, verifyAttestLB, verifyEvidence } from "./verify.js";
+export { C8sVerifyError } from "./errors.js"
+export type { C8sErrorCode } from "./errors.js"
+export { BINDING_ATTEST_LB, BINDING_ATTEST_PQ, TRANSCRIPT_DOMAIN_TAG } from "./identity.js"
+export type { MeshIdentityProof } from "./identity.js"
+export { requireVerified, verifyAttestation, verifyAttestLB, verifyEvidence } from "./verify.js"
 export {
   verifySnpEvidence,
   verifyAzureSnpEvidence,
@@ -74,7 +74,7 @@ export {
   type VerifySnpEvidenceOptions,
   type VerifyAzureSnpEvidenceOptions,
   type VerifyTdxEvidenceOptions,
-} from "./evidence.js";
+} from "./evidence.js"
 export type {
   VerifyPolicy,
   AttestationBundle,
@@ -87,8 +87,8 @@ export type {
   WorkloadInfo,
   SnpMinTcb,
   Verdict,
-} from "./verify.js";
-export { operatorSeed } from "./pins.js";
+} from "./verify.js"
+export { operatorSeed } from "./pins.js"
 export {
   canonicalDigest,
   hostData,
@@ -96,9 +96,9 @@ export {
   parseJournal,
   rtmr3Expected,
   MAX_EXTENDS,
-} from "./binding.js";
-export type { BindingPin, Rtmr3Binding } from "./binding.js";
-export type { RtmrPins } from "./pins.js";
+} from "./binding.js"
+export type { BindingPin, Rtmr3Binding } from "./binding.js"
+export type { RtmrPins } from "./pins.js"
 // The matched-workload stamp: parse the mesh leaf's .1.5 extension and the
 // allowlist document it pins. verifyAttestation applies these automatically
 // when the policy pins workloadName/allowlist; they are exported for callers
@@ -109,38 +109,38 @@ export {
   parseAllowlist,
   resolveWorkload,
   allowlistDigestHex,
-} from "./workload.js";
-export type { MatchedWorkload, AllowlistDocument, AllowlistWorkload } from "./workload.js";
+} from "./workload.js"
+export type { MatchedWorkload, AllowlistDocument, AllowlistWorkload } from "./workload.js"
 // The TDX image pin: parse a published build-artifact manifest into the
 // mrtd+rtmr1+rtmr2 tuple `tdxImage` enforces.
-export { parseImageManifest } from "./manifest.js";
-export type { TdxImage } from "./manifest.js";
-export type { TdxCollateral } from "./collateral.js";
-export type { CollateralPolicy } from "./published.js";
-export type { TdxTcbResult, TdxTcbStatus } from "./tdx-tcb.js";
+export { parseImageManifest } from "./manifest.js"
+export type { TdxImage } from "./manifest.js"
+export type { TdxCollateral } from "./collateral.js"
+export type { CollateralPolicy } from "./published.js"
+export type { TdxTcbResult, TdxTcbStatus } from "./tdx-tcb.js"
 // Signed route manifests: verify a /.well-known/c8s/routes body yourself.
-export { verifyPublishedRoutes } from "./routes.js";
-export type { PublishedRoutes, RouteFloor } from "./routes.js";
-export { decodePEM, decodeOnePEM, encodePEM } from "./pem.js";
-export { generateNonce } from "./nonce.js";
-export { initVerifier, collateralNeeded, evaluateEnvelope, verifyEnvelope } from "./wasm-loader.js";
-export type { Evidence, SnpEvidence, AzSnpEvidence, AzTdxEvidence, TdxEvidence } from "./hcl.js";
+export { verifyPublishedRoutes } from "./routes.js"
+export type { PublishedRoutes, RouteFloor } from "./routes.js"
+export { decodePEM, decodeOnePEM, encodePEM } from "./pem.js"
+export { generateNonce } from "./nonce.js"
+export { initVerifier, collateralNeeded, evaluateEnvelope, verifyEnvelope } from "./wasm-loader.js"
+export type { Evidence, SnpEvidence, AzSnpEvidence, AzTdxEvidence, TdxEvidence } from "./hcl.js"
 
-const WELL_KNOWN = "/.well-known/c8s";
+const WELL_KNOWN = "/.well-known/c8s"
 
 export interface C8sClientOptions {
-  baseUrl: string;
+  baseUrl: string
   /** Accepted launch digests (hex SHA-384). Required unless `tdxImage` is set; mutually exclusive with it. */
-  measurements?: string[];
-  platform?: string;
+  measurements?: string[]
+  platform?: string
   /**
    * SEV-SNP processor generation ("milan" | "genoa" | "turin"), pinned out of
    * band; `platform: "snp"` only. Optional: the verifier picks the VEK chain
    * from the report. See `VerifyPolicy.generation`.
    */
-  generation?: string;
+  generation?: string
   /** See `VerifyPolicy.requireFreshness`; false requires `meshCaPem` or `taImages`. */
-  requireFreshness?: boolean;
+  requireFreshness?: boolean
   /**
    * Mesh CA pinned out of band — the specific-cluster anchor. At least one of
    * `meshCaPem` and `allowlist` is required; both together is fine.
@@ -150,7 +150,7 @@ export interface C8sClientOptions {
    * occasionally what you want during a CA rotation, and a footgun the rest
    * of the time, so prefer a single block.
    */
-  meshCaPem?: string;
+  meshCaPem?: string
   /**
    * Exact canonical allowlist bytes, pinned out of band — the
    * deployment-class anchor. A string is UTF-8-encoded verbatim, never
@@ -160,16 +160,16 @@ export interface C8sClientOptions {
    * commitment instead of pinned (`attestation.trustClass` reports which
    * verdict you got).
    */
-  allowlist?: Uint8Array | string;
+  allowlist?: Uint8Array | string
   /**
    * Expected matched-workload name on the mesh leaf. Optional; enforced
    * against the CA-vouched stamp after the chain check, which either anchor
    * provides.
    */
-  workloadName?: string;
-  at?: Date;
-  fetch?: typeof fetch;
-  wellKnownPrefix?: string;
+  workloadName?: string
+  at?: Date
+  fetch?: typeof fetch
+  wellKnownPrefix?: string
   /**
    * Expected TDX RTMR[3] (96 hex chars), pinned out of band. Optional but
    * strongly recommended: `measurements` proves the node runs the audited
@@ -181,35 +181,35 @@ export interface C8sClientOptions {
    * accepted when its reported list replays from it and `pinPolicies` (or
    * `allowPartial`) covers the history. Requires a TDX platform.
    */
-  expectedRtmr3?: string;
+  expectedRtmr3?: string
   /**
    * The operator public key PEM, verbatim; pins RTMR[3] to its seed as
    * `c8s verify --operator-pkey` does. Excludes `expectedRtmr3`; requires
    * `tdxImage`. See `VerifyPolicy.operatorPublicKeyPem`.
    */
-  operatorPublicKeyPem?: string;
+  operatorPublicKeyPem?: string
   /** TDX registers pinned by index (1, 2, 3). See `VerifyPolicy.rtmrs`. */
-  rtmrs?: RtmrPins;
+  rtmrs?: RtmrPins
   /** RTMR[3] as runtimemeasure binds it; requires `tdxImage`. See `VerifyPolicy.rtmr3Binding`. */
-  rtmr3Binding?: Rtmr3Binding;
+  rtmr3Binding?: Rtmr3Binding
   /** HOSTDATA as runtimemeasure binds it; `platform: "snp"` only. See `VerifyPolicy.hostDataBinding`. */
-  hostDataBinding?: BindingPin;
+  hostDataBinding?: BindingPin
   /**
    * The allowlists the node may have enforced, as `sha256:<hex>` digests or
    * the documents themselves. Requires an RTMR[3] pin. See
    * `VerifyPolicy.pinPolicies`.
    */
-  pinPolicies?: (string | Uint8Array)[];
+  pinPolicies?: (string | Uint8Array)[]
   /**
    * Connect on a `"partial"` verdict, such as a node whose RTMR[3] replays a
    * policy history no `pinPolicies` judged; read `attestation.notProven`.
    * Without it, `connect` fails with `policy_history_unproven`.
    */
-  allowPartial?: boolean;
+  allowPartial?: boolean
   /** Expected init-data digest (SHA-256 hex). See `VerifyPolicy.initDataHash`. */
-  initDataHash?: string;
+  initDataHash?: string
   /** Expected pod sandbox ID on the mesh leaf; requires `meshCaPem`. See `VerifyPolicy.sandboxId`. */
-  sandboxId?: string;
+  sandboxId?: string
   /**
    * The complete TDX guest-image pin: the mrtd+rtmr1+rtmr2 tuple published
    * with the image build (feed the manifest file to `parseImageManifest`).
@@ -219,38 +219,38 @@ export interface C8sClientOptions {
    * verdict (no `meshCaPem`); strongly recommended otherwise. Requires a TDX
    * platform.
    */
-  tdxImage?: TdxImage;
+  tdxImage?: TdxImage
   /**
    * Minimum SEV-SNP TCB floor, pinned from AMD security bulletins. A genuine,
    * correctly-measured guest on platform firmware below the floor is
    * rejected (`tcb_denied`). SNP platforms only. See `VerifyPolicy.minTcb`.
    */
-  minTcb?: SnpMinTcb;
+  minTcb?: SnpMinTcb
   /**
    * DER AMD KDS CRL for the deployment's processor generation, fetched or
    * stapled by the caller. Required on SNP platforms: every verdict checks
    * the VEK's chain against it. See `VerifyPolicy.snpCrl`.
    */
-  snpCrl?: Uint8Array;
+  snpCrl?: Uint8Array
   /** DER AMD KDS VLEK CRL, for a VLEK-signed report. See `VerifyPolicy.snpVlekCrl`. */
-  snpVlekCrl?: Uint8Array;
+  snpVlekCrl?: Uint8Array
   /**
    * Intel PCS collateral for the TDX quote, fetched by the caller. Required
    * on TDX platforms: every verdict checks PCK revocation and the TCB status
    * (`attestation.tdxTcb`). See `VerifyPolicy.tdxCollateral`.
    */
-  tdxCollateral?: TdxCollateral;
+  tdxCollateral?: TdxCollateral
   /**
    * TDX TCB statuses to accept, default `["UpToDate"]`. See
    * `VerifyPolicy.tdxTcbStatuses`.
    */
-  tdxTcbStatuses?: TdxTcbStatus[];
+  tdxTcbStatuses?: TdxTcbStatus[]
   /**
    * Accepted route digests (64 lowercase hex each, as `c8s routes digest`
    * prints them). Optional; any one must match the digest the evidence
    * binds. See `VerifyPolicy.routeDigests`. Excludes `routeOperatorKeys`.
    */
-  routeDigests?: string[];
+  routeDigests?: string[]
   /**
    * Operator public keys (PEM PUBLIC KEY blocks, ECDSA P-256, P-384 or
    * P-521) the route manifest must be signed under. Optional. Before each
@@ -261,7 +261,7 @@ export interface C8sClientOptions {
    * path for a browser. Excludes `routeDigests`. A malformed key fails construction; a
    * point WebCrypto refuses fails every `connect`, before the handshake.
    */
-  routeOperatorKeys?: string;
+  routeOperatorKeys?: string
   /**
    * The revision and digest of the manifest last accepted, to refuse a
    * rollback: an older revision, or this revision with another digest.
@@ -269,7 +269,7 @@ export interface C8sClientOptions {
    * accepts newer revisions, and retries a connection below it once, in case
    * a replica lags; read `routeFloor` to persist it.
    */
-  routeFloor?: RouteFloor;
+  routeFloor?: RouteFloor
   /**
    * The Trust Authority images you accept, as a TDX measurements document
    * (`c8s verify --ta-images`). Each `connect` then derives the other pins
@@ -281,19 +281,19 @@ export interface C8sClientOptions {
    * allowlist and route digest, and its allowlists and the Trust Authority's
    * seed as the node's accepted policy history. Excludes the pins it derives.
    */
-  taImages?: string | Uint8Array;
+  taImages?: string | Uint8Array
   /**
    * Your operator's public keys (PEM), required with `taImages`: the chain's
    * genesis must be signed by one of them. A genuine Trust Authority image runs
    * for anyone; only your operator's signature makes the chain your cluster's.
    */
-  operatorKeys?: string;
+  operatorKeys?: string
   /**
    * The Trust Authority quote's `tdxCollateral` and `tdxTcbStatuses`, when
    * they differ from the router's, such as on a platform with another FMSPC.
    * A field left unset is the router's. Requires `taImages`.
    */
-  taCollateral?: CollateralPolicy;
+  taCollateral?: CollateralPolicy
 }
 
 /** The options taImages derives, refused beside it. */
@@ -309,167 +309,171 @@ const DERIVED = [
   "pinPolicies",
   "routeDigests",
   "routeOperatorKeys",
-] as const;
+] as const
 
-type PublishedTrust = "taImages" | "operatorKeys" | "taCollateral";
-type ManualPins = (typeof DERIVED)[number] | "routeFloor";
+type PublishedTrust = "taImages" | "operatorKeys" | "taCollateral"
+type ManualPins = (typeof DERIVED)[number] | "routeFloor"
 
 export type PinnedClientOptions = C8sClientOptions &
   Partial<Record<PublishedTrust, never>> &
-  ({ meshCaPem: string } | { allowlist: string | Uint8Array });
+  ({ meshCaPem: string } | { allowlist: string | Uint8Array })
 
 export type PublishedClientOptions = C8sClientOptions &
   Partial<Record<ManualPins, never>> &
-  Required<Pick<C8sClientOptions, "taImages" | "operatorKeys">>;
+  Required<Pick<C8sClientOptions, "taImages" | "operatorKeys">>
 
 export function createPinnedClient(options: PinnedClientOptions): C8sClient {
   if (options?.taImages !== undefined) {
-    fail("invalid_request", "createPinnedClient cannot accept taImages");
+    fail("invalid_request", "createPinnedClient cannot accept taImages")
   }
-  return new C8sClient(options);
+  return new C8sClient(options)
 }
 
 export function createPublishedClient(options: PublishedClientOptions): C8sClient {
   if (options?.taImages === undefined) {
-    fail("invalid_request", "createPublishedClient requires taImages");
+    fail("invalid_request", "createPublishedClient requires taImages")
   }
-  return new C8sClient(options);
+  return new C8sClient(options)
 }
 
 export interface RequestInit {
-  method?: string;
+  method?: string
   /**
    * Request headers: a plain record, or ordered [name, value] pairs when a
    * field repeats (Cookie). Duplicate pairs reach the backend intact. Without
    * a `Host` field, `Host` is the base URL's host; more than one is refused.
    * Names and values must be strings.
    */
-  headers?: Record<string, string> | [string, string][];
-  body?: string | Uint8Array;
+  headers?: Record<string, string> | [string, string][]
+  body?: string | Uint8Array
 }
 
 export interface TunnelResponse {
-  status: number;
+  status: number
   /** First value of each field. Use headersList for repeated fields. */
-  headers: Record<string, string>;
+  headers: Record<string, string>
   /** Every header field in response order as [name, value] pairs. */
-  headersList: [string, string][];
-  bytes: Uint8Array;
-  text: () => string;
+  headersList: [string, string][]
+  bytes: Uint8Array
+  text: () => string
 }
 
 /** Response envelope decoded from a sealed tunnel record. */
 interface ResponseEnvelope {
-  status: number;
-  headers?: [string, string][];
-  body?: Uint8Array;
+  status: number
+  headers?: [string, string][]
+  body?: Uint8Array
 }
 
 interface SessionOptions {
-  baseUrl: string;
-  prefix: string;
-  fetch: typeof fetch;
-  channel: Channel;
-  sessionId: string;
-  attestation: AttestationResult;
+  baseUrl: string
+  prefix: string
+  fetch: typeof fetch
+  channel: Channel
+  sessionId: string
+  attestation: AttestationResult
   /** The operator-signed manifest the evidence binds; requests it does not route are refused. */
-  routes?: PublishedRoutes;
+  routes?: PublishedRoutes
 }
 
 export class C8sClient {
-  readonly baseUrl: string;
-  readonly prefix: string;
-  readonly fetch: typeof fetch;
+  readonly baseUrl: string
+  readonly prefix: string
+  readonly fetch: typeof fetch
   /** Verification policy applied to every connection. */
-  readonly policy: VerifyPolicy;
-  private readonly routeKeys?: Promise<CryptoKey[]>;
-  private readonly allowPartial: boolean;
-  private readonly taImages?: ImagePin[];
-  private readonly published: PublishedCache = {};
-  private readonly operatorKeys: string = "";
-  private readonly taCollateral?: CollateralPolicy;
-  private floor?: RouteFloor;
+  readonly policy: VerifyPolicy
+  private readonly routeKeys?: Promise<CryptoKey[]>
+  private readonly allowPartial: boolean
+  private readonly taImages?: ImagePin[]
+  private readonly published: PublishedCache = {}
+  private readonly operatorKeys: string = ""
+  private readonly taCollateral?: CollateralPolicy
+  private floor?: RouteFloor
 
   constructor(opts: C8sClientOptions) {
     if (!opts?.baseUrl) {
-      throw new C8sVerifyError("invalid_request", "baseUrl is required");
+      throw new C8sVerifyError("invalid_request", "baseUrl is required")
     }
     if (opts.taImages !== undefined) {
-      const given = DERIVED.filter((name) => opts[name] !== undefined);
+      const given = DERIVED.filter((name) => opts[name] !== undefined)
       if (given.length > 0) {
         fail(
           "invalid_request",
           `${given.join(", ")} cannot be combined with taImages, which derives them from the cluster`,
-        );
+        )
       }
-      this.taImages = parseImages(opts.taImages, "taImages");
+      this.taImages = parseImages(opts.taImages, "taImages")
       if (opts.operatorKeys === undefined) {
         fail(
           "invalid_request",
           "taImages requires operatorKeys: any genuine Trust Authority can hold a chain, and only your operator's signature on its genesis makes it your cluster's",
-        );
+        )
       }
-      parseRouteOperatorKeys(opts.operatorKeys);
-      this.operatorKeys = opts.operatorKeys;
+      parseRouteOperatorKeys(opts.operatorKeys)
+      this.operatorKeys = opts.operatorKeys
     } else if (opts.operatorKeys !== undefined) {
-      fail("invalid_request", "operatorKeys requires taImages");
+      fail("invalid_request", "operatorKeys requires taImages")
     }
     if (opts.taCollateral !== undefined) {
-      if (this.taImages === undefined) fail("invalid_request", "taCollateral requires taImages");
-      if (opts.taCollateral === null || typeof opts.taCollateral !== "object") {
-        fail("invalid_request", "taCollateral must be an object");
+      if (this.taImages === undefined) {
+        fail("invalid_request", "taCollateral requires taImages")
       }
-      const { tdxCollateral, tdxTcbStatuses } = opts.taCollateral;
-      validateCollateral(false, true, "tdx", { tdxCollateral });
-      validateTdxTcbPolicy(true, "tdx", tdxTcbStatuses);
+      if (opts.taCollateral === null || typeof opts.taCollateral !== "object") {
+        fail("invalid_request", "taCollateral must be an object")
+      }
+      const { tdxCollateral, tdxTcbStatuses } = opts.taCollateral
+      validateCollateral(false, true, "tdx", { tdxCollateral })
+      validateTdxTcbPolicy(true, "tdx", tdxTcbStatuses)
       this.taCollateral = {
         tdxCollateral: tdxCollateral ?? opts.tdxCollateral,
         tdxTcbStatuses: tdxTcbStatuses ?? opts.tdxTcbStatuses,
-      };
+      }
     }
     // At least one anchor: a pinned mesh CA (specific-cluster), pinned
     // canonical allowlist bytes enforced against the workload stamp
     // (deployment-class), or both. verifyAttestation re-validates the shapes;
     // refusing an anchorless client here means the misconfiguration surfaces
     // at construction, not at the first connection.
-    const hasPem = typeof opts.meshCaPem === "string" && opts.meshCaPem.trim() !== "";
-    const hasAllowlist = opts.allowlist !== undefined && opts.allowlist.length > 0;
+    const hasPem = typeof opts.meshCaPem === "string" && opts.meshCaPem.trim() !== ""
+    const hasAllowlist = opts.allowlist !== undefined && opts.allowlist.length > 0
     if (!hasPem && !hasAllowlist && this.taImages === undefined) {
       throw new C8sVerifyError(
         "invalid_request",
         "verification requires an anchor: pass meshCaPem to pin the mesh CA out of band " +
           "(specific-cluster), or allowlist with the exact canonical allowlist bytes to enforce " +
           "against the mesh leaf's matched-workload stamp (deployment-class), or both",
-      );
+      )
     }
-    validateRouteDigests(opts.routeDigests);
+    validateRouteDigests(opts.routeDigests)
     if (opts.routeDigests !== undefined && opts.routeOperatorKeys !== undefined) {
       throw new C8sVerifyError(
         "invalid_request",
         "pass one of routeDigests and routeOperatorKeys: each is a complete route digest check",
-      );
+      )
     }
     if (opts.routeFloor !== undefined && opts.routeOperatorKeys === undefined) {
-      throw new C8sVerifyError("invalid_request", "routeFloor requires routeOperatorKeys");
+      throw new C8sVerifyError("invalid_request", "routeFloor requires routeOperatorKeys")
     }
-    validateRouteFloor(opts.routeFloor);
+    validateRouteFloor(opts.routeFloor)
     if (opts.routeOperatorKeys !== undefined) {
-      this.routeKeys = importRouteOperatorKeys(parseRouteOperatorKeys(opts.routeOperatorKeys));
+      this.routeKeys = importRouteOperatorKeys(parseRouteOperatorKeys(opts.routeOperatorKeys))
       // connect awaits it; until then, keep a rejection from going unhandled.
-      this.routeKeys.catch(() => undefined);
-      this.floor = opts.routeFloor && { ...opts.routeFloor };
+      this.routeKeys.catch(() => undefined)
+      this.floor = opts.routeFloor && { ...opts.routeFloor }
     }
-    let baseUrl = opts.baseUrl;
-    while (baseUrl.endsWith("/")) baseUrl = baseUrl.slice(0, -1);
-    this.baseUrl = baseUrl;
-    originHost(this.baseUrl);
-    this.prefix = opts.wellKnownPrefix ?? WELL_KNOWN;
-    this.allowPartial = opts.allowPartial === true;
-    const f = opts.fetch ?? globalThis.fetch?.bind(globalThis);
+    let baseUrl = opts.baseUrl
+    while (baseUrl.endsWith("/")) {
+      baseUrl = baseUrl.slice(0, -1)
+    }
+    this.baseUrl = baseUrl
+    originHost(this.baseUrl)
+    this.prefix = opts.wellKnownPrefix ?? WELL_KNOWN
+    this.allowPartial = opts.allowPartial === true
+    const f = opts.fetch ?? globalThis.fetch?.bind(globalThis)
     if (!f) {
-      throw new C8sVerifyError("invalid_request", "no fetch implementation available");
+      throw new C8sVerifyError("invalid_request", "no fetch implementation available")
     }
-    this.fetch = f;
+    this.fetch = f
     this.policy = {
       measurements: opts.measurements,
       platform: opts.platform,
@@ -494,20 +498,22 @@ export class C8sClient {
       tdxCollateral: opts.tdxCollateral,
       tdxTcbStatuses: opts.tdxTcbStatuses,
       routeDigests: opts.routeDigests,
-    };
-    const platform = this.policy.platform ?? (this.taImages === undefined ? "snp" : "tdx");
-    validatePlatform(platform);
-    if (this.taImages === undefined) validatePins(this.policy);
-    validateCollateralPolicy(platform, this.policy);
+    }
+    const platform = this.policy.platform ?? (this.taImages === undefined ? "snp" : "tdx")
+    validatePlatform(platform)
+    if (this.taImages === undefined) {
+      validatePins(this.policy)
+    }
+    validateCollateralPolicy(platform, this.policy)
   }
 
   private _url(path: string): string {
-    return `${this.baseUrl}${path}`;
+    return `${this.baseUrl}${path}`
   }
 
   /** The rollback floor: the newest manifest accepted under `routeOperatorKeys`. */
   get routeFloor(): RouteFloor | undefined {
-    return this.floor && { ...this.floor };
+    return this.floor && { ...this.floor }
   }
 
   /**
@@ -519,18 +525,25 @@ export class C8sClient {
     keys: CryptoKey[],
     digest: string,
   ): Promise<PublishedRoutes> {
-    const first = await published;
-    if (first.routeDigest === digest) return first;
+    const first = await published
+    if (first.routeDigest === digest) {
+      return first
+    }
     // The publication may have come from a replica on another revision.
-    const fresh = await this.publishedRoutes(keys);
+    const fresh = await this.publishedRoutes(keys)
     if (fresh.routeDigest !== digest) {
       fail(
         "route_denied",
         `the evidence binds route digest ${digest}, the published manifest has ${fresh.routeDigest}`,
-        { details: { expected: [fresh.routeDigest], got: digest } },
-      );
+        {
+          details: {
+            expected: [fresh.routeDigest],
+            got: digest,
+          },
+        },
+      )
     }
-    return fresh;
+    return fresh
   }
 
   /**
@@ -538,28 +551,38 @@ export class C8sClient {
    * any floor another connect raised while this one awaited.
    */
   private raiseRouteFloor(routes: PublishedRoutes): void {
-    checkRouteFloor(routes, this.floor);
+    checkRouteFloor(routes, this.floor)
     if (this.floor === undefined || routes.revision > this.floor.revision) {
-      this.floor = { revision: routes.revision, digest: routes.routeDigest };
+      this.floor = {
+        revision: routes.revision,
+        digest: routes.routeDigest,
+      }
     }
   }
 
   /** Fetch the route publication and verify it under the keys. */
   private async publishedRoutes(keys: CryptoKey[]): Promise<PublishedRoutes> {
-    const url = `${this._url(this.prefix)}/routes`;
-    let res: Response;
-    let body: Uint8Array | undefined;
+    const url = `${this._url(this.prefix)}/routes`
+    let res: Response
+    let body: Uint8Array | undefined
     try {
       // The operator signature authenticates the body, so no transport trust
       // is needed; a cached copy would only hide newer revisions.
-      res = await this.fetch(url, { headers: { accept: "application/json" }, cache: "no-store" });
-      body = res.status === 200 ? await readCapped(res, MAX_ROUTE_PUBLICATION_BYTES) : undefined;
+      res = await this.fetch(url, {
+        headers: {
+          accept: "application/json",
+        },
+        cache: "no-store",
+      })
+      body = res.status === 200 ? await readCapped(res, MAX_ROUTE_PUBLICATION_BYTES) : undefined
     } catch (e) {
-      fail("route_manifest_unavailable", `GET ${url} failed`, { cause: e });
+      fail("route_manifest_unavailable", `GET ${url} failed`, {
+        cause: e,
+      })
     }
     if (res.status !== 200) {
       try {
-        await res.body?.cancel();
+        await res.body?.cancel()
       } catch {
         // Releasing the connection is best effort; the status is the error.
       }
@@ -568,21 +591,27 @@ export class C8sClient {
       fail(
         "route_manifest_unavailable",
         `GET ${url} returned 404: the router publishes no route manifest (publication off, or none applied yet)`,
-        { details: { status: 404 } },
-      );
+        {
+          details: {
+            status: 404,
+          },
+        },
+      )
     }
     if (res.status !== 200) {
       fail("route_manifest_unavailable", `GET ${url} returned HTTP ${res.status}`, {
-        details: { status: res.status },
-      });
+        details: {
+          status: res.status,
+        },
+      })
     }
     if (body === undefined) {
       fail(
         "route_manifest_invalid",
         `GET ${url} returned more than ${MAX_ROUTE_PUBLICATION_BYTES} bytes`,
-      );
+      )
     }
-    return verifySignedRoutes(body, keys);
+    return verifySignedRoutes(body, keys)
   }
 
   /**
@@ -594,16 +623,19 @@ export class C8sClient {
   async fetchAttestation(nonce: Uint8Array, keyPair: XWingKeyPair): Promise<AttestationBundle> {
     const res = await this.fetch(`${this._url(this.prefix)}/attest-pq`, {
       method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json" },
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json",
+      },
       body: JSON.stringify({
         nonce: bytesToBase64Url(nonce),
         xwing_ek: bytesToBase64Url(keyPair.ek),
       }),
-    });
+    })
     if (!res.ok) {
-      fail("verification_failed", `attestation endpoint returned HTTP ${res.status}`);
+      fail("verification_failed", `attestation endpoint returned HTTP ${res.status}`)
     }
-    return (await res.json()) as AttestationBundle;
+    return (await res.json()) as AttestationBundle
   }
 
   /**
@@ -612,19 +644,19 @@ export class C8sClient {
    * derive the over-encrypted channel. The session is live on return.
    */
   async connect(): Promise<Session> {
-    const keyPair = await generateXWingKeyPair();
+    const keyPair = await generateXWingKeyPair()
     const { attestation, routes, bundle } = await this.attest(
       (nonce) => this.fetchAttestation(nonce, keyPair),
       (bundle, nonce, policy) =>
         verifyAttestationWith(verifiersOf(this), bundle, nonce, policy, keyPair.ek),
-    );
-    const sharedSecret = await xwingDecapsulate(keyPair, attestation.keyExchange.xwingCt);
+    )
+    const sharedSecret = await xwingDecapsulate(keyPair, attestation.keyExchange.xwingCt)
     const channel = await deriveChannel(
       "client",
       sharedSecret,
       attestation.keyAgreementContext,
       attestation.keyExchange.sessionId,
-    );
+    )
 
     return new Session({
       baseUrl: this.baseUrl,
@@ -634,7 +666,7 @@ export class C8sClient {
       sessionId: bundle.session_id!,
       attestation,
       routes,
-    });
+    })
   }
 
   /**
@@ -657,20 +689,25 @@ export class C8sClient {
           observedServingLeafSha256,
           live: true,
         }),
-    );
-    return attestation;
+    )
+    return attestation
   }
 
   /** GET the attest-lb challenge for `nonce` and return the bundle. */
   async fetchAttestLB(nonce: Uint8Array): Promise<AttestationBundle> {
     const res = await this.fetch(
       `${this._url(this.prefix)}/attest-lb?nonce=${bytesToBase64Url(nonce)}`,
-      { headers: { accept: "application/json" }, cache: "no-store" },
-    );
+      {
+        headers: {
+          accept: "application/json",
+        },
+        cache: "no-store",
+      },
+    )
     if (!res.ok) {
-      fail("verification_failed", `attestation endpoint returned HTTP ${res.status}`);
+      fail("verification_failed", `attestation endpoint returned HTTP ${res.status}`)
     }
-    return (await res.json()) as AttestationBundle;
+    return (await res.json()) as AttestationBundle
   }
 
   /**
@@ -683,10 +720,12 @@ export class C8sClient {
     verify: (bundle: AttestationBundle, nonce: Uint8Array, policy: VerifyPolicy) => Promise<R>,
   ): Promise<{ attestation: R; routes?: PublishedRoutes; bundle: AttestationBundle }> {
     try {
-      return await this.attestOnce(fetchBundle, verify);
+      return await this.attestOnce(fetchBundle, verify)
     } catch (e) {
-      if (!(e instanceof C8sVerifyError) || e.details.reason !== "below_floor") throw e;
-      return this.attestOnce(fetchBundle, verify);
+      if (!(e instanceof C8sVerifyError) || e.details.reason !== "below_floor") {
+        throw e
+      }
+      return this.attestOnce(fetchBundle, verify)
     }
   }
 
@@ -696,15 +735,15 @@ export class C8sClient {
     fetchBundle: (nonce: Uint8Array) => Promise<AttestationBundle>,
     verify: (bundle: AttestationBundle, nonce: Uint8Array, policy: VerifyPolicy) => Promise<R>,
   ): Promise<{ attestation: R; routes?: PublishedRoutes; bundle: AttestationBundle }> {
-    const routeKeys = await this.routeKeys;
+    const routeKeys = await this.routeKeys
     // Requested before the handshake, as c8s verify does: a manifest the
     // router applies between this request and admission shows up as a
     // mismatch the re-fetch resolves.
-    const published = routeKeys && this.publishedRoutes(routeKeys);
+    const published = routeKeys && this.publishedRoutes(routeKeys)
     // Awaited after the transcript verifies; a failed handshake must not
     // leave its rejection unhandled.
-    void published?.catch(() => undefined);
-    const taImages = this.taImages;
+    void published?.catch(() => undefined)
+    const taImages = this.taImages
     const derivePolicy = async (): Promise<VerifyPolicy> =>
       taImages === undefined
         ? this.policy
@@ -720,33 +759,35 @@ export class C8sClient {
               this.taCollateral ?? this.policy,
               this.published,
             )),
-          };
-    const policy = await derivePolicy();
-    const nonce = generateNonce();
-    const bundle = await fetchBundle(nonce);
-    let attestation: R;
+          }
+    const policy = await derivePolicy()
+    const nonce = generateNonce()
+    const bundle = await fetchBundle(nonce)
+    let attestation: R
     try {
-      attestation = await verify(bundle, nonce, policy);
+      attestation = await verify(bundle, nonce, policy)
     } catch (e) {
       // The router may have applied a routes entry after the chain was read:
       // read the new entries and check the same evidence once more.
       if (taImages === undefined || !(e instanceof C8sVerifyError) || e.code !== "route_denied") {
-        throw e;
+        throw e
       }
-      attestation = await verify(bundle, nonce, await derivePolicy());
+      attestation = await verify(bundle, nonce, await derivePolicy())
     }
-    if (!this.allowPartial) requireVerified(attestation);
-    let routes: PublishedRoutes | undefined;
+    if (!this.allowPartial) {
+      requireVerified(attestation)
+    }
+    let routes: PublishedRoutes | undefined
     if (routeKeys !== undefined && published !== undefined) {
-      routes = await this.verifyRoutes(published, routeKeys, attestation.routeDigest);
+      routes = await this.verifyRoutes(published, routeKeys, attestation.routeDigest)
       attestation = {
         ...attestation,
         routePolicy: "operator-signed",
         routeRevision: routes.revision,
-      };
-      this.raiseRouteFloor(routes);
+      }
+      this.raiseRouteFloor(routes)
     }
-    return { attestation, routes, bundle };
+    return { attestation, routes, bundle }
   }
 }
 
@@ -754,25 +795,25 @@ export class C8sClient {
  * An established, verified, over-encrypted session with the LB.
  */
 export class Session {
-  readonly baseUrl: string;
-  readonly prefix: string;
-  private readonly _fetch: typeof fetch;
-  readonly channel: Channel;
-  readonly sessionId: string;
+  readonly baseUrl: string
+  readonly prefix: string
+  private readonly _fetch: typeof fetch
+  readonly channel: Channel
+  readonly sessionId: string
   /** Verification result: measurement, platform, cert info, warnings, ... */
-  readonly attestation: AttestationResult;
-  private readonly _host: string;
-  private readonly _routes?: PublishedRoutes;
+  readonly attestation: AttestationResult
+  private readonly _host: string
+  private readonly _routes?: PublishedRoutes
 
   constructor(o: SessionOptions) {
-    this.baseUrl = o.baseUrl;
-    this._host = originHost(o.baseUrl);
-    this.prefix = o.prefix;
-    this._fetch = o.fetch;
-    this.channel = o.channel;
-    this.sessionId = o.sessionId;
-    this.attestation = o.attestation;
-    this._routes = o.routes;
+    this.baseUrl = o.baseUrl
+    this._host = originHost(o.baseUrl)
+    this.prefix = o.prefix
+    this._fetch = o.fetch
+    this.channel = o.channel
+    this.sessionId = o.sessionId
+    this.attestation = o.attestation
+    this._routes = o.routes
   }
 
   /**
@@ -782,7 +823,7 @@ export class Session {
    * application can bind bearer credentials to this exact channel.
    */
   get exporter(): Uint8Array {
-    return this.channel.exporter;
+    return this.channel.exporter
   }
 
   /**
@@ -799,27 +840,27 @@ export class Session {
    */
   async fetch(path: string, init: RequestInit = {}): Promise<TunnelResponse> {
     if (typeof path !== "string" || !path.startsWith("/")) {
-      fail("invalid_request", `request path must start with "/", got ${JSON.stringify(path)}`);
+      fail("invalid_request", `request path must start with "/", got ${JSON.stringify(path)}`)
     }
-    const method = (init.method ?? "GET").toUpperCase();
+    const method = (init.method ?? "GET").toUpperCase()
     const bodyBytes =
       init.body === undefined
         ? new Uint8Array(0)
         : typeof init.body === "string"
           ? utf8ToBytes(init.body)
-          : init.body;
+          : init.body
     const headerPairs = withHost(
       Array.isArray(init.headers) ? init.headers : Object.entries(init.headers ?? {}),
       this._host,
-    );
+    )
     if (this._routes !== undefined) {
-      const host = headerPairs.find(([name]) => name.toLowerCase() === "host")?.[1] ?? "";
+      const host = headerPairs.find(([name]) => name.toLowerCase() === "host")?.[1] ?? ""
       if (!this._routes.routes(host, path)) {
         fail(
           "route_unmatched",
           `the attested route manifest (revision ${this._routes.revision}) routes no backend for ` +
             `Host ${JSON.stringify(host)} and path ${JSON.stringify(path)}`,
-        );
+        )
       }
     }
 
@@ -828,30 +869,36 @@ export class Session {
       path,
       headers: headerPairs,
       body: bodyBytes,
-    };
-    const reqRecord = await this.channel.sealRequest(cborEncode(envelope));
+    }
+    const reqRecord = await this.channel.sealRequest(cborEncode(envelope))
 
     const res = await this._fetch(`${this.baseUrl}${this.prefix}/tunnel`, {
       method: "POST",
-      headers: { "content-type": "application/cbor", "x-c8s-session": this.sessionId },
-      body: cborEncode({ seq: reqRecord.seq, ct: reqRecord.ct }),
-    });
+      headers: {
+        "content-type": "application/cbor",
+        "x-c8s-session": this.sessionId,
+      },
+      body: cborEncode({
+        seq: reqRecord.seq,
+        ct: reqRecord.ct,
+      }),
+    })
     if (!res.ok) {
-      fail("channel_error", `over-encrypted request returned HTTP ${res.status}`);
+      fail("channel_error", `over-encrypted request returned HTTP ${res.status}`)
     }
-    const respRecord = cborDecode(new Uint8Array(await res.arrayBuffer())) as unknown as WireRecord;
+    const respRecord = cborDecode(new Uint8Array(await res.arrayBuffer())) as unknown as WireRecord
     const respEnvelope = cborDecode(
       await this.channel.openResponse(respRecord, reqRecord.seq),
-    ) as unknown as ResponseEnvelope;
-    const headersList = responseHeaderPairs(respEnvelope.headers);
-    const bytes = respEnvelope.body ?? new Uint8Array(0);
+    ) as unknown as ResponseEnvelope
+    const headersList = responseHeaderPairs(respEnvelope.headers)
+    const bytes = respEnvelope.body ?? new Uint8Array(0)
     return {
       status: respEnvelope.status,
       headers: firstValues(headersList),
       headersList,
       bytes,
       text: () => bytesToUtf8(bytes),
-    };
+    }
   }
 }
 
@@ -860,13 +907,15 @@ export class Session {
  * when non-default. A relative base URL resolves against the page.
  */
 function originHost(baseUrl: string): string {
-  let url: URL | undefined;
+  let url: URL | undefined
   try {
-    url = new URL(baseUrl);
+    url = new URL(baseUrl)
   } catch {
     try {
-      const page: unknown = globalThis.location?.href;
-      if (typeof page === "string") url = new URL(baseUrl, page);
+      const page: unknown = globalThis.location?.href
+      if (typeof page === "string") {
+        url = new URL(baseUrl, page)
+      }
     } catch {
       // Reported below with the expected form; a runtime may throw on `location`.
     }
@@ -876,73 +925,85 @@ function originHost(baseUrl: string): string {
       "invalid_request",
       `baseUrl ${JSON.stringify(baseUrl)} must be https://HOST[:PORT] (or http), or a path ` +
         "resolved against the page",
-    );
+    )
   }
-  return url.host;
+  return url.host
 }
 
 /** Return the request headers with exactly one Host field: the caller's, or `host` appended. */
 function withHost(pairs: [string, string][], host: string): [string, string][] {
-  let hosts = 0;
+  let hosts = 0
   for (const pair of pairs) {
     if (!Array.isArray(pair) || typeof pair[0] !== "string" || typeof pair[1] !== "string") {
-      fail("invalid_request", "request headers must be [name, value] string pairs");
+      fail("invalid_request", "request headers must be [name, value] string pairs")
     }
-    const name = pair[0].toLowerCase();
+    const name = pair[0].toLowerCase()
     if (name === "upgrade") {
-      fail("invalid_request", "the tunnel carries one buffered response, not a protocol upgrade");
+      fail("invalid_request", "the tunnel carries one buffered response, not a protocol upgrade")
     }
     if (name === "host") {
-      if (pair[1].trim() === "") fail("invalid_request", "request Host header is empty");
-      hosts++;
+      if (pair[1].trim() === "") {
+        fail("invalid_request", "request Host header is empty")
+      }
+      hosts++
     }
   }
   if (hosts > 1) {
-    fail("invalid_request", `request carries ${hosts} Host headers; the router accepts one`);
+    fail("invalid_request", `request carries ${hosts} Host headers; the router accepts one`)
   }
-  if (hosts === 1) return pairs;
-  return [...pairs, ["Host", host]];
+  if (hosts === 1) {
+    return pairs
+  }
+  return [...pairs, ["Host", host]]
 }
 
 /** Read a response body, or undefined once it exceeds max bytes. */
 async function readCapped(res: Response, max: number): Promise<Uint8Array | undefined> {
-  if (res.body === null) return new Uint8Array(0);
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let length = 0;
+  if (res.body === null) {
+    return new Uint8Array(0)
+  }
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let length = 0
   for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    length += value.length;
-    if (length > max) {
-      await reader.cancel();
-      return undefined;
+    const { done, value } = await reader.read()
+    if (done) {
+      break
     }
-    chunks.push(value);
+    length += value.length
+    if (length > max) {
+      await reader.cancel()
+      return undefined
+    }
+    chunks.push(value)
   }
-  const body = new Uint8Array(length);
-  let offset = 0;
+  const body = new Uint8Array(length)
+  let offset = 0
   for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.length;
+    body.set(chunk, offset)
+    offset += chunk.length
   }
-  return body;
+  return body
 }
 
 /** First value of each field, for the collapsed record view. */
 function firstValues(pairs: [string, string][]): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = {}
   for (const [name, value] of pairs) {
-    if (!(name in out)) out[name] = value;
+    if (!(name in out)) {
+      out[name] = value
+    }
   }
-  return out;
+  return out
 }
 
 /** Validate a response envelope's header pair list, refusing anything else. */
 function responseHeaderPairs(headers: ResponseEnvelope["headers"]): [string, string][] {
-  if (headers === undefined || headers === null) return [];
+  if (headers === undefined || headers === null) {
+    return []
+  }
   if (!Array.isArray(headers)) {
-    fail("channel_error", "malformed headers in response envelope");
+    fail("channel_error", "malformed headers in response envelope")
   }
   for (const pair of headers) {
     if (
@@ -951,8 +1012,8 @@ function responseHeaderPairs(headers: ResponseEnvelope["headers"]): [string, str
       typeof pair[0] !== "string" ||
       typeof pair[1] !== "string"
     ) {
-      fail("channel_error", "malformed header pair in response envelope");
+      fail("channel_error", "malformed header pair in response envelope")
     }
   }
-  return headers;
+  return headers
 }

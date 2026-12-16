@@ -22,44 +22,44 @@
 // the session nonce — use `platform: "az-snp"`. This unwrap remains for
 // callers that opt into the degraded `platform: "snp"` mode over az-snp evidence.
 
-import { base64ToBytes, base64UrlToBytes, bytesToBase64 } from "./base64.js";
-import { fail } from "./errors.js";
+import { base64ToBytes, base64UrlToBytes, bytesToBase64 } from "./base64.js"
+import { fail } from "./errors.js"
 
 /** Bare SEV-SNP evidence: the shape the WASM verifier's `snp` platform consumes. */
 export interface SnpEvidence {
-  attestation_report: string;
-  cert_chain: { vcek: string };
+  attestation_report: string
+  cert_chain: { vcek: string }
 }
 
 /** Azure HCL-wrapped (az-snp) evidence, as emitted by the c8s Go extractor. */
 export interface AzSnpEvidence {
-  version?: string;
-  tpm_quote?: unknown;
-  hcl_report?: string;
-  vcek?: string;
+  version?: string
+  tpm_quote?: unknown
+  hcl_report?: string
+  vcek?: string
 }
 
 /** Azure TDX (az-tdx) vTPM evidence: HCL-wrapped TD report + vTPM quote + TD quote. */
 export interface AzTdxEvidence {
-  version?: number;
-  tpm_quote?: unknown;
-  hcl_report?: string;
-  td_quote?: string;
+  version?: number
+  tpm_quote?: unknown
+  hcl_report?: string
+  td_quote?: string
 }
 
 /** Bare-metal Intel TDX (tdx) DCAP evidence: raw TD quote + optional CC event log. */
 export interface TdxEvidence {
-  quote: string;
-  cc_eventlog?: string;
+  quote: string
+  cc_eventlog?: string
 }
 
 /** Any evidence shape the verifier layer can accept. */
-export type Evidence = SnpEvidence | AzSnpEvidence | AzTdxEvidence | TdxEvidence;
+export type Evidence = SnpEvidence | AzSnpEvidence | AzTdxEvidence | TdxEvidence
 
-const HCL_MAGIC = 0x414c4348; // "HCLA", little-endian u32 at offset 0
-const HCL_HEADER_SIZE = 32; // signature, version, report_size, request_type, status, reserved[3]
-const HCL_REQUEST_TYPE_SNP = 2; // request_type field selects the hardware report type
-const SNP_REPORT_SIZE = 1184; // sizeof(struct ATTESTATION_REPORT)
+const HCL_MAGIC = 0x414c4348 // "HCLA", little-endian u32 at offset 0
+const HCL_HEADER_SIZE = 32 // signature, version, report_size, request_type, status, reserved[3]
+const HCL_REQUEST_TYPE_SNP = 2 // request_type field selects the hardware report type
+const SNP_REPORT_SIZE = 1184 // sizeof(struct ATTESTATION_REPORT)
 
 /**
  * Decode standard or URL-safe base64 by sniffing the alphabet. vTPM (az-snp)
@@ -67,7 +67,7 @@ const SNP_REPORT_SIZE = 1184; // sizeof(struct ATTESTATION_REPORT)
  * either alphabet, so we detect per field rather than assume.
  */
 function decodeB64(s: string): Uint8Array {
-  return /[-_]/.test(s) ? base64UrlToBytes(s) : base64ToBytes(s);
+  return /[-_]/.test(s) ? base64UrlToBytes(s) : base64ToBytes(s)
 }
 
 /**
@@ -78,24 +78,24 @@ function decodeB64(s: string): Uint8Array {
  */
 export function snpReportFromHcl(hcl: Uint8Array): Uint8Array {
   if (hcl.length < HCL_HEADER_SIZE + SNP_REPORT_SIZE) {
-    fail("verification_failed", `az-snp: HCL report too short (${hcl.length} bytes)`);
+    fail("verification_failed", `az-snp: HCL report too short (${hcl.length} bytes)`)
   }
-  const dv = new DataView(hcl.buffer, hcl.byteOffset, hcl.byteLength);
-  const magic = dv.getUint32(0, true);
+  const dv = new DataView(hcl.buffer, hcl.byteOffset, hcl.byteLength)
+  const magic = dv.getUint32(0, true)
   if (magic !== HCL_MAGIC) {
     fail(
       "verification_failed",
       `az-snp: bad HCL signature 0x${magic.toString(16)}, expected "HCLA"`,
-    );
+    )
   }
-  const requestType = dv.getUint32(12, true);
+  const requestType = dv.getUint32(12, true)
   if (requestType !== HCL_REQUEST_TYPE_SNP) {
     fail(
       "unsupported",
       `az-snp: HCL request_type ${requestType} is not SNP (${HCL_REQUEST_TYPE_SNP})`,
-    );
+    )
   }
-  return hcl.subarray(HCL_HEADER_SIZE, HCL_HEADER_SIZE + SNP_REPORT_SIZE);
+  return hcl.subarray(HCL_HEADER_SIZE, HCL_HEADER_SIZE + SNP_REPORT_SIZE)
 }
 
 /**
@@ -106,13 +106,15 @@ export function snpReportFromHcl(hcl: Uint8Array): Uint8Array {
  */
 export function hclEvidenceToSnp(evidence: AzSnpEvidence): SnpEvidence {
   if (!evidence.hcl_report || !evidence.vcek) {
-    fail("invalid_request", "az-snp evidence requires both hcl_report and vcek");
+    fail("invalid_request", "az-snp evidence requires both hcl_report and vcek")
   }
-  const snp = snpReportFromHcl(decodeB64(evidence.hcl_report));
+  const snp = snpReportFromHcl(decodeB64(evidence.hcl_report))
   return {
     attestation_report: bytesToBase64(snp),
-    cert_chain: { vcek: bytesToBase64(decodeB64(evidence.vcek)) },
-  };
+    cert_chain: {
+      vcek: bytesToBase64(decodeB64(evidence.vcek)),
+    },
+  }
 }
 
 /**
@@ -121,11 +123,13 @@ export function hclEvidenceToSnp(evidence: AzSnpEvidence): SnpEvidence {
  * adds no header check the verifier did not make.
  */
 export function snpReportVersion(evidence: Evidence): number {
-  const hcl = (evidence as AzSnpEvidence).hcl_report;
-  const bytes = hcl ? decodeB64(hcl) : decodeB64((evidence as SnpEvidence).attestation_report);
-  const at = hcl ? HCL_HEADER_SIZE : 0;
-  if (bytes.length < at + 4) fail("verification_failed", "SNP report too short");
-  return new DataView(bytes.buffer, bytes.byteOffset + at, 4).getUint32(0, true);
+  const hcl = (evidence as AzSnpEvidence).hcl_report
+  const bytes = hcl ? decodeB64(hcl) : decodeB64((evidence as SnpEvidence).attestation_report)
+  const at = hcl ? HCL_HEADER_SIZE : 0
+  if (bytes.length < at + 4) {
+    fail("verification_failed", "SNP report too short")
+  }
+  return new DataView(bytes.buffer, bytes.byteOffset + at, 4).getUint32(0, true)
 }
 
 /**
@@ -136,5 +140,5 @@ export function snpReportVersion(evidence: Evidence): number {
 export function toWasmEvidence(evidence: Evidence): SnpEvidence {
   return evidence && (evidence as AzSnpEvidence).hcl_report
     ? hclEvidenceToSnp(evidence as AzSnpEvidence)
-    : (evidence as SnpEvidence);
+    : (evidence as SnpEvidence)
 }

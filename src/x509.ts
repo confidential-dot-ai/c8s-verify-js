@@ -3,10 +3,10 @@
 // verify that a leaf certificate's signature was produced by the CA's key
 // (ECDSA P-256/P-384 with SHA-256/384). Pure WebCrypto + the tiny DER reader.
 
-import { subtle } from "./crypto-env.js";
-import { readTLV, readChildren, decodeOID, decodeTime, TAG, type DERNode } from "./asn1.js";
-import { bytesToHex, constantTimeEqual } from "./base64.js";
-import { C8sVerifyError } from "./errors.js";
+import { subtle } from "./crypto-env.js"
+import { readTLV, readChildren, decodeOID, decodeTime, TAG, type DERNode } from "./asn1.js"
+import { bytesToHex, constantTimeEqual } from "./base64.js"
+import { C8sVerifyError } from "./errors.js"
 
 const OID = {
   CN: "2.5.4.3",
@@ -17,13 +17,13 @@ const OID = {
   ECDSA_SHA384: "1.2.840.10045.4.3.3",
   BASIC_CONSTRAINTS: "2.5.29.19",
   KEY_USAGE: "2.5.29.15",
-} as const;
+} as const
 
 /**
  * keyCertSign is KeyUsage bit 5, i.e. the sixth-most-significant bit of the
  * BIT STRING's first content byte.
  */
-const KEY_USAGE_CERT_SIGN = 0x04;
+const KEY_USAGE_CERT_SIGN = 0x04
 
 /**
  * Clock-skew allowance granted to NotBefore, mirroring c8s's
@@ -31,23 +31,29 @@ const KEY_USAGE_CERT_SIGN = 0x04;
  * A browser whose clock trails the issuer's can receive the new leaf before
  * its local clock reaches NotBefore.
  */
-export const LEAF_VALIDITY_SKEW_MS = 5 * 60 * 1000;
+export const LEAF_VALIDITY_SKEW_MS = 5 * 60 * 1000
 
-const CURVE_BY_OID: Record<string, string> = { [OID.P256]: "P-256", [OID.P384]: "P-384" };
-const CURVE_SIZE: Record<string, number> = { "P-256": 32, "P-384": 48 };
+const CURVE_BY_OID: Record<string, string> = {
+  [OID.P256]: "P-256",
+  [OID.P384]: "P-384",
+}
+const CURVE_SIZE: Record<string, number> = {
+  "P-256": 32,
+  "P-384": 48,
+}
 const SIG_ALG: Record<string, "SHA-256" | "SHA-384"> = {
   [OID.ECDSA_SHA256]: "SHA-256",
   [OID.ECDSA_SHA384]: "SHA-384",
-};
+}
 
 export interface Certificate {
-  der: Uint8Array;
-  tbs: Uint8Array;
-  serialHex: string;
-  notBefore: Date;
-  notAfter: Date;
-  subjectCN: string | null;
-  issuerCN: string | null;
+  der: Uint8Array
+  tbs: Uint8Array
+  serialHex: string
+  notBefore: Date
+  notAfter: Date
+  subjectCN: string | null
+  issuerCN: string | null
   /**
    * Verbatim DER of the issuer and subject Name elements. Chaining compares
    * these bytes, not the decoded CNs: a Name is a structure, and two different
@@ -55,12 +61,12 @@ export interface Certificate {
    * does), so anything short of byte equality lets a leaf claim an issuer it
    * does not have.
    */
-  rawIssuer: Uint8Array;
-  rawSubject: Uint8Array;
-  spki: Uint8Array;
-  spkiCurve: string | null;
-  sigAlgOID: string;
-  signatureDER: Uint8Array;
+  rawIssuer: Uint8Array
+  rawSubject: Uint8Array
+  spki: Uint8Array
+  spkiCurve: string | null
+  sigAlgOID: string
+  signatureDER: Uint8Array
   /**
    * Extension values by OID, as the raw extnValue OCTET STRING contents.
    *
@@ -70,82 +76,86 @@ export interface Certificate {
    * quote's REPORTDATA commits to. Anything that re-encodes before comparing or
    * hashing would compute a different value for the same certificate.
    */
-  extensions: Map<string, Uint8Array>;
+  extensions: Map<string, Uint8Array>
 }
 
 export interface ChainResult {
-  leaf: Certificate;
-  ca: Certificate;
-  leafSha256: string;
-  caSha256: string;
+  leaf: Certificate
+  ca: Certificate
+  leafSha256: string
+  caSha256: string
 }
 
 /** Pull the CN string out of a Name SEQUENCE node. */
 function nameCN(buf: Uint8Array, nameNode: DERNode): string | null {
   for (const rdn of readChildren(buf, nameNode)) {
-    if (rdn.tag !== TAG.SET) continue;
+    if (rdn.tag !== TAG.SET) {
+      continue
+    }
     for (const atv of readChildren(buf, rdn)) {
-      const parts = readChildren(buf, atv);
+      const parts = readChildren(buf, atv)
       if (
         parts.length === 2 &&
         parts[0].tag === TAG.OID &&
         decodeOID(parts[0].content) === OID.CN
       ) {
-        return new TextDecoder().decode(parts[1].content);
+        return new TextDecoder().decode(parts[1].content)
       }
     }
   }
-  return null;
+  return null
 }
 
 /**
  * Parse a DER-encoded X.509 certificate.
  */
 export function parseCertificate(der: Uint8Array): Certificate {
-  const cert = readTLV(der, 0);
+  const cert = readTLV(der, 0)
   if (cert.tag !== TAG.SEQUENCE) {
-    throw new C8sVerifyError("invalid_cert", "certificate is not a SEQUENCE");
+    throw new C8sVerifyError("invalid_cert", "certificate is not a SEQUENCE")
   }
-  const [tbs, sigAlg, sigValue] = readChildren(der, cert);
+  const [tbs, sigAlg, sigValue] = readChildren(der, cert)
   if (!tbs || !sigAlg || !sigValue) {
-    throw new C8sVerifyError("invalid_cert", "certificate missing top-level fields");
+    throw new C8sVerifyError("invalid_cert", "certificate missing top-level fields")
   }
 
-  const tbsChildren = readChildren(der, tbs);
-  let i = 0;
+  const tbsChildren = readChildren(der, tbs)
+  let i = 0
   // Optional [0] EXPLICIT version (context-constructed tag 0xA0).
-  if (tbsChildren[i]?.tag === 0xa0) i++;
-  const serial = tbsChildren[i++];
-  i++; // inner signature AlgorithmIdentifier (ignored; outer is authoritative)
-  const issuer = tbsChildren[i++];
-  const validity = tbsChildren[i++];
-  const subject = tbsChildren[i++];
-  const spkiNode = tbsChildren[i++];
+  if (tbsChildren[i]?.tag === 0xa0) {
+    i++
+  }
+  const serial = tbsChildren[i++]
+  i++ // inner signature AlgorithmIdentifier (ignored; outer is authoritative)
+  const issuer = tbsChildren[i++]
+  const validity = tbsChildren[i++]
+  const subject = tbsChildren[i++]
+  const spkiNode = tbsChildren[i++]
   if (!serial || !issuer || !validity || !subject || !spkiNode) {
-    throw new C8sVerifyError("invalid_cert", "malformed tbsCertificate");
+    throw new C8sVerifyError("invalid_cert", "malformed tbsCertificate")
   }
 
-  const [notBeforeNode, notAfterNode] = readChildren(der, validity);
-  const notBefore = decodeTime(notBeforeNode);
-  const notAfter = decodeTime(notAfterNode);
+  const [notBeforeNode, notAfterNode] = readChildren(der, validity)
+  const notBefore = decodeTime(notBeforeNode)
+  const notAfter = decodeTime(notAfterNode)
 
   // SubjectPublicKeyInfo: SEQUENCE { AlgorithmIdentifier { algOID, [curveOID] }, BIT STRING }
-  const spkiChildren = readChildren(der, spkiNode);
-  let spkiCurve: string | null = null;
+  const spkiChildren = readChildren(der, spkiNode)
+  let spkiCurve: string | null = null
   if (spkiChildren[0]?.tag === TAG.SEQUENCE) {
-    const algParts = readChildren(der, spkiChildren[0]);
+    const algParts = readChildren(der, spkiChildren[0])
     if (algParts[1]?.tag === TAG.OID) {
-      spkiCurve = CURVE_BY_OID[decodeOID(algParts[1].content)] ?? null;
+      spkiCurve = CURVE_BY_OID[decodeOID(algParts[1].content)] ?? null
     }
   }
 
   // Outer signatureAlgorithm OID + signatureValue (BIT STRING: skip unused-bits byte).
-  const sigAlgParts = readChildren(der, sigAlg);
-  const sigAlgOID = sigAlgParts[0] ? decodeOID(sigAlgParts[0].content) : "";
+  const sigAlgParts = readChildren(der, sigAlg)
+  const sigAlgOID = sigAlgParts[0] ? decodeOID(sigAlgParts[0].content) : ""
   if (sigValue.tag !== TAG.BIT_STRING) {
-    throw new C8sVerifyError("invalid_cert", "signatureValue is not a BIT STRING");
+    throw new C8sVerifyError("invalid_cert", "signatureValue is not a BIT STRING")
   }
-  const signatureDER = sigValue.content.subarray(1);
+  const signatureDER = sigValue.content.subarray(1)
 
   return {
     der,
@@ -162,7 +172,7 @@ export function parseCertificate(der: Uint8Array): Certificate {
     spkiCurve,
     sigAlgOID,
     signatureDER,
-  };
+  }
 }
 
 /**
@@ -190,28 +200,30 @@ export function parseCertificate(der: Uint8Array): Certificate {
  *     and picked the decoy — an arity the Go parser rejects outright.
  */
 function parseExtensions(der: Uint8Array, trailing: DERNode[]): Map<string, Uint8Array> {
-  const out = new Map<string, Uint8Array>();
-  const blocks = trailing.filter((n) => n.tag === 0xa3);
+  const out = new Map<string, Uint8Array>()
+  const blocks = trailing.filter((n) => n.tag === 0xa3)
   if (blocks.length > 1) {
     throw new C8sVerifyError(
       "invalid_cert",
       `certificate carries ${blocks.length} extensions blocks; exactly one [3] is permitted`,
-    );
+    )
   }
-  const block = blocks[0];
-  if (!block) return out;
+  const block = blocks[0]
+  if (!block) {
+    return out
+  }
 
-  const blockChildren = readChildren(der, block);
+  const blockChildren = readChildren(der, block)
   if (blockChildren.length !== 1) {
-    throw new C8sVerifyError("invalid_cert", "extensions [3] block must hold exactly one SEQUENCE");
+    throw new C8sVerifyError("invalid_cert", "extensions [3] block must hold exactly one SEQUENCE")
   }
-  const seq = blockChildren[0];
+  const seq = blockChildren[0]
   if (seq.tag !== TAG.SEQUENCE) {
-    throw new C8sVerifyError("invalid_cert", "extensions block is not a SEQUENCE");
+    throw new C8sVerifyError("invalid_cert", "extensions block is not a SEQUENCE")
   }
 
   for (const ext of readChildren(der, seq)) {
-    const parts = readChildren(der, ext);
+    const parts = readChildren(der, ext)
     // Extension ::= SEQUENCE { extnID OBJECT IDENTIFIER,
     //                          critical BOOLEAN DEFAULT FALSE,
     //                          extnValue OCTET STRING }
@@ -219,29 +231,29 @@ function parseExtensions(der: Uint8Array, trailing: DERNode[]): Map<string, Uint
       throw new C8sVerifyError(
         "invalid_cert",
         `certificate extension has ${parts.length} elements, expected 2 or 3`,
-      );
+      )
     }
-    const oidNode = parts[0];
-    const valueNode = parts[parts.length - 1];
+    const oidNode = parts[0]
+    const valueNode = parts[parts.length - 1]
     if (oidNode.tag !== TAG.OID || valueNode.tag !== TAG.OCTET_STRING) {
-      throw new C8sVerifyError("invalid_cert", "malformed certificate extension");
+      throw new C8sVerifyError("invalid_cert", "malformed certificate extension")
     }
     if (parts.length === 3 && parts[1].tag !== TAG.BOOLEAN) {
       throw new C8sVerifyError(
         "invalid_cert",
         "certificate extension's middle element is not the critical BOOLEAN",
-      );
+      )
     }
-    const oid = decodeOID(oidNode.content);
+    const oid = decodeOID(oidNode.content)
     if (out.has(oid)) {
       throw new C8sVerifyError(
         "invalid_cert",
         `certificate carries extension ${oid} more than once`,
-      );
+      )
     }
-    out.set(oid, valueNode.content);
+    out.set(oid, valueNode.content)
   }
-  return out;
+  return out
 }
 
 /**
@@ -254,33 +266,35 @@ function parseExtensions(der: Uint8Array, trailing: DERNode[]): Map<string, Uint
  * @param size curve component size in bytes
  */
 export function ecdsaDerToRaw(der: Uint8Array, size: number): Uint8Array {
-  const seq = readTLV(der, 0);
+  const seq = readTLV(der, 0)
   if (seq.tag !== TAG.SEQUENCE || seq.end !== der.length) {
-    throw new C8sVerifyError("invalid_cert", "malformed ECDSA signature");
+    throw new C8sVerifyError("invalid_cert", "malformed ECDSA signature")
   }
-  const ints = readChildren(der, seq);
+  const ints = readChildren(der, seq)
   if (ints.length !== 2 || ints.some((n) => n.tag !== TAG.INTEGER)) {
-    throw new C8sVerifyError("invalid_cert", "malformed ECDSA signature");
+    throw new C8sVerifyError("invalid_cert", "malformed ECDSA signature")
   }
-  const out = new Uint8Array(size * 2);
+  const out = new Uint8Array(size * 2)
   const place = (int: Uint8Array, off: number): void => {
-    let v = int;
+    let v = int
     if (v.length === 0 || (v[0] & 0x80) !== 0) {
-      throw new C8sVerifyError("invalid_cert", "ECDSA integer is empty or negative");
+      throw new C8sVerifyError("invalid_cert", "ECDSA integer is empty or negative")
     }
     // A leading 0x00 is only valid DER when it clears a would-be sign bit.
     if (v[0] === 0x00 && v.length > 1) {
       if ((v[1] & 0x80) === 0) {
-        throw new C8sVerifyError("invalid_cert", "non-minimal ECDSA integer encoding");
+        throw new C8sVerifyError("invalid_cert", "non-minimal ECDSA integer encoding")
       }
-      v = v.subarray(1);
+      v = v.subarray(1)
     }
-    if (v.length > size) throw new C8sVerifyError("invalid_cert", "ECDSA integer too large");
-    out.set(v, off + (size - v.length));
-  };
-  place(ints[0].content, 0);
-  place(ints[1].content, size);
-  return out;
+    if (v.length > size) {
+      throw new C8sVerifyError("invalid_cert", "ECDSA integer too large")
+    }
+    out.set(v, off + (size - v.length))
+  }
+  place(ints[0].content, 0)
+  place(ints[1].content, size)
+  return out
 }
 
 /** Verify an ASN.1 DER ECDSA signature with a certificate public key. */
@@ -290,13 +304,21 @@ export async function verifyECDSASignature(
   signatureDER: Uint8Array,
   hash: "SHA-256" | "SHA-384",
 ): Promise<boolean> {
-  const size = CURVE_SIZE[cert.spkiCurve ?? ""];
+  const size = CURVE_SIZE[cert.spkiCurve ?? ""]
   if (!size) {
-    throw new C8sVerifyError("invalid_cert", "unsupported EC curve for signature verification");
+    throw new C8sVerifyError("invalid_cert", "unsupported EC curve for signature verification")
   }
-  const key = await importPublicKey(cert);
-  const signature = ecdsaDerToRaw(signatureDER, size);
-  return subtle().verify({ name: "ECDSA", hash }, key, signature, message);
+  const key = await importPublicKey(cert)
+  const signature = ecdsaDerToRaw(signatureDER, size)
+  return subtle().verify(
+    {
+      name: "ECDSA",
+      hash,
+    },
+    key,
+    signature,
+    message,
+  )
 }
 
 /**
@@ -304,24 +326,27 @@ export async function verifyECDSASignature(
  */
 export async function importPublicKey(cert: Certificate): Promise<CryptoKey> {
   if (!cert.spkiCurve) {
-    throw new C8sVerifyError("invalid_cert", "unsupported or missing EC curve in certificate");
+    throw new C8sVerifyError("invalid_cert", "unsupported or missing EC curve in certificate")
   }
   return subtle().importKey(
     "spki",
     cert.spki,
-    { name: "ECDSA", namedCurve: cert.spkiCurve },
+    {
+      name: "ECDSA",
+      namedCurve: cert.spkiCurve,
+    },
     false,
     ["verify"],
-  );
+  )
 }
 
 /**
  * SHA-256 fingerprint of a certificate (DER), as lowercase hex.
  */
 export async function fingerprintSHA256(cert: Certificate | Uint8Array): Promise<string> {
-  const der = cert instanceof Uint8Array ? cert : cert.der;
-  const digest = await subtle().digest("SHA-256", der);
-  return bytesToHex(new Uint8Array(digest));
+  const der = cert instanceof Uint8Array ? cert : cert.der
+  const digest = await subtle().digest("SHA-256", der)
+  return bytesToHex(new Uint8Array(digest))
 }
 
 /**
@@ -333,15 +358,19 @@ export async function fingerprintSHA256(cert: Certificate | Uint8Array): Promise
  * this decision rests on must never resolve in the presenter's favour.
  */
 export function assertsCA(cert: Certificate): boolean {
-  const value = cert.extensions.get(OID.BASIC_CONSTRAINTS);
-  if (value === undefined) return false;
+  const value = cert.extensions.get(OID.BASIC_CONSTRAINTS)
+  if (value === undefined) {
+    return false
+  }
   try {
-    const seq = readTLV(value, 0);
-    if (seq.tag !== TAG.SEQUENCE || seq.end !== value.length) return false;
-    const [ca] = readChildren(value, seq);
-    return ca?.tag === TAG.BOOLEAN && ca.content.length === 1 && ca.content[0] !== 0x00;
+    const seq = readTLV(value, 0)
+    if (seq.tag !== TAG.SEQUENCE || seq.end !== value.length) {
+      return false
+    }
+    const [ca] = readChildren(value, seq)
+    return ca?.tag === TAG.BOOLEAN && ca.content.length === 1 && ca.content[0] !== 0x00
   } catch {
-    return false;
+    return false
   }
 }
 
@@ -351,16 +380,18 @@ export function assertsCA(cert: Certificate): boolean {
  * present one must carry keyCertSign, and anything unreadable is refused.
  */
 function permitsCertSign(cert: Certificate): boolean {
-  const value = cert.extensions.get(OID.KEY_USAGE);
-  if (value === undefined) return true;
+  const value = cert.extensions.get(OID.KEY_USAGE)
+  if (value === undefined) {
+    return true
+  }
   try {
-    const bits = readTLV(value, 0);
+    const bits = readTLV(value, 0)
     if (bits.tag !== TAG.BIT_STRING || bits.end !== value.length || bits.content.length < 2) {
-      return false;
+      return false
     }
-    return (bits.content[1] & KEY_USAGE_CERT_SIGN) !== 0;
+    return (bits.content[1] & KEY_USAGE_CERT_SIGN) !== 0
   } catch {
-    return false;
+    return false
   }
 }
 
@@ -383,7 +414,7 @@ export async function verifySignedBy(
   issuer: Certificate,
   opts: { at?: Date } = {},
 ): Promise<void> {
-  const at = opts.at ?? new Date();
+  const at = opts.at ?? new Date()
 
   for (const [label, c] of [
     ["leaf", child],
@@ -395,13 +426,19 @@ export async function verifySignedBy(
       throw new C8sVerifyError(
         "invalid_cert",
         `${label} certificate is not yet valid: NotBefore is beyond the ${LEAF_VALIDITY_SKEW_MS / 60000}-minute clock-skew allowance`,
-        { details: { notBefore: c.notBefore.toISOString() } },
-      );
+        {
+          details: {
+            notBefore: c.notBefore.toISOString(),
+          },
+        },
+      )
     }
     if (at.getTime() > c.notAfter.getTime()) {
       throw new C8sVerifyError("invalid_cert", `${label} certificate has expired`, {
-        details: { notAfter: c.notAfter.toISOString() },
-      });
+        details: {
+          notAfter: c.notAfter.toISOString(),
+        },
+      })
     }
   }
 
@@ -409,39 +446,42 @@ export async function verifySignedBy(
     throw new C8sVerifyError(
       "cert_chain",
       "leaf and CA are the same certificate: a certificate cannot vouch for itself",
-    );
+    )
   }
   if (!assertsCA(issuer)) {
     throw new C8sVerifyError(
       "cert_chain",
       "CA certificate does not assert basicConstraints cA=TRUE, so it may not issue certificates",
-    );
+    )
   }
   if (!permitsCertSign(issuer)) {
     throw new C8sVerifyError(
       "cert_chain",
       "CA certificate carries a keyUsage extension that does not permit keyCertSign",
-    );
+    )
   }
   if (!constantTimeEqual(child.rawIssuer, issuer.rawSubject)) {
     throw new C8sVerifyError("cert_chain", "leaf issuer name does not match the CA subject name", {
-      details: { leafIssuerCN: child.issuerCN, caSubjectCN: issuer.subjectCN },
-    });
+      details: {
+        leafIssuerCN: child.issuerCN,
+        caSubjectCN: issuer.subjectCN,
+      },
+    })
   }
 
-  const hash = SIG_ALG[child.sigAlgOID];
+  const hash = SIG_ALG[child.sigAlgOID]
   if (!hash) {
-    throw new C8sVerifyError("cert_chain", `unsupported signature algorithm ${child.sigAlgOID}`);
+    throw new C8sVerifyError("cert_chain", `unsupported signature algorithm ${child.sigAlgOID}`)
   }
   // Pre-checked here so an unsupported CA curve reports as cert_chain rather
   // than verifyECDSASignature's generic invalid_cert.
   if (!CURVE_SIZE[issuer.spkiCurve ?? ""]) {
-    throw new C8sVerifyError("cert_chain", "unsupported CA key curve");
+    throw new C8sVerifyError("cert_chain", "unsupported CA key curve")
   }
 
-  const ok = await verifyECDSASignature(issuer, child.tbs, child.signatureDER, hash);
+  const ok = await verifyECDSASignature(issuer, child.tbs, child.signatureDER, hash)
   if (!ok) {
-    throw new C8sVerifyError("cert_chain", "certificate signature does not verify against CA");
+    throw new C8sVerifyError("cert_chain", "certificate signature does not verify against CA")
   }
 }
 
@@ -453,13 +493,13 @@ export async function verifyCertChain(
   caDer: Uint8Array,
   opts: { at?: Date } = {},
 ): Promise<ChainResult> {
-  const leaf = parseCertificate(leafDer);
-  const ca = parseCertificate(caDer);
-  await verifySignedBy(leaf, ca, opts);
+  const leaf = parseCertificate(leafDer)
+  const ca = parseCertificate(caDer)
+  await verifySignedBy(leaf, ca, opts)
   return {
     leaf,
     ca,
     leafSha256: await fingerprintSHA256(leaf),
     caSha256: await fingerprintSHA256(ca),
-  };
+  }
 }

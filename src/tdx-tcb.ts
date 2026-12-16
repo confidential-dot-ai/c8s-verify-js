@@ -1,7 +1,7 @@
 // TDX TCB-status policy: the TCB levels the caller accepts, enforced by the
 // WASM verifier and checked again against its verdict.
 
-import { fail } from "./errors.js";
+import { fail } from "./errors.js"
 
 /**
  * Intel's TDX TCB status levels, as Intel PCS names them, and
@@ -15,7 +15,7 @@ export type TdxTcbStatus =
   | "OutOfDate"
   | "OutOfDateConfigurationNeeded"
   | "Revoked"
-  | "NoMatchingLevel";
+  | "NoMatchingLevel"
 
 const TCB_STATUSES: readonly TdxTcbStatus[] = [
   "UpToDate",
@@ -26,28 +26,28 @@ const TCB_STATUSES: readonly TdxTcbStatus[] = [
   "OutOfDateConfigurationNeeded",
   "Revoked",
   "NoMatchingLevel",
-];
+]
 
 /** Statuses no policy may accept. */
-const REFUSED: readonly TdxTcbStatus[] = ["Revoked", "NoMatchingLevel"];
+const REFUSED: readonly TdxTcbStatus[] = ["Revoked", "NoMatchingLevel"]
 
 /** Accepted when the caller names no levels. */
-const DEFAULT_ACCEPTED: readonly TdxTcbStatus[] = ["UpToDate"];
+const DEFAULT_ACCEPTED: readonly TdxTcbStatus[] = ["UpToDate"]
 
 /** The TCB status a verdict evaluated from Intel's collateral. */
 export interface TdxTcbResult {
-  status: TdxTcbStatus;
+  status: TdxTcbStatus
   /** The platform's FMSPC, from its PCK certificate (hex). */
-  fmspc: string;
+  fmspc: string
   /** Intel security advisories listed for the matched TCB level. */
-  advisoryIds: string[];
+  advisoryIds: string[]
 }
 
 /** The `tcb_status` block of the WASM verifier's result. */
 export interface WasmTcbStatus {
-  tcb_status: string;
-  fmspc: string;
-  advisory_ids: string[];
+  tcb_status: string
+  fmspc: string
+  advisory_ids: string[]
 }
 
 /**
@@ -65,23 +65,25 @@ export function validateTdxTcbPolicy(
       fail(
         "invalid_request",
         `tdxTcbStatuses requires a TDX platform (got ${JSON.stringify(platform)})`,
-      );
+      )
     }
-    return undefined;
+    return undefined
   }
-  if (accepted === undefined) return DEFAULT_ACCEPTED;
+  if (accepted === undefined) {
+    return DEFAULT_ACCEPTED
+  }
   if (!Array.isArray(accepted) || accepted.length === 0) {
-    fail("invalid_request", "tdxTcbStatuses must list at least one TCB status");
+    fail("invalid_request", "tdxTcbStatuses must list at least one TCB status")
   }
   for (const status of accepted) {
     if (!TCB_STATUSES.includes(status) || REFUSED.includes(status)) {
       fail(
         "invalid_request",
         `tdxTcbStatuses: ${JSON.stringify(status)} is not an acceptable TDX TCB status`,
-      );
+      )
     }
   }
-  return accepted;
+  return accepted
 }
 
 /**
@@ -97,16 +99,22 @@ export function enforceTdxTcb(
     fail(
       "collateral_denied",
       "the verifier evaluated no TDX TCB status — refusing to report a TCB policy that was never enforced",
-    );
+    )
   }
-  const status = tcb.tcb_status as TdxTcbStatus;
-  const result = { status, fmspc: tcb.fmspc, advisoryIds: tcb.advisory_ids ?? [] };
+  const status = tcb.tcb_status as TdxTcbStatus
+  const result = {
+    status,
+    fmspc: tcb.fmspc,
+    advisoryIds: tcb.advisory_ids ?? [],
+  }
   if (!accepted.includes(status)) {
     fail(
       "tcb_denied",
       `TDX TCB status is ${status}, not one of the accepted ${accepted.join(", ")}: genuine silicon, but platform firmware or configuration the policy does not accept`,
-      { details: { ...result, accepted } },
-    );
+      {
+        details: { ...result, accepted },
+      },
+    )
   }
-  return result;
+  return result
 }
