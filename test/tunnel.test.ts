@@ -1011,6 +1011,24 @@ test("a response head that repeats a key or mistypes a member is malformed", asy
   assert.equal((await h.tunnel.fetch("/")).status, 204)
 })
 
+test("a byte order mark is part of a response head's text strings", async () => {
+  const h = await harness(async (writer) =>
+    chunked([
+      await writer.head(
+        cborEncode({
+          status: 200,
+          headers: [["x-bom", "\ufeffabc"]],
+          "\ufefferror": "not_a_refusal",
+        }),
+        true,
+      ),
+    ]),
+  )
+  const res = await h.tunnel.fetch("/")
+  assert.equal(res.status, 200)
+  assert.deepEqual(res.headersList, [["x-bom", "\ufeffabc"]])
+})
+
 test("a prepared request sends the same bytes each time, and the router runs it once", async () => {
   const r = await routed({})
   const prepared = await r.tunnel.prepare("/once", {

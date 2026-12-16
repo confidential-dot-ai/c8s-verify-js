@@ -48,8 +48,10 @@ export class MalformedEnvelope extends C8sVerifyError {
   }
 }
 
+// ignoreBOM: a leading U+FEFF is part of the string, as for the router.
 const utf8 = new TextDecoder("utf-8", {
   fatal: true,
+  ignoreBOM: true,
 })
 
 class Decoder {
