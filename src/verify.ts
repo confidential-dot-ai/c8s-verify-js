@@ -1918,6 +1918,14 @@ async function verifyBundle(
   }
 }
 
+function evidenceTdxImage(platform: string, tdxImage: TdxImage | undefined): TdxImage | undefined {
+  if (tdxImage === undefined) {
+    return undefined
+  }
+  validateTdxImagePlatform(platform)
+  return requireTdxImage("tdxImage", tdxImage)
+}
+
 /**
  * Whether the TDX policy pins the whole guest image: the tuple, or both
  * image registers by hand next to the MRTD in `measurements`.
@@ -2146,14 +2154,12 @@ export async function verifyEvidenceWith(
     fail("invalid_request", "nonceBound requires expectedReportData: no binding, no nonce")
   }
   const measured = wantRtmr3 === undefined ? [] : validateMeasuredPolicies(opts.measuredPolicies)
-  if (opts.tdxImage !== undefined) {
-    validateTdxImagePlatform(wantPlatform)
-    requireTdxImage("tdxImage", opts.tdxImage)
-  }
-  const allow = acceptedMeasurements(opts.measurements, opts.tdxImage).map((m) => m.toLowerCase())
+  // INVARIANT: Pins come from this private copy, so edits during verification have no effect.
+  const tdxImage = evidenceTdxImage(wantPlatform, opts.tdxImage)
+  const allow = acceptedMeasurements(opts.measurements, tdxImage).map((m) => m.toLowerCase())
   const collateral = validateCollateralPolicy(wantPlatform, opts)
 
-  const hasCompleteImage = imageComplete(opts.tdxImage, registers)
+  const hasCompleteImage = imageComplete(tdxImage, registers)
   const result = await verifyHardwareWith(verify, {
     ...collateral,
     platform: wantPlatform,
@@ -2162,7 +2168,7 @@ export async function verifyEvidenceWith(
     reportData: expected,
     initData: initDataHash,
     measurements: allow,
-    rtmrs: exactRegisterPins(opts, registers, measured),
+    rtmrs: exactRegisterPins({ tdxImage }, registers, measured),
     rtmr3Pin: bindings.rtmr3Binding,
     hostDataPin: bindings.hostDataBinding,
   })
@@ -2186,7 +2192,7 @@ export async function verifyEvidenceWith(
       },
     })
   }
-  const rtmrsPinned = verifiedRegisterPins(result, opts, registers, rtmr3Extends)
+  const rtmrsPinned = verifiedRegisterPins(result, { tdxImage }, registers, rtmr3Extends)
   if (isTdxPlatform(wantPlatform) && allow.length > 0 && !hasCompleteImage) {
     warnings.push(
       "TDX measurement policy is not platform-complete: only MRTD (and optionally RTMR[3]) " +

@@ -2,6 +2,7 @@
 // later edits to the caller's object.
 
 import { test } from "node:test"
+import { runInNewContext } from "node:vm"
 import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
@@ -14,6 +15,7 @@ import {
 } from "@confidential.ai/attestation-js"
 import { verifyAttestationWith, type SnpMinTcb, type VerifyPolicy } from "../src/verify.js"
 import { snapshotPolicy } from "../src/policy-snapshot.js"
+import type { TdxImage } from "../src/manifest.js"
 import { MAX_EXTENDS } from "../src/binding.js"
 import type { VerifyHardware } from "../src/hardware.js"
 import { C8sVerifyError } from "../src/errors.js"
@@ -194,4 +196,54 @@ test("overwriting a shared allowlist mid-verification does not change the verdic
   const result = await verifyAttestationWith(overwrite, bundle, nonce, policy)
   assert.equal(result.workload?.name, "sglang-dev")
   assert.equal(result.workload?.allowlistDigestHex, await allowlistDigestHex(bytes))
+})
+
+const REG = (c: string) => c.repeat(96)
+
+test("a foreign-realm shared allowlist is copied off its buffer", () => {
+  const allowlist = runInNewContext("new Uint8Array(new SharedArrayBuffer(2))") as Uint8Array
+  const snapshot = snapshotPolicy({
+    allowlist,
+    pinPolicies: [allowlist],
+  })
+  allowlist.fill(1)
+  assert.deepEqual(snapshot.allowlist, new Uint8Array(2))
+  assert.deepEqual(snapshot.pinPolicies, [new Uint8Array(2)])
+})
+
+test("inherited register pins survive the snapshot", () => {
+  const rtmrs = Object.assign(
+    Object.create({
+      2: REG("b"),
+      3: REG("c"),
+    }) as object,
+    {
+      1: REG("a"),
+    },
+  )
+  assert.deepEqual(snapshotPolicy({ rtmrs }).rtmrs, {
+    1: REG("a"),
+    2: REG("b"),
+    3: REG("c"),
+  })
+})
+
+test("pinPolicies is copied by index, not by its iterator", () => {
+  const pinPolicies = [DIGEST]
+  const other = [`sha256:${"b".repeat(64)}`]
+  pinPolicies[Symbol.iterator] = other.values.bind(other)
+  assert.deepEqual(snapshotPolicy({ pinPolicies }).pinPolicies, [DIGEST])
+})
+
+test("an image tuple with inherited registers keeps all three", () => {
+  const tdxImage = Object.create({
+    mrtd: REG("a"),
+    rtmr1: REG("b"),
+    rtmr2: REG("c"),
+  }) as TdxImage
+  assert.deepEqual(snapshotPolicy({ tdxImage }).tdxImage, {
+    mrtd: REG("a"),
+    rtmr1: REG("b"),
+    rtmr2: REG("c"),
+  })
 })

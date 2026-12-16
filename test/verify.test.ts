@@ -2381,6 +2381,45 @@ test("verifyEvidence ignores nonceBound set after the check started", async () =
   assert.match(r.notProven[0], /current policy history/)
 })
 
+test("verifyEvidence ignores tdxImage edits made after the check started", async () => {
+  const pin = await allowlistPin()
+  const options = () =>
+    withCollateral<VerifyEvidenceOptions>({
+      platform: "tdx",
+      tdxImage: {
+        ...TDX_IMAGE,
+      },
+      expectedRtmr3: TDX_RTMR3,
+      measuredPolicies: [pin],
+    })
+  const verifiers = quoting({
+    history: [pin],
+  })
+  const want = await verifyEvidenceWithAnyTime(verifiers, await tdxEvidence(), options())
+  const edits: ((opts: VerifyEvidenceOptions) => void)[] = [
+    (opts) => {
+      Object.assign(opts.tdxImage ?? {}, {
+        rtmr1: "00".repeat(48),
+      })
+    },
+    (opts) => {
+      delete opts.tdxImage
+    },
+  ]
+  for (const edit of edits) {
+    const opts = options()
+    const r = await verifyEvidenceWithAnyTime(
+      changingWhilePending(verifiers, () => {
+        edit(opts)
+      }),
+      await tdxEvidence(),
+      opts,
+    )
+    assert.deepEqual(r.rtmrsPinned, want.rtmrsPinned)
+    assert.deepEqual(r.warnings, want.warnings)
+  }
+})
+
 test("an az-tdx policy history stays partial: the vTPM nonce does not date the TD quote", async () => {
   const pin = await allowlistPin()
   const verifiers = quoting({

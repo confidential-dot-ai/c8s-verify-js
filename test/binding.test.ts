@@ -9,6 +9,7 @@ import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { runInNewContext } from "node:vm"
 
 import {
   verifyHardware,
@@ -163,6 +164,51 @@ test("an RTMR[3] binding pin reads indexed entries, not a custom iterator", asyn
     },
   })
   assert.deepEqual(r.rtmr3Extends, manifest.digests)
+})
+
+test("an RTMR[3] binding pin reads extends once", async () => {
+  let reads = 0
+  const r = await verifyEvidence(EVIDENCE, {
+    ...PINNED,
+    rtmr3Binding: {
+      anchor: ANCHOR,
+      get extends() {
+        reads += 1
+        return reads === 1 ? manifest.digests : []
+      },
+    },
+  })
+  assert.deepEqual(r.rtmr3Extends, manifest.digests)
+})
+
+test("an RTMR[3] binding pin takes anchor bytes from another realm", async () => {
+  const foreign = (type: string, bytes: Uint8Array) =>
+    runInNewContext(`new ${type}(bytes)`, {
+      bytes: [...bytes],
+    }) as Uint8Array
+  const r = await verifyEvidence(EVIDENCE, {
+    ...PINNED,
+    rtmr3Binding: {
+      anchor: foreign("Uint8Array", read("anchor.pem")),
+      extends: manifest.digests,
+    },
+  })
+  assert.deepEqual(r.rtmr3Extends, manifest.digests)
+  for (const anchor of [
+    foreign("Uint8Array", new Uint8Array()),
+    foreign("Uint16Array", read("anchor.pem")),
+  ]) {
+    await assert.rejects(
+      verifyEvidence(EVIDENCE, {
+        ...PINNED,
+        rtmr3Binding: {
+          anchor,
+          extends: manifest.digests,
+        },
+      }),
+      code("invalid_request"),
+    )
+  }
 })
 
 test("an RTMR[3] binding pin with a missing or accessor entry is refused", async () => {
