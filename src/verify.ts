@@ -15,9 +15,12 @@ import {
 import { C8sVerifyError, fail } from "./errors.js";
 import { snpReportVersion, toWasmEvidence, type Evidence } from "./hcl.js";
 import {
+  BINDING_ATTEST_LB,
   BINDING_ATTEST_PQ,
   ROUTE_DIGEST_BYTES,
+  SERVING_LEAF_SHA256_BYTES,
   identityTranscriptHash,
+  lbTranscriptHash,
   selectPinnedCA,
   verifyMeshIdentityProof,
   type MeshIdentityProof,
@@ -334,12 +337,17 @@ export interface AttestationBundle {
   ta_cert_pem: string;
   /** Nonempty public TLS credential mode, included verbatim in the identity transcript. */
   front_door_mode: string;
-  /** Echo of the client's X-Wing encapsulation key (base64url, 1216 bytes). */
-  xwing_ek: string;
-  /** The server's X-Wing ciphertext (base64url, 1120 bytes). */
-  xwing_ct: string;
-  /** The session identifier (base64url, 16 bytes), committed by report_data. */
-  session_id: string;
+  /** attest-pq: echo of the client's X-Wing encapsulation key (base64url, 1216 bytes). */
+  xwing_ek?: string;
+  /** attest-pq: the server's X-Wing ciphertext (base64url, 1120 bytes). */
+  xwing_ct?: string;
+  /** attest-pq: the session identifier (base64url, 16 bytes), committed by report_data. */
+  session_id?: string;
+  /**
+   * attest-lb: SHA-256 (base64url) of the serving TLS leaf the router
+   * presents, committed by report_data.
+   */
+  serving_leaf_sha256?: string;
   /**
    * SHA-256 of the route manifest the router had applied (64 lowercase hex),
    * committed by the transcript.
@@ -1400,22 +1408,61 @@ function isMeshIdentityProof(proof: MeshIdentityProof | undefined): proof is Mes
   );
 }
 
+/**
+ * What a handshake's transcript commits besides the mesh chain and route
+ * digest: the attest-pq key exchange, or the attest-lb serving leaf.
+ */
+type HandshakeBinding =
+  | { version: typeof BINDING_ATTEST_PQ; keyExchange: KeyExchangeEcho }
+  | { version: typeof BINDING_ATTEST_LB; servingLeafSha256: Uint8Array };
+
+function transcriptOf(
+  binding: HandshakeBinding,
+  frontDoorMode: string,
+  nonce: Uint8Array,
+  leafDer: Uint8Array,
+  caDer: Uint8Array,
+  routeDigest: Uint8Array,
+): Promise<Uint8Array> {
+  if (binding.version === BINDING_ATTEST_LB) {
+    return lbTranscriptHash(
+      frontDoorMode,
+      nonce,
+      binding.servingLeafSha256,
+      leafDer,
+      caDer,
+      routeDigest,
+    );
+  }
+  const { xwingEk, xwingCt, sessionId } = binding.keyExchange;
+  return identityTranscriptHash(
+    frontDoorMode,
+    xwingEk,
+    xwingCt,
+    sessionId,
+    nonce,
+    leafDer,
+    caDer,
+    routeDigest,
+  );
+}
+
 async function prepareIdentity(
   bundle: AttestationBundle,
-  keyExchange: KeyExchangeEcho,
+  binding: HandshakeBinding,
   nonce: Uint8Array,
   policy: VerifyPolicy,
   warnings: string[],
 ): Promise<PreparedIdentity> {
-  // Exactly the attest-pq binding id: an attest-lb response (native-client
-  // sibling protocol) or a stale pre-cutover c8s-verify/v1 bundle carries
-  // otherwise-valid evidence for a DIFFERENT trust decision, so both are
+  // Exactly the binding id the caller's endpoint selects: the other
+  // protocol's bundle, or a stale pre-cutover c8s-verify/v1 bundle, carries
+  // otherwise-valid evidence for a DIFFERENT trust decision, so it is
   // rejected here rather than adapted to.
-  if (bundle?.version !== BINDING_ATTEST_PQ) {
+  if (bundle?.version !== binding.version) {
     fail(
       "identity_binding",
       `attestation response has version ${JSON.stringify(bundle?.version)}, ` +
-        `want ${BINDING_ATTEST_PQ}`,
+        `want ${binding.version}`,
     );
   }
   if (!isMeshIdentityProof(bundle.identity_proof)) {
@@ -1476,11 +1523,9 @@ async function prepareIdentity(
     }
   }
   const chain = await verifyCertChain(leafBlocks[0], selectedCA, { at: policy.at });
-  const transcript = await identityTranscriptHash(
+  const transcript = await transcriptOf(
+    binding,
     bundle.front_door_mode,
-    keyExchange.xwingEk,
-    keyExchange.xwingCt,
-    keyExchange.sessionId,
     nonce,
     chain.leaf.der,
     chain.ca.der,
@@ -1662,14 +1707,149 @@ export async function verifyAttestationWith(
   policy: VerifyPolicy,
   expectedXwingEk?: Uint8Array,
 ): Promise<AttestationResult> {
+  let keyExchange!: KeyExchangeEcho;
+  const { transcript, verdict } = await verifyBundle(
+    verifiers,
+    bundle,
+    nonce,
+    policy,
+    () => {
+      keyExchange = decodeKeyExchange(bundle, nonce, expectedXwingEk);
+      return { version: BINDING_ATTEST_PQ, keyExchange };
+    },
+    expectedXwingEk !== undefined,
+  );
+  return { ...verdict, keyAgreementContext: transcript, keyExchange };
+}
+
+/** An attest-lb verdict: everything an attest-pq one carries except the key exchange. */
+export interface LBAttestationResult extends Omit<
+  AttestationResult,
+  "keyAgreementContext" | "keyExchange"
+> {
+  /**
+   * Lowercase hex SHA-256 of the serving TLS leaf the evidence binds. The
+   * verdict speaks only for TLS connections that present exactly this leaf:
+   * a client that reuses it must compare every connection's leaf to it.
+   */
+  servingLeafSha256: string;
+}
+
+export interface AttestLBOptions {
+  /**
+   * SHA-256 of the serving leaf the caller saw on its own TLS connection.
+   * The bundle must name exactly this leaf. Omitted, the verdict binds the
+   * leaf the bundle names, which the caller must then pin.
+   */
+  observedServingLeafSha256?: Uint8Array;
+  /**
+   * The caller generated `nonce` just now and fetched the bundle with it.
+   * Only a live check counts as fresh for the measured policy history; omit
+   * when re-verifying a saved bundle.
+   */
+  live?: boolean;
+}
+
+/**
+ * Verify an attest-lb bundle end to end: the same evidence, measurement,
+ * mesh-identity, route and workload checks as {@link verifyAttestation}, with
+ * a transcript that binds the router's serving TLS leaf instead of a key
+ * exchange. Only TEE-held serving keys (front-door mode `ta` or `acme`) are
+ * accepted: a host-visible key could terminate TLS outside the TEE.
+ */
+export function verifyAttestLB(
+  bundle: AttestationBundle,
+  nonce: Uint8Array,
+  policy: VerifyPolicy,
+  opts?: AttestLBOptions,
+): Promise<LBAttestationResult> {
+  return verifyAttestLBWith(WASM, bundle, nonce, policy, opts);
+}
+
+/** {@link verifyAttestLB} over the given hardware verifiers. */
+export async function verifyAttestLBWith(
+  verifiers: Verifiers,
+  bundle: AttestationBundle,
+  nonce: Uint8Array,
+  policy: VerifyPolicy,
+  opts: AttestLBOptions = {},
+): Promise<LBAttestationResult> {
+  let servingLeafSha256!: Uint8Array;
+  const { verdict } = await verifyBundle(
+    verifiers,
+    bundle,
+    nonce,
+    policy,
+    () => {
+      servingLeafSha256 = decodeServingLeaf(bundle, nonce, opts.observedServingLeafSha256);
+      return { version: BINDING_ATTEST_LB, servingLeafSha256 };
+    },
+    opts.live === true,
+  );
+  return { ...verdict, servingLeafSha256: bytesToHex(servingLeafSha256) };
+}
+
+function decodeServingLeaf(
+  bundle: AttestationBundle,
+  nonce: Uint8Array,
+  observed: Uint8Array | undefined,
+): Uint8Array {
+  if (typeof bundle?.nonce !== "string" || typeof bundle?.serving_leaf_sha256 !== "string") {
+    fail("invalid_request", "attest-lb bundle is missing nonce or serving_leaf_sha256 fields");
+  }
+  let echoed: Uint8Array;
+  let named: Uint8Array;
+  try {
+    echoed = base64UrlToBytes(bundle.nonce);
+    named = base64UrlToBytes(bundle.serving_leaf_sha256);
+  } catch (cause) {
+    fail("invalid_request", "attest-lb bundle nonce or serving_leaf_sha256 is not base64url", {
+      cause,
+    });
+  }
+  if (!constantTimeEqual(echoed, nonce)) {
+    fail("nonce_mismatch", "attestation bundle nonce does not match the nonce we sent");
+  }
+  if (named.length !== SERVING_LEAF_SHA256_BYTES) {
+    fail("identity_binding", "attest-lb serving_leaf_sha256 is not a SHA-256 digest");
+  }
+  if (observed !== undefined && !constantTimeEqual(named, observed)) {
+    fail(
+      "identity_binding",
+      "attest-lb bundle names a serving leaf other than the one observed on the connection",
+    );
+  }
+  if (bundle.front_door_mode !== "ta" && bundle.front_door_mode !== "acme") {
+    fail(
+      "identity_binding",
+      `attest-lb requires a TEE-held serving key (front-door mode ta or acme), got ${JSON.stringify(bundle.front_door_mode)}`,
+    );
+  }
+  return named;
+}
+
+type BundleVerdict = Omit<AttestationResult, "keyAgreementContext" | "keyExchange">;
+
+/**
+ * The checks both handshakes share. `bind` decodes the handshake-specific
+ * half of the bundle once the policy is known to be valid; `live` says the
+ * caller fetched the bundle with its own fresh nonce just now.
+ */
+async function verifyBundle(
+  verifiers: Verifiers,
+  bundle: AttestationBundle,
+  nonce: Uint8Array,
+  policy: VerifyPolicy,
+  bind: () => HandshakeBinding,
+  live: boolean,
+): Promise<{ transcript: Uint8Array; verdict: BundleVerdict }> {
   const pins = validatePolicy(policy);
   const rtmr3 = pins.registers.rtmr3;
   const warnings: string[] = [];
   const wantPlatform = policy.platform ?? "snp";
   const acceptedTcb = validateCollateralPolicy(wantPlatform, policy);
   const requireFreshness = policy.requireFreshness !== false;
-  const keyExchange = decodeKeyExchange(bundle, nonce, expectedXwingEk);
-  const identity = await prepareIdentity(bundle, keyExchange, nonce, policy, warnings);
+  const identity = await prepareIdentity(bundle, bind(), nonce, policy, warnings);
   // `generation` is the one responder-supplied field that reaches a verdict.
   // The verifier picks the VEK chain from the report itself; the declared
   // generation must name that chain, and a pin makes a disagreement a stated
@@ -1748,7 +1928,7 @@ export async function verifyAttestationWith(
   const sandboxId = enforceSandboxId(identity.chain.leaf, policy.sandboxId);
   // Only a live check binds the quote to this nonce: a saved bundle may
   // predate a policy the operator pushed since.
-  const fresh = requireFreshness && expectedXwingEk !== undefined;
+  const fresh = requireFreshness && live;
   const notProven =
     rtmr3 === undefined
       ? []
@@ -1788,7 +1968,7 @@ export async function verifyAttestationWith(
     );
   }
 
-  return {
+  const verdict: BundleVerdict = {
     ok: true,
     platform: result.platform,
     measurement,
@@ -1796,8 +1976,6 @@ export async function verifyAttestationWith(
     reportDataMatch,
     identityBound: reportDataMatch === true,
     ...(tdxTcb !== undefined ? { tdxTcb } : {}),
-    keyAgreementContext: identity.transcript,
-    keyExchange,
     frontDoorMode: identity.frontDoorMode,
     routeDigest: identity.routeDigest,
     routePolicy: policy.routeDigests === undefined ? "unverified" : "pinned",
@@ -1812,6 +1990,7 @@ export async function verifyAttestationWith(
     ...(sandboxId !== undefined ? { sandboxId } : {}),
     warnings,
   };
+  return { transcript: identity.transcript, verdict };
 }
 
 /**

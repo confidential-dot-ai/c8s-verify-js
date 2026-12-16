@@ -28,6 +28,8 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./wasm": "./dist/wasm/attestation_wasm_bg.wasm",
+    "./wasm/attestation_wasm_bg.wasm": "./dist/wasm/attestation_wasm_bg.wasm",
     "./package.json": "./package.json"
   },
   "types": "./dist/index.d.ts",

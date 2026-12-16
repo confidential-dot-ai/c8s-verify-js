@@ -18,7 +18,7 @@ import type { AttestationBundle, Verifiers } from "../src/verify.js";
 import { collateralNeeded, verifyEnvelope } from "../src/wasm-loader.js";
 import type { Evidence } from "../src/hcl.js";
 import { decodePEM } from "../src/pem.js";
-import { mintIdentityProof } from "./mint-identity.js";
+import { mintIdentityProof, mintLBIdentityProof } from "./mint-identity.js";
 
 // Run from source via tsx (see package.json); this file lives at test/, so the
 // repo root is one directory up (test/ -> repo root).
@@ -160,6 +160,47 @@ export async function buildBundle(
     meshCaPem,
     transcript: minted.transcript,
   };
+}
+
+/**
+ * Build an attest-lb bundle bound to `nonce`, mirroring ta-attest's
+ * handleAttestLB: the transcript commits `servingLeafSha256` (the leaf nginx
+ * presents) where attest-pq commits the key exchange. `signedServingLeafSha256`
+ * overrides what the proof signs, so a test can serve a bundle naming another
+ * leaf than the one its transcript commits.
+ */
+export async function buildLBBundle(
+  nonce: Uint8Array,
+  servingLeafSha256: Uint8Array,
+  opts: {
+    evidence?: Evidence;
+    platform?: string;
+    frontDoorMode?: string;
+    signedServingLeafSha256?: Uint8Array;
+    routeDigest?: Uint8Array;
+  } = {},
+): Promise<{ bundle: AttestationBundle; meshCaPem: string }> {
+  const fixtures = await loadFixtures();
+  const frontDoorMode = opts.frontDoorMode ?? "acme";
+  const minted = await mintLBIdentityProof(
+    frontDoorMode,
+    nonce,
+    opts.signedServingLeafSha256 ?? servingLeafSha256,
+    fixtures.leafDer,
+    fixtures.caDer,
+    opts.routeDigest ?? TEST_ROUTE_DIGEST,
+    fixtures.leafKeyPem,
+  );
+  const bundle: AttestationBundle = {
+    ...minted.bundleFields,
+    platform: opts.platform ?? "snp",
+    generation: "genoa",
+    nonce: bytesToBase64Url(nonce),
+    evidence: JSON.parse(JSON.stringify(opts.evidence ?? fixtures.snpEvidence)) as Evidence,
+    ta_cert_pem: fixtures.leafPem.trim() + "\n" + fixtures.meshCaPem.trim() + "\n",
+    serving_leaf_sha256: bytesToBase64Url(servingLeafSha256),
+  };
+  return { bundle, meshCaPem: fixtures.meshCaPem };
 }
 
 /** How {@link quoting} reports the checks it stands in for. */

@@ -17,8 +17,9 @@ import {
   deriveChannel,
   deriveRawKeySchedule,
 } from "../src/keyagreement.js";
-import { identityTranscriptHash } from "../src/identity.js";
+import { identityTranscriptHash, lbTranscriptHash } from "../src/identity.js";
 import { bytesToHex, hexToBytes } from "../src/base64.js";
+import { createHash } from "node:crypto";
 
 interface ChannelVectors {
   front_door_mode: string;
@@ -107,4 +108,42 @@ test("channel golden vectors match the Go implementation byte for byte", async (
     v.response_plaintext_hex,
     "response plaintext",
   );
+});
+
+interface LBTranscriptVector {
+  description: string;
+  front_door_mode: string;
+  nonce_b64: string;
+  serving_leaf_der_b64: string;
+  mesh_leaf_der_b64: string;
+  mesh_ca_der_b64: string;
+  route_digest_b64: string;
+  report_data_b64: string;
+}
+
+const LB_VECTORS = join(
+  dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "test-vectors",
+  "attest_lb_transcript_vectors.json",
+);
+
+test("attest-lb transcript golden vectors match the Go implementation", async () => {
+  const vectors = JSON.parse(await readFile(LB_VECTORS, "utf8")) as LBTranscriptVector[];
+  assert.ok(vectors.length > 0);
+  const b64 = (s: string) => new Uint8Array(Buffer.from(s, "base64"));
+  for (const v of vectors) {
+    const servingLeafSha256 = new Uint8Array(
+      createHash("sha256").update(b64(v.serving_leaf_der_b64)).digest(),
+    );
+    const got = await lbTranscriptHash(
+      v.front_door_mode,
+      b64(v.nonce_b64),
+      servingLeafSha256,
+      b64(v.mesh_leaf_der_b64),
+      b64(v.mesh_ca_der_b64),
+      b64(v.route_digest_b64),
+    );
+    assert.equal(bytesToHex(got), bytesToHex(b64(v.report_data_b64)), v.description);
+  }
 });

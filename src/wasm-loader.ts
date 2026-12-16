@@ -9,7 +9,9 @@ import initWasm, {
   type InitInput,
 } from "./wasm/attestation_wasm.js";
 
-const WASM_URL = new URL("./wasm/attestation_wasm_bg.wasm", import.meta.url);
+// Resolved only when discovery runs: runtimes without a module URL (Cloudflare
+// Workers) import the .wasm themselves and pass it to initVerifier.
+const wasmUrl = () => new URL("./wasm/attestation_wasm_bg.wasm", import.meta.url);
 
 let initialised: Promise<void> | null = null;
 
@@ -28,10 +30,10 @@ export function initVerifier(input?: InitInput): Promise<void> {
     }
     if (isNode) {
       const { readFile } = await import("node:fs/promises");
-      const bytes = await readFile(WASM_URL);
+      const bytes = await readFile(wasmUrl());
       await initWasm({ module_or_path: bytes });
     } else {
-      await initWasm({ module_or_path: WASM_URL });
+      await initWasm({ module_or_path: wasmUrl() });
     }
   })();
   return initialised;

@@ -131,12 +131,26 @@ established server-side when the response leaves — the exchange completes in
 one round trip.
 
 A sibling endpoint, `GET /.well-known/c8s/attest-lb?nonce=…` (binding id
-`c8s/attest-lb/v1`), exists for **native clients only**: it binds the exact
-outer TLS serving leaf into the hardware evidence and authorizes ordinary TLS
-after per-handshake verification. Browsers cannot see peer certificates, so
-`c8s-verify-js` neither implements it nor accepts its response shape — a bundle
-whose `version` is not exactly `c8s/attest-pq/v1` is rejected even when its
-evidence is otherwise valid.
+`c8s/attest-lb/v1`), binds the outer TLS serving leaf into the hardware
+evidence instead of a key exchange. It is served only when that leaf's key is
+TEE-held (front-door mode `ta` or `acme`), and is for clients whose transport
+exposes the server certificate. Browsers and `fetch()` do not, so a browser
+cannot use it. Its transcript is
+
+```
+SHA-384( LP("c8s/attest-lb/v1") || LP(front_door_mode) || LP(nonce) ||
+         LP(SHA-256(serving_leaf_DER)) || LP(SHA-256(mesh_leaf_DER)) ||
+         LP(SHA-256(mesh_CA_DER)) || LP(route_digest) )
+```
+
+and the response carries `serving_leaf_sha256` (base64url) in place of
+`xwing_ek`, `xwing_ct` and `session_id`; everything else (evidence, mesh chain,
+identity proof, route digest, measured policies) is the attest-pq bundle.
+`verifyAttestLB` / `C8sClient.attestLB` run every attest-pq check on it and
+return the serving leaf hash the verdict speaks for. A client then pins that
+hash on each TLS connection it rides. Each verifier accepts only its own
+binding id, so an attest-lb bundle never opens a channel and an attest-pq
+bundle never authorizes TLS.
 
 #### Router version compatibility
 
@@ -294,19 +308,23 @@ failure:
 | F5 | The claims carry numeric `iat` and `exp` with `exp` − `iat` in (0, 300] seconds (c8s `MaxTokenValidity`, both truncated to whole seconds), `htm` `PUT`, `htu` `/routes`, and `pbh`, the unpadded base64url SHA-256 of the decoded manifest bytes. Whether `exp` or `nbf` has passed is not checked: the token authorized a past write. | `route_manifest_denied` |
 | F6 | The manifest bytes satisfy the `c8s.routes/v1` schema of c8s `pkg/routes`. | `route_manifest_denied` |
 
-Then the connection is checked in this order:
+Then the connection is checked in this order (the same C1–C4 steps, including
+the below-floor single retry and floor raising, apply to `attest-lb` once its
+transcript verifies; `attest-lb` derives no channel and creates no router
+session):
 
 | Step | Check | Error code |
 |---|---|---|
 | C1 | SHA-256 of the first manifest equals the transcript's `route_digest`. If not, the client fetches once more (F1–F6) and continues with that manifest. A first fetch that fails F1–F6 is final, as in `c8s verify`. | — |
 | C2 | The re-fetched manifest's digest equals the transcript's `route_digest`. | `route_denied` |
-| C3 | After the channel is derived, the manifest's revision is not below the client's floor. If it is, the whole connection is retried once, since a replica may lag behind; a second failure is final, with `details.reason` `below_floor`. | `route_manifest_denied` |
+| C3 | After the channel is derived (or after the transcript verifies, for `attest-lb`), the manifest's revision is not below the client's floor. If it is, the whole handshake is retried once, since a replica may lag behind; a second failure is final, with `details.reason` `below_floor`. | `route_manifest_denied` |
 | C4 | A manifest at the floor's revision has the floor's digest. Not retried; `details.reason` `revision_conflict`. | `route_manifest_denied` |
 
 An accepted manifest then raises the floor; rollback is decided by the floor
-alone. A connection refused after admission leaves its router session unused
-until the idle TTL retires it. `Session.fetch` refuses with `route_unmatched` a request whose sealed
-`Host` and path the manifest routes to no backend, under the router's
+alone. For `attest-pq`, a connection refused after admission leaves its router
+session unused until the idle TTL retires it (no session is created for
+`attest-lb`). `Session.fetch` refuses with `route_unmatched` a request whose
+sealed `Host` and path the manifest routes to no backend, under the router's
 matching rules (reserved router paths are not applied).
 
 The transcript's `"c8s-verify/v1"` domain tag is the original protocol name and
@@ -777,7 +795,7 @@ Any failure aborts before the over-encryption channel is established. The policy
 rejects an empty measurement allowlist, the absence of both anchors (a mesh-CA
 pin and pinned allowlist bytes), `requireFreshness: false` without a mesh-CA
 pin, or any version other than `c8s/attest-pq/v1` — including `c8s/attest-lb/v1`
-and the retired `c8s-verify/v1`. Freshness enforcement defaults to true. The
+(verified by `verifyAttestLB` instead) and the retired `c8s-verify/v1`. Freshness enforcement defaults to true. The
 recorded-evidence demo pins `meshCaPem` and sets `requireFreshness: false`. The
 client verifies the mesh leaf’s signature over the new transcript hash and uses
 that hash as the HKDF salt. The recorded
