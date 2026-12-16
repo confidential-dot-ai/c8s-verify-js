@@ -468,6 +468,63 @@ const r = await verifySnpEvidence(evidence, {
 console.log(r.measurement, r.reportDataMatch, r.claims);
 ```
 
+## Sharing a session with other senders
+
+A sender that cannot run the handshake, such as a Cloudflare Worker serving
+requests, can send through a session that another party verified. Connect
+with `shareable: true` and hand `session.share()` to it:
+
+```js
+const session = await client.connect({ shareable: true });
+const shared = session.share(); // plain JSON: store or send it as a secret
+```
+
+`shared` holds a format version, the session ID, the request secret (both
+base64url) and the handshake time in Unix seconds. It never holds the
+exporter. A session connected without `shareable` keeps its request secret
+only as a non-extractable WebCrypto key, and `share()` throws
+`invalid_request`; an ended session throws `channel_error`.
+
+The holder imports `@confidential.ai/c8s-verify/holder`, whose module graph
+needs only `fetch`, WebCrypto and streams: no WASM, no ML-KEM, no Node
+built-in.
+
+```js
+import { openHolder } from "@confidential.ai/c8s-verify/holder";
+
+const holder = await openHolder(shared, { baseUrl: "https://lb.example.com" });
+const res = await holder.fetch("/v1/chat", { method: "POST", body: prompt });
+```
+
+`holder.fetch` behaves as `session.fetch`, except that it checks no route
+manifest. Options: `prefix`, `fetch`, `maxAgeSeconds` (default 5 hours, the
+router's default) and `now`. `openHolder` validates the object strictly and
+refuses, with `channel_error`, a session past its deadline: the maximum age
+after the handshake, and never later than the maximum age after the holder
+opened it.
+
+Know what you hand out:
+
+- **Trust.** A holder runs no attestation and has no exporter. It relies on
+  the verdict of the party that shared the session.
+- **Secrecy.** Every holder can read and forge all of the session's traffic,
+  including other holders'. Keep the shared object as you would a key.
+- **Stopping.** Each holder stops using the session on its own on 401
+  `channel_error`, 503 `route_digest_changed` or 503 `router_digest_changed`,
+  on `holder.close()`, and from its deadline: it erases its request secret
+  and fails later requests without sending them. Closing one holder leaves
+  the others live; when the router ends the session, each holder learns it
+  from its own next request.
+- **Clocks.** Holders share no counter: the router orders requests by each
+  holder's timestamp. Their clocks must agree within 120 seconds, or the
+  router refuses the laggard's requests with 400 `request_replayed`.
+  `openHolder` refuses a handshake time more than 120 seconds ahead of its
+  clock.
+
+[`examples/cloudflare-worker/`](examples/cloudflare-worker/#shared-session-worker)
+runs the handshake on a cron, keeps the shared session in KV and sends through
+a holder at request time.
+
 ## Verifying from what the router publishes
 
 A C8s router (from confidential-kubernetes #2081) publishes its Trust Authority's chain at
@@ -590,7 +647,9 @@ See [`examples/cloudflare-worker/`](examples/cloudflare-worker/) for a
 Cloudflare Worker example demonstrating the background-cron + KV caching
 pattern over `fetch()` (note: because Workers `fetch()` cannot inspect the peer
 certificate, that example relies on Web PKI for the HTTPS leg and does not
-satisfy the leaf-pinning requirement above).
+satisfy the leaf-pinning requirement above). Its
+[shared session Worker](examples/cloudflare-worker/#shared-session-worker)
+seals traffic into an attest-pq session instead.
 
 ## Judging the node's policy history
 
