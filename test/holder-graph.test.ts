@@ -4,17 +4,16 @@
 
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { existsSync } from "node:fs"
 import { readFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 import { dirname, join, relative, resolve } from "node:path"
 import ts from "typescript"
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..")
-const SRC = join(ROOT, "src")
+const DIST = join(ROOT, "dist")
 
-/** Every module the emitted JavaScript of `entry` reaches, and every specifier it imports. */
-async function emittedGraph(entry: string): Promise<{ modules: string[]; bare: string[] }> {
+/** The JavaScript `npm run build` emits, by output path. */
+const emitted = (() => {
   const config = ts.getParsedCommandLineOfConfigFile(
     join(ROOT, "tsconfig.build.json"),
     {},
@@ -25,6 +24,17 @@ async function emittedGraph(entry: string): Promise<{ modules: string[]; bare: s
     },
   )
   assert.ok(config)
+  const out = new Map<string, string>()
+  ts.createProgram(config.fileNames, config.options).emit(undefined, (file, text) => {
+    if (file.endsWith(".js")) {
+      out.set(resolve(file), text)
+    }
+  })
+  return out
+})()
+
+/** Every module the emitted JavaScript of `entry` reaches, and every specifier it imports. */
+function emittedGraph(entry: string): { modules: string[]; bare: string[] } {
   const seen = new Set<string>()
   const bare = new Set<string>()
   const queue = [entry]
@@ -34,38 +44,44 @@ async function emittedGraph(entry: string): Promise<{ modules: string[]; bare: s
       continue
     }
     seen.add(file)
-    const { outputText } = ts.transpileModule(await readFile(file, "utf8"), {
-      compilerOptions: config.options,
-      fileName: file,
-    })
+    // Generated JavaScript (the WASM glue) is copied, not emitted: a leaf here.
+    const text = emitted.get(file)
+    if (text === undefined) {
+      continue
+    }
     // Static imports, re-exports, dynamic import() and require() alike.
-    for (const { fileName } of ts.preProcessFile(outputText, true, true).importedFiles) {
+    for (const { fileName } of ts.preProcessFile(text, true, true).importedFiles) {
       if (fileName.startsWith(".")) {
-        const target = resolve(dirname(file), fileName)
-        const source = target.replace(/\.js$/, ".ts")
-        // Generated JavaScript (the WASM glue) has no TypeScript source.
-        queue.push(existsSync(source) ? source : target)
+        queue.push(resolve(dirname(file), fileName))
       } else {
         bare.add(fileName)
       }
     }
   }
   return {
-    modules: [...seen].map((f) => relative(SRC, f)).sort(),
+    modules: [...seen].map((f) => relative(DIST, f)).sort(),
     bare: [...bare].sort(),
   }
 }
 
+/** The built file the package exports as `subpath`. */
+async function exported(subpath: string): Promise<string> {
+  const pkg = JSON.parse(await readFile(join(ROOT, "package.json"), "utf8")) as {
+    exports: Record<string, { default: string }>
+  }
+  return resolve(ROOT, pkg.exports[subpath].default)
+}
+
 test("the holder entry point imports no package, no Node built-in and no WASM", async () => {
-  const { modules, bare } = await emittedGraph(join(SRC, "holder.ts"))
+  const { modules, bare } = emittedGraph(await exported("./holder"))
   assert.deepEqual(bare, [], "packages or built-ins in the holder graph")
   assert.deepEqual(modules, [
-    "base64.ts",
-    "cbor.ts",
-    "crypto-env.ts",
-    "errors.ts",
-    "holder.ts",
-    "tunnel.ts",
+    "base64.js",
+    "cbor.js",
+    "crypto-env.js",
+    "errors.js",
+    "holder.js",
+    "tunnel.js",
   ])
 })
 
@@ -82,10 +98,10 @@ test("the package exports the holder entry point and stays side-effect free", as
 })
 
 test("the graph walk finds what the full client imports", async () => {
-  const { modules, bare } = await emittedGraph(join(SRC, "index.ts"))
+  const { modules, bare } = emittedGraph(await exported("."))
   const packages = bare.map((name) => name.split("/")[0])
   for (const dependency of ["mlkem-wasm", "yaml", "zod", "node:fs"]) {
     assert.ok(packages.includes(dependency), `${dependency} not found in ${bare.join(", ")}`)
   }
-  assert.ok(modules.includes("wasm-loader.ts"))
+  assert.ok(modules.includes("wasm-loader.js"))
 })
