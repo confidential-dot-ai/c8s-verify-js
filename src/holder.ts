@@ -12,16 +12,20 @@ import {
   DEFAULT_PREFIX,
   REQUEST_SECRET_BYTES,
   SESSION_ID_BYTES,
+  SESSION_MAX_AGE_LIMIT_SECONDS,
   SESSION_MAX_AGE_SECONDS,
   Tunnel,
   importRequestSecret,
+  type PreparedRequest,
   type RequestInit,
   type TunnelResponse,
 } from "./tunnel.js"
+import type { Expect } from "./envelope.js"
 
 export { C8sVerifyError } from "./errors.js"
 export type { C8sErrorCode } from "./errors.js"
-export type { RequestInit, TunnelResponse } from "./tunnel.js"
+export type { PreparedRequest, RequestInit, TunnelResponse } from "./tunnel.js"
+export type { Expect } from "./envelope.js"
 
 /** The only {@link SharedSession} format this version reads and writes. */
 export const SHARED_SESSION_VERSION = 1
@@ -42,6 +46,10 @@ export interface SharedSession {
   requestSecret: string
   /** The handshake time, in whole Unix seconds; the maximum age runs from it. */
   establishedAt: number
+  /** The bundle's `session_max_age` as the sharing session applied it, in seconds. */
+  maxAgeSeconds?: number
+  /** The bundle's `session_idle_ttl`, in seconds. */
+  idleTtlSeconds?: number
 }
 
 export interface HolderOptions {
@@ -50,7 +58,11 @@ export interface HolderOptions {
   /** The tunnel endpoint's path prefix; default `/.well-known/c8s`. */
   prefix?: string
   fetch?: typeof fetch
-  /** The session's maximum age in seconds; default 5 hours, the router's default. */
+  /**
+   * The session's maximum age in seconds when the shared object states none
+   * (default 5 hours, the router's default); a shorter value shortens it.
+   * At most 24 hours either way.
+   */
   maxAgeSeconds?: number
   /** The clock, in Unix seconds: request timestamps and the erasure deadline. */
   now?: () => number
@@ -66,15 +78,22 @@ export interface HolderOptions {
  * session's traffic, including other holders'.
  */
 export async function openHolder(shared: unknown, options: HolderOptions): Promise<Holder> {
-  const { sessionId, requestSecret, establishedAt } = parseShared(shared)
+  const parsed = parseShared(shared)
+  const { sessionId, requestSecret, establishedAt } = parsed
   if (options === null || typeof options !== "object") {
+    requestSecret.fill(0)
     fail("invalid_request", "holder options must be an object")
   }
-  const maxAge = options.maxAgeSeconds ?? SESSION_MAX_AGE_SECONDS
-  if (typeof maxAge !== "number" || !(maxAge > 0) || !Number.isFinite(maxAge)) {
+  const option = options.maxAgeSeconds
+  if (
+    option !== undefined &&
+    (typeof option !== "number" || !(option > 0) || !Number.isFinite(option))
+  ) {
     requestSecret.fill(0)
     fail("invalid_request", "maxAgeSeconds must be a positive number")
   }
+  const stated = parsed.maxAgeSeconds ?? option ?? SESSION_MAX_AGE_SECONDS
+  const maxAge = Math.min(stated, option ?? stated, SESSION_MAX_AGE_LIMIT_SECONDS)
   const now = options.now ?? (() => Date.now() / 1000)
   const at = now()
   if (establishedAt > at + CLOCK_SKEW_SECONDS) {
@@ -110,6 +129,8 @@ export async function openHolder(shared: unknown, options: HolderOptions): Promi
     baseUrl = baseUrl.slice(0, -1)
   }
   return new Holder(
+    maxAge,
+    parsed.idleTtlSeconds,
     new Tunnel({
       baseUrl,
       prefix: options.prefix ?? DEFAULT_PREFIX,
@@ -132,13 +153,37 @@ export class Holder {
   readonly sessionId: string
 
   /** @internal Use {@link openHolder}. */
-  constructor(private readonly tunnel: Tunnel) {
+  constructor(
+    /** Seconds after the handshake at which this holder erases the session, at most 24 hours. */
+    readonly maxAgeSeconds: number,
+    /** The bundle's `session_idle_ttl`, when the shared object carries it; only the router enforces it. */
+    readonly idleTtlSeconds: number | undefined,
+    private readonly tunnel: Tunnel,
+  ) {
     this.sessionId = tunnel.sessionId
   }
 
   /** Seal and send one request; the same contract as `Session.fetch`, without route admission. */
   fetch(path: string, init: RequestInit = {}): Promise<TunnelResponse> {
     return this.tunnel.fetch(path, init)
+  }
+
+  /** Seal a request without sending it; the same contract as `Session.prepare`. */
+  prepare(path: string, init: RequestInit = {}): Promise<PreparedRequest> {
+    return this.tunnel.prepare(path, init)
+  }
+
+  /**
+   * The digests later requests may be routed under, as `Session.expect`.
+   * Verifying a digest a refusal names needs the main entry point
+   * (`routerDigest`, the published routes): this one has no verifier.
+   */
+  get expect(): Expect | undefined {
+    return this.tunnel.expect
+  }
+
+  set expect(expect: Expect | undefined) {
+    this.tunnel.expect = expect
   }
 
   /** Why the session ended (`closed`, `expired` or the router's code), or undefined while live. */
@@ -153,23 +198,27 @@ export class Holder {
 }
 
 const FIELDS = ["version", "sessionId", "requestSecret", "establishedAt"]
+const OPTIONAL_FIELDS = ["maxAgeSeconds", "idleTtlSeconds"]
 
-/** Validate a shared object: exactly its fields, each of its type and length. */
+/** Validate a shared object: its fields and no other, each of its type and length. */
 function parseShared(shared: unknown): {
   sessionId: Uint8Array
   requestSecret: Uint8Array
   establishedAt: number
+  maxAgeSeconds?: number
+  idleTtlSeconds?: number
 } {
   if (shared === null || typeof shared !== "object" || Array.isArray(shared)) {
     fail("invalid_request", "a shared session must be an object")
   }
   const keys = Object.keys(shared)
-  const unknown = keys.filter((k) => !FIELDS.includes(k))
+  const unknown = keys.filter((k) => !FIELDS.includes(k) && !OPTIONAL_FIELDS.includes(k))
   const missing = FIELDS.filter((k) => !keys.includes(k))
   if (unknown.length > 0 || missing.length > 0) {
     fail(
       "invalid_request",
-      `a shared session has exactly the fields ${FIELDS.join(", ")}` +
+      `a shared session has the fields ${FIELDS.join(", ")}, optionally ` +
+        OPTIONAL_FIELDS.join(", ") +
         (missing.length > 0 ? `; missing ${missing.join(", ")}` : "") +
         (unknown.length > 0 ? `; unknown ${unknown.join(", ")}` : ""),
     )
@@ -185,10 +234,18 @@ function parseShared(shared: unknown): {
   if (typeof at !== "number" || !Number.isSafeInteger(at) || at < 0) {
     fail("invalid_request", "shared session establishedAt must be whole Unix seconds")
   }
+  for (const field of OPTIONAL_FIELDS) {
+    const seconds = s[field]
+    if (seconds !== undefined && (!Number.isSafeInteger(seconds) || (seconds as number) <= 0)) {
+      fail("invalid_request", `shared session ${field} must be a positive whole number of seconds`)
+    }
+  }
   return {
     sessionId: strictBase64Url(s.sessionId, SESSION_ID_BYTES, "sessionId"),
     requestSecret: strictBase64Url(s.requestSecret, REQUEST_SECRET_BYTES, "requestSecret"),
     establishedAt: at,
+    maxAgeSeconds: s.maxAgeSeconds as number | undefined,
+    idleTtlSeconds: s.idleTtlSeconds as number | undefined,
   }
 }
 

@@ -967,8 +967,9 @@ export class Session {
   }
 
   /**
-   * Hand the session to other holders: the session ID, the request secret and
-   * the handshake time, as plain JSON for `openHolder` of
+   * Hand the session to other holders: the session ID, the request secret,
+   * the handshake time, `maxAgeSeconds` and `idleTtlSeconds` (when the bundle
+   * stated it), as plain JSON for `openHolder` of
    * `@confidential.ai/c8s-verify/holder`. Never the exporter. Every holder can
    * read and forge all of the session's traffic, and relies on this session's
    * attestation. Throws `invalid_request` unless the session was connected
@@ -991,6 +992,10 @@ export class Session {
       sessionId: this.sessionId,
       requestSecret: bytesToBase64Url(this.shareableSecret),
       establishedAt: Math.floor(this.establishedAt),
+      maxAgeSeconds: this.maxAgeSeconds,
+      ...(this.idleTtlSeconds !== undefined && {
+        idleTtlSeconds: this.idleTtlSeconds,
+      }),
     }
   }
 }

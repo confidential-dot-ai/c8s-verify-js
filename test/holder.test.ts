@@ -7,9 +7,10 @@ import assert from "node:assert/strict"
 import { Session } from "../src/index.js"
 import { Holder, openHolder, type HolderOptions, type SharedSession } from "../src/holder.js"
 import { base64UrlToBytes, bytesToBase64Url, utf8ToBytes } from "../src/base64.js"
-import { cborDecode, cborEncode } from "../src/cbor.js"
+import { cborEncode } from "../src/cbor.js"
 import { C8sVerifyError } from "../src/errors.js"
 import { deriveSession } from "../src/keyagreement.js"
+import type { Refusal } from "../src/envelope.js"
 import { TunnelServer } from "../src/tunnel-server.js"
 import type { AttestationResult } from "../src/verify.js"
 
@@ -27,18 +28,39 @@ interface Router {
   paths: string[]
   /** Set to answer every later request with this outer error. */
   fail?: Outer
+  /** Set to refuse every later request it accepts with this sealed refusal. */
+  refuse?: Refusal
+  /** The expected digests of the requests the router opened, in order. */
+  expects: unknown[]
   fetch: typeof fetch
 }
 
 /** A stub router for one session that echoes each request's path. */
-function router(sessionId: Uint8Array, requestSecret: CryptoKey): Router {
-  const server = new TunnelServer(sessionId, requestSecret)
+function router(sessionId: Uint8Array, requestSecret: CryptoKey, clock: { now: number }): Router {
+  const server = new TunnelServer(sessionId, requestSecret, {
+    now: () => clock.now,
+  })
   const r: Router = {
     paths: [],
+    expects: [],
     fetch: async (_input, init) => {
-      const opened = await server.openRequest(init?.body as Uint8Array)
-      const { path } = cborDecode(opened.plaintext) as { path: string }
+      const admission = await server.accept(init?.body as Uint8Array)
+      if ("unsealed" in admission) {
+        return Response.json(
+          {
+            error: admission.unsealed.code,
+          },
+          {
+            status: admission.unsealed.status,
+          },
+        )
+      }
+      if ("refused" in admission) {
+        return new Response(admission.refused)
+      }
+      const { path, expect } = admission.request
       r.paths.push(path)
+      r.expects.push(expect)
       if (r.fail !== undefined) {
         return Response.json(
           {
@@ -50,7 +72,10 @@ function router(sessionId: Uint8Array, requestSecret: CryptoKey): Router {
           },
         )
       }
-      const writer = await server.respond(opened)
+      const writer = admission.writer
+      if (r.refuse !== undefined) {
+        return new Response(await writer.refuse(r.refuse))
+      }
       return new Response(
         new Blob([
           await writer.head(
@@ -76,17 +101,20 @@ interface Setup {
   raw?: Uint8Array
 }
 
-async function setup(shareable = true): Promise<Setup> {
+async function setup(
+  shareable = true,
+  lifetimes: { maxAgeSeconds?: number; idleTtlSeconds?: number } = {},
+): Promise<Setup> {
   const sessionId = crypto.getRandomValues(new Uint8Array(16))
   const { requestSecret, exporter, rawRequestSecret } = await deriveSession(
     crypto.getRandomValues(new Uint8Array(32)),
     new Uint8Array(48).fill(0x33),
     shareable,
   )
-  const r = router(sessionId, requestSecret)
   const clock = {
     now: NOW,
   }
+  const r = router(sessionId, requestSecret, clock)
   const session = new Session({
     baseUrl: "https://lb.test",
     prefix: "/.well-known/c8s",
@@ -98,6 +126,7 @@ async function setup(shareable = true): Promise<Setup> {
     establishedAt: NOW,
     now: () => clock.now,
     shareableSecret: rawRequestSecret,
+    ...lifetimes,
   })
   return {
     session,
@@ -123,10 +152,12 @@ test("a shared session reopens as a holder that reaches the same router", async 
   const shared = s.session.share()
   assert.deepEqual(Object.keys(shared).sort(), [
     "establishedAt",
+    "maxAgeSeconds",
     "requestSecret",
     "sessionId",
     "version",
   ])
+  assert.equal(shared.maxAgeSeconds, MAX_AGE)
   assert.equal(shared.version, 1)
   assert.equal(shared.sessionId, s.session.sessionId)
   assert.equal(shared.establishedAt, NOW)
@@ -159,6 +190,135 @@ test("two holders send concurrently on one session", async () => {
   )
   assert.deepEqual(bodies, paths)
   assert.equal(s.router.paths.length, paths.length)
+})
+
+test("share() carries the bundle's lifetimes and the holder applies them", async () => {
+  const s = await setup(true, {
+    maxAgeSeconds: 600,
+    idleTtlSeconds: 300,
+  })
+  const shared = s.session.share()
+  assert.equal(shared.maxAgeSeconds, 600)
+  assert.equal(shared.idleTtlSeconds, 300)
+  const holder = await openHolder(shared, holderOptions(s))
+  assert.equal(holder.maxAgeSeconds, 600)
+  assert.equal(holder.idleTtlSeconds, 300)
+  s.clock.now = NOW + 599
+  assert.equal(await (await holder.fetch("/late")).text(), "/late")
+  s.clock.now = NOW + 600
+  await assert.rejects(holder.fetch("/expired"), isError("channel_error"))
+  assert.equal(holder.ended, "expired")
+})
+
+test("a holder caps the shared maximum age at 24 hours and lets the option shorten it", async () => {
+  const s = await setup()
+  const shared = {
+    ...s.session.share(),
+    maxAgeSeconds: 7 * 24 * 60 * 60,
+  }
+  assert.equal((await openHolder(shared, holderOptions(s))).maxAgeSeconds, 24 * 60 * 60)
+  assert.equal(
+    (
+      await openHolder(
+        shared,
+        holderOptions(s, {
+          maxAgeSeconds: 60,
+        }),
+      )
+    ).maxAgeSeconds,
+    60,
+  )
+  assert.equal(
+    (
+      await openHolder(
+        {
+          ...shared,
+          maxAgeSeconds: 600,
+        },
+        holderOptions(s, {
+          maxAgeSeconds: 6000,
+        }),
+      )
+    ).maxAgeSeconds,
+    600,
+  )
+})
+
+test("a holder accepts a shared object without lifetimes", async () => {
+  const s = await setup()
+  const shared: Partial<SharedSession> = s.session.share()
+  delete shared.maxAgeSeconds
+  const holder = await openHolder(shared, holderOptions(s))
+  assert.equal(holder.maxAgeSeconds, MAX_AGE)
+  assert.equal(holder.idleTtlSeconds, undefined)
+  const longer = await openHolder(
+    shared,
+    holderOptions(s, {
+      maxAgeSeconds: 2 * MAX_AGE,
+    }),
+  )
+  assert.equal(longer.maxAgeSeconds, 2 * MAX_AGE)
+})
+
+test("a holder surfaces sealed refusals with their details and names expected digests", async () => {
+  const s = await setup()
+  const holder = await openHolder(s.session.share(), holderOptions(s))
+  const applied = new Uint8Array(32).fill(0xab)
+  s.router.refuse = {
+    status: 503,
+    code: "route_digest_changed",
+    routeDigest: applied,
+  }
+  await assert.rejects(
+    holder.fetch("/refused"),
+    (e: unknown) =>
+      isError("channel_error")(e) &&
+      (e as C8sVerifyError).details.sealed === true &&
+      (e as C8sVerifyError).details.status === 503 &&
+      (e as C8sVerifyError).details.code === "route_digest_changed" &&
+      Buffer.from((e as C8sVerifyError).details.routeDigest as Uint8Array).equals(applied),
+  )
+  assert.equal(holder.ended, undefined)
+
+  s.router.refuse = undefined
+  holder.expect = {
+    route: [applied],
+    router: [new Uint8Array(0)],
+  }
+  assert.deepEqual(holder.expect, {
+    route: [applied],
+    router: [new Uint8Array(0)],
+  })
+  await (await holder.fetch("/named")).text()
+  assert.deepEqual(s.router.expects.at(-1), {
+    route: [applied],
+    router: [new Uint8Array(0)],
+  })
+  assert.throws(() => {
+    holder.expect = {
+      route: [new Uint8Array(31)],
+    }
+  }, isError("invalid_request"))
+})
+
+test("a holder's prepared request sends the same bytes and runs once", async () => {
+  const s = await setup()
+  const holder = await openHolder(s.session.share(), holderOptions(s))
+  const prepared = await holder.prepare("/once", {
+    method: "POST",
+    body: "x",
+  })
+  assert.equal(prepared.timestamp, NOW)
+  assert.equal(await (await prepared.send()).text(), "/once")
+  await assert.rejects(
+    prepared.send(),
+    (e: unknown) =>
+      isError("channel_error")(e) &&
+      (e as C8sVerifyError).details.sealed === true &&
+      (e as C8sVerifyError).details.code === "request_replayed",
+  )
+  assert.deepEqual(s.router.paths, ["/once"])
+  assert.equal(holder.ended, undefined)
 })
 
 test("a session connected without shareable refuses share()", async () => {
@@ -242,6 +402,26 @@ test("a shared object is validated strictly", async () => {
     "time beyond safe integers": {
       ...good,
       establishedAt: 2 ** 53,
+    },
+    "zero max age": {
+      ...good,
+      maxAgeSeconds: 0,
+    },
+    "fractional max age": {
+      ...good,
+      maxAgeSeconds: 60.5,
+    },
+    "max age as string": {
+      ...good,
+      maxAgeSeconds: "60",
+    },
+    "null max age": {
+      ...good,
+      maxAgeSeconds: null,
+    },
+    "negative idle TTL": {
+      ...good,
+      idleTtlSeconds: -1,
     },
   }
   for (const [name, shared] of Object.entries(cases)) {
