@@ -154,8 +154,11 @@ verifier compiled to WebAssembly — AMD SEV-SNP and Intel TDX, bare metal or
 Azure vTPM-wrapped (bundled AMD/Intel trust roots, no network; you supply the
 vendor revocation collateral, see below). The runtime
 dependencies are [`mlkem-wasm`](https://github.com/dchest/mlkem-wasm) for
-ML-KEM-768 and [`@noble/hashes`](https://github.com/paulmillr/noble-hashes)
-for the SHA-3 primitives the X-Wing combiner needs. The exact wire formats are
+ML-KEM-768, [`@noble/hashes`](https://github.com/paulmillr/noble-hashes)
+for the SHA-3 primitives the X-Wing combiner needs,
+[`yaml`](https://eemeli.org/yaml/) to parse the Trust Authority's launch file,
+and [`zod`](https://zod.dev) (`zod/mini`) to check the `routeFloor` and
+`minTcb` options. The exact wire formats are
 specified in [`PROTOCOL.md`](./PROTOCOL.md).
 
 ```sh

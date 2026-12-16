@@ -2,6 +2,7 @@
 // X.509 chain check, and turns their raw outputs into a pass/fail decision against
 // a caller-supplied policy (expected measurements, platform, freshness binding).
 
+import * as z from "zod/mini"
 import { collateralNeeded, verifyEnvelope } from "./wasm-loader.js"
 import { verifyCertChain, type Certificate, type ChainResult } from "./x509.js"
 import { decodePEM } from "./pem.js"
@@ -620,14 +621,20 @@ function validateAt(at: Date | undefined): void {
 }
 
 /** An SPL component: an integer in a u8's range. */
-function isSpl(v: unknown): v is number {
-  return typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 255
-}
+const Spl = z.int().check(z.minimum(0), z.maximum(255))
 
-/** Validate a minimum SNP TCB floor; SNP platforms only. */
-function validateMinTcb(platform: string, minTcb: SnpMinTcb | undefined): void {
+const SnpMinTcbSchema = z.object({
+  bootloader: Spl,
+  tee: Spl,
+  snp: Spl,
+  microcode: Spl,
+  fmc: z.optional(Spl),
+})
+
+/** Parse a minimum SNP TCB floor; SNP platforms only. */
+function parseMinTcb(platform: string, minTcb: SnpMinTcb | undefined): SnpMinTcb | undefined {
   if (minTcb === undefined) {
-    return
+    return undefined
   }
   if (!isSnpPlatform(platform)) {
     fail(
@@ -635,19 +642,38 @@ function validateMinTcb(platform: string, minTcb: SnpMinTcb | undefined): void {
       `minTcb requires an SNP platform (${SNP_PLATFORM_LIST}; got ${JSON.stringify(platform)}): the SEV-SNP TCB floor has no meaning elsewhere, so the pin could not be enforced`,
     )
   }
-  const { bootloader, tee, snp, microcode, fmc } = minTcb
-  if (
-    !isSpl(bootloader) ||
-    !isSpl(tee) ||
-    !isSpl(snp) ||
-    !isSpl(microcode) ||
-    (fmc !== undefined && !isSpl(fmc))
-  ) {
-    fail(
-      "invalid_request",
-      "minTcb components (bootloader, tee, snp, microcode, and optional fmc) must each be an integer 0–255",
-    )
+  try {
+    const parsed = SnpMinTcbSchema.safeParse(readMinTcbComponents(minTcb))
+    if (parsed.success) {
+      return parsed.data
+    }
+  } catch (cause) {
+    failMinTcb(cause)
   }
+  failMinTcb()
+}
+
+/** Read the caller's minTcb option once; a getter that throws makes the floor malformed. */
+export function readMinTcb(o: { minTcb?: SnpMinTcb }): SnpMinTcb | undefined {
+  try {
+    return o.minTcb
+  } catch (cause) {
+    failMinTcb(cause)
+  }
+}
+
+/** Each component read once into a plain object, so the parsed floor is the one enforced. */
+function readMinTcbComponents(minTcb: SnpMinTcb): SnpMinTcb {
+  const { bootloader, tee, snp, microcode, fmc } = minTcb
+  return { bootloader, tee, snp, microcode, fmc }
+}
+
+function failMinTcb(cause?: unknown): never {
+  fail(
+    "invalid_request",
+    "minTcb components (bootloader, tee, snp, microcode, and optional fmc) must each be an integer 0–255",
+    cause === undefined ? undefined : { cause },
+  )
 }
 
 /** The collateral policy {@link VerifyPolicy} and {@link VerifyEvidenceOptions} share. */
@@ -656,18 +682,39 @@ interface CollateralOptions extends CallerCollateral {
   tdxTcbStatuses?: TdxTcbStatus[]
 }
 
-/** Validate the collateral policy; returns the TDX TCB statuses to accept. */
+/** A validated collateral policy: the values the hardware verifier enforces. */
+interface CheckedCollateral extends CallerCollateral {
+  minTcb?: SnpMinTcb
+  tcbStatuses?: readonly TdxTcbStatus[]
+}
+
+/** Validate the collateral policy, reading each field once. */
 export function validateCollateralPolicy(
   platform: string,
   o: CollateralOptions,
-): readonly TdxTcbStatus[] | undefined {
-  validateMinTcb(platform, o.minTcb)
-  validateCollateral(isSnpPlatform(platform), isTdxPlatform(platform), platform, o)
-  return validateTdxTcbPolicy(isTdxPlatform(platform), platform, o.tdxTcbStatuses)
+): CheckedCollateral {
+  const minTcb = parseMinTcb(platform, readMinTcb(o))
+  const caller = {
+    snpCrl: o.snpCrl,
+    snpVlekCrl: o.snpVlekCrl,
+    tdxCollateral: o.tdxCollateral,
+  }
+  validateCollateral(isSnpPlatform(platform), isTdxPlatform(platform), platform, caller)
+  const tcbStatuses = validateTdxTcbPolicy(
+    isTdxPlatform(platform),
+    platform,
+    copyList(o.tdxTcbStatuses),
+  )
+  return { ...caller, minTcb, tcbStatuses }
+}
+
+/** A private copy of a caller's list, so the entries validated are the entries used. */
+export function copyList<T>(list: T): T {
+  return Array.isArray(list) ? (Array.from(list) as T) : list
 }
 
 /** What the hardware verifier is asked to enforce. */
-interface HardwareRequest extends CollateralOptions {
+interface HardwareRequest extends CheckedCollateral {
   platform: string
   evidence: Evidence
   /** The freshness anchor to enforce, when enforced. */
@@ -677,7 +724,6 @@ interface HardwareRequest extends CollateralOptions {
   measurements: string[]
   /** RTMR pins (hex) compared exactly. */
   rtmrs: { 1?: string; 2?: string; 3?: string }
-  tcbStatuses?: readonly TdxTcbStatus[]
   /** The SEV-SNP generation, declared or pinned, the VEK chain must be AMD's for. */
   generation?: string
   rtmr3Pin?: ResolvedBinding
@@ -1325,10 +1371,11 @@ function registerPins(
     tdxImage?: TdxImage
   },
 ): RegisterPins {
+  const { expectedRtmr3, operatorPublicKeyPem, rtmrs, tdxImage } = o
   const set = [
-    o.expectedRtmr3 !== undefined && "expectedRtmr3",
-    o.operatorPublicKeyPem !== undefined && "operatorPublicKeyPem",
-    o.rtmrs !== undefined && "rtmrs",
+    expectedRtmr3 !== undefined && "expectedRtmr3",
+    operatorPublicKeyPem !== undefined && "operatorPublicKeyPem",
+    rtmrs !== undefined && "rtmrs",
   ].find((name) => name !== false)
   if (set !== undefined && !isTdxPlatform(platform)) {
     fail(
@@ -1337,8 +1384,10 @@ function registerPins(
     )
   }
   return resolveRegisterPins({
-    ...o,
-    imagePinned: o.tdxImage !== undefined,
+    expectedRtmr3,
+    operatorPublicKeyPem,
+    rtmrs,
+    imagePinned: tdxImage !== undefined,
   })
 }
 
@@ -1409,7 +1458,6 @@ function validatePolicy(policy: VerifyPolicy): ResolvedPins {
       "verification requires a non-empty measurement allowlist, or tdxImage on TDX",
     )
   }
-  validateCollateralPolicy(policy.platform ?? "snp", policy)
   return pins
 }
 
@@ -2049,7 +2097,7 @@ async function verifyBundle(
   const { rtmr3 } = registers
   const warnings: string[] = []
   const wantPlatform = policy.platform ?? "snp"
-  const acceptedTcb = validateCollateralPolicy(wantPlatform, policy)
+  const collateral = validateCollateralPolicy(wantPlatform, policy)
   const requireFreshness = policy.requireFreshness !== false
   const identity = await prepareIdentity(bundle, bind(), nonce, policy, warnings)
   // `generation` is the one responder-supplied field that reaches a verdict.
@@ -2085,7 +2133,7 @@ async function verifyBundle(
     )
   }
   const result = await verifyHardware(verifiers, {
-    ...policy,
+    ...collateral,
     platform: wantPlatform,
     generation: wantPlatform === "snp" ? bundle.generation : undefined,
     evidence: bundle.evidence,
@@ -2093,7 +2141,6 @@ async function verifyBundle(
     initData: pins.initDataHash,
     measurements: accepted,
     rtmrs: exactRegisterPins(policy, registers, measured),
-    tcbStatuses: acceptedTcb,
     rtmr3Pin: pins.rtmr3Binding,
     hostDataPin: pins.hostDataBinding,
   })
@@ -2101,7 +2148,9 @@ async function verifyBundle(
   const measuredPolicies =
     rtmr3 === undefined ? [] : enforceRtmr3Pin(result, decodeRtmr3(rtmr3), measured)
   const tdxTcb =
-    acceptedTcb === undefined ? undefined : enforceTdxTcb(result.tcb_status, acceptedTcb)
+    collateral.tcbStatuses === undefined
+      ? undefined
+      : enforceTdxTcb(result.tcb_status, collateral.tcbStatuses)
   const measurement = verifyMeasurement(result, accepted)
   const rtmrsPinned = verifiedRegisterPins(result, policy, registers, rtmr3Extends)
   const reportDataMatch =
@@ -2376,7 +2425,8 @@ export async function verifyEvidenceWith(
   const warnings: string[] = []
   const wantPlatform = opts.platform ?? "snp"
   validatePlatform(wantPlatform)
-  validateGeneration(wantPlatform, opts.generation)
+  const generation = opts.generation
+  validateGeneration(wantPlatform, generation)
   const registers = registerPins(wantPlatform, opts)
   const wantRtmr3 = registers.rtmr3 === undefined ? undefined : decodeRtmr3(registers.rtmr3)
   const pinDigests = policyPinDigests(
@@ -2397,24 +2447,26 @@ export async function verifyEvidenceWith(
     requireTdxImage("tdxImage", opts.tdxImage)
   }
   const allow = acceptedMeasurements(opts.measurements, opts.tdxImage).map((m) => m.toLowerCase())
-  const acceptedTcb = validateCollateralPolicy(wantPlatform, opts)
+  const collateral = validateCollateralPolicy(wantPlatform, opts)
   const expected = opts.expectedReportData
 
   const result = await verifyHardware(verifiers, {
-    ...opts,
+    ...collateral,
     platform: wantPlatform,
+    generation,
     evidence,
     reportData: expected,
     initData: initDataHash,
     measurements: allow,
     rtmrs: exactRegisterPins(opts, registers, measured),
-    tcbStatuses: acceptedTcb,
     rtmr3Pin: bindings.rtmr3Binding,
     hostDataPin: bindings.hostDataBinding,
   })
   const rtmr3Extends = await bindingExtends(result, bindings.rtmr3Binding)
   const tdxTcb =
-    acceptedTcb === undefined ? undefined : enforceTdxTcb(result.tcb_status, acceptedTcb)
+    collateral.tcbStatuses === undefined
+      ? undefined
+      : enforceTdxTcb(result.tcb_status, collateral.tcbStatuses)
   const measuredPolicies =
     wantRtmr3 === undefined ? [] : enforceRtmr3Pin(result, wantRtmr3, measured)
 
