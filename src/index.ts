@@ -45,7 +45,7 @@ import {
   type TunnelResponse,
 } from "./tunnel.js"
 import type { Expect } from "./envelope.js"
-import { shareSession, type SharedSession } from "./holder.js"
+import { SHARED_SESSION_VERSION, type SharedSession } from "./holder.js"
 import { bytesToBase64Url } from "./base64.js"
 import { C8sVerifyError, fail } from "./errors.js"
 import type { TdxImage } from "./manifest.js"
@@ -986,7 +986,12 @@ export class Session {
         },
       })
     }
-    return shareSession(this.sessionId, this.shareableSecret, this.establishedAt)
+    return {
+      version: SHARED_SESSION_VERSION,
+      sessionId: this.sessionId,
+      requestSecret: bytesToBase64Url(this.shareableSecret),
+      establishedAt: Math.floor(this.establishedAt),
+    }
   }
 }
 

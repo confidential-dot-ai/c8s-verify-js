@@ -153,20 +153,6 @@ export class Holder {
   }
 }
 
-/** Build the shared object; `Session.share()` calls it. */
-export function shareSession(
-  sessionId: string,
-  requestSecret: Uint8Array,
-  establishedAt: number,
-): SharedSession {
-  return {
-    version: SHARED_SESSION_VERSION,
-    sessionId,
-    requestSecret: bytesToBase64Url(requestSecret),
-    establishedAt: Math.floor(establishedAt),
-  }
-}
-
 const FIELDS = ["version", "sessionId", "requestSecret", "establishedAt"]
 
 /** Validate a shared object: exactly its fields, each of its type and length. */
