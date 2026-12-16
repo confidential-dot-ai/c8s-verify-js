@@ -7,8 +7,10 @@ import { dirname, join } from "node:path"
 import {
   verifyAttestation,
   verifyEvidence as verifyEvidenceAnyTime,
+  verifyEvidenceWith,
   type VerifyEvidenceOptions,
 } from "../src/verify.js"
+import type { VerifyHardware } from "../src/hardware.js"
 import { generateNonce } from "../src/nonce.js"
 import { buildBundle } from "./helpers.js"
 import { base64UrlToBytes, concatBytes } from "../src/base64.js"
@@ -235,6 +237,34 @@ test("the hardware verifier checks the vTPM quote and the VEK's revocation", asy
   assert.equal(checks.includes("crl_ok"), true)
 })
 
+// The client checks the collateral's window itself, not only the verifier.
+test("a real az-snp result fails once its CRL's next update has passed", async (t) => {
+  const evidence = await cocoEvidence()
+  const result = await hardwareVerify(
+    "az-snp",
+    evidence,
+    {},
+    {
+      snpCrl: MILAN_CRL,
+    },
+  )
+  const answering = (() => Promise.resolve(result)) as VerifyHardware
+  const options = {
+    platform: "az-snp",
+    snpCrl: MILAN_CRL,
+  }
+  assert.equal((await verifyEvidenceWith(answering, evidence, options)).ok, true)
+  const [crl] = result.collateral
+  pinClock(new Date((crl.nextUpdateUnixSeconds + 1) * 1000), t)
+  await assert.rejects(
+    verifyEvidenceWith(answering, evidence, options),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "collateral_denied" &&
+      (e.details.failures as string[]).includes(`collateral ${crl.name} not current`),
+  )
+})
+
 test("the hardware verifier confirms freshness when the quote extraData matches the anchor", async () => {
   const out = await hardwareVerify(
     "az-snp",
@@ -296,6 +326,16 @@ const isParavisorUnpinned = (e: unknown) =>
   e instanceof C8sVerifyError &&
   e.code === "measurement_incomplete" &&
   (e.details.failures as string[]).includes("tpm_measurement_required")
+
+test("verifyEvidence(platform:az-snp) refuses a matching anchor without measurements", async () => {
+  await assert.rejects(
+    verifyEvidence(await cocoEvidence(), {
+      platform: "az-snp",
+      expectedReportData: utf8("challenge"),
+    }),
+    isParavisorUnpinned,
+  )
+})
 
 test("verifyEvidence(platform:az-snp) needs no generation (auto-detected from CPUID)", async () => {
   // generation is omitted entirely — bare snp would reject this, az-snp must not.

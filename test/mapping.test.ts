@@ -206,6 +206,31 @@ test("each option reaches the verifier as its platform's requirement", async () 
   }
 })
 
+test("collateral reaches the verifier as its vendor's records", async () => {
+  const snp = capturing()
+  await assert.rejects(verifyEvidenceWith(snp.verify, {}, SNP))
+  assert.deepEqual(snp.request().collateral, SNP)
+  const tdx = capturing()
+  await assert.rejects(
+    verifyEvidenceWith(
+      tdx.verify,
+      {},
+      {
+        ...TDX,
+        platform: "tdx",
+      },
+    ),
+  )
+  const text = (s: string | Uint8Array) => new TextEncoder().encode(s as string)
+  assert.deepEqual(tdx.request().collateral, {
+    ...TDX.tdxCollateral,
+    tcbInfo: text(TDX.tdxCollateral.tcbInfo),
+    qeIdentity: text(TDX.tdxCollateral.qeIdentity),
+    pckCrl: text(TDX.tdxCollateral.pckCrl),
+    rootCaCrl: TDX.tdxCollateral.rootCaCrl,
+  })
+})
+
 test("each verifier answer maps to its c8s-verify error code", async () => {
   const rejected = (failures: string[], extra: Record<string, unknown> = {}) =>
     Object.assign(new Error("policy rejected"), {

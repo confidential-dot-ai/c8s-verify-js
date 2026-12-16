@@ -71,6 +71,8 @@ const PINNED: VerifyEvidenceOptions = {
   ...BASE,
   tdxImage: IMAGE,
 }
+const EMPTY_SHA256 = createHash("sha256").digest("hex")
+const EMPTY_SHA384 = createHash("sha384").digest("hex")
 
 function code(c: string, failure?: string) {
   return (e: unknown) =>
@@ -312,6 +314,42 @@ test("binding pins the verifier could not enforce are refused upfront", async ()
         rtmr3Binding: {
           anchor: ANCHOR,
           journal: Array(MAX_EXTENDS + 1).fill(manifest.digests[0]),
+        },
+      },
+    },
+    {
+      name: "all-zero RTMR[3] anchor digest",
+      opts: {
+        ...PINNED,
+        rtmr3Binding: {
+          anchorDigest: "00".repeat(48),
+        },
+      },
+    },
+    {
+      name: "RTMR[3] anchor digest of an empty file",
+      opts: {
+        ...PINNED,
+        rtmr3Binding: {
+          anchorDigest: EMPTY_SHA384,
+        },
+      },
+    },
+    {
+      name: "all-zero HOSTDATA anchor digest",
+      opts: {
+        platform: "snp",
+        hostDataBinding: {
+          anchorDigest: "00".repeat(32),
+        },
+      },
+    },
+    {
+      name: "HOSTDATA anchor digest of an empty file",
+      opts: {
+        platform: "snp",
+        hostDataBinding: {
+          anchorDigest: EMPTY_SHA256,
         },
       },
     },

@@ -361,3 +361,37 @@ test("enforceTdxTcb refuses a status outside the accepted set and a missing one"
   assert.throws(() => enforceTdxTcb(absent, ["UpToDate"]), code("collateral_denied"))
   assert.throws(() => enforceTdxTcb(undefined, ["UpToDate"]), code("collateral_denied"))
 })
+
+test("enforceTdxTcb checks and reports the current TCB status as well", () => {
+  const tcb: FirmwareAssessment = {
+    fmspc: "00a06d080000",
+    status: "UpToDate",
+    currentStatus: "OutOfDate",
+    moduleStatus: "UpToDate",
+    qeStatus: "UpToDate",
+    advisoryIds: [],
+  }
+  assert.deepEqual(enforceTdxTcb(tcb, ["UpToDate", "OutOfDate"]), {
+    status: "UpToDate",
+    currentStatus: "OutOfDate",
+    fmspc: "00a06d080000",
+    advisoryIds: [],
+  })
+  assert.throws(
+    () => enforceTdxTcb(tcb, ["UpToDate"]),
+    (e: unknown) =>
+      code("tcb_denied")(e) &&
+      (e as Error).message.includes("is OutOfDate") &&
+      (e as C8sVerifyError).details.status === "UpToDate" &&
+      (e as C8sVerifyError).details.currentStatus === "OutOfDate",
+  )
+  const revoked = {
+    ...tcb,
+    currentStatus: "Revoked",
+  } as unknown as FirmwareAssessment
+  assert.throws(
+    () => enforceTdxTcb(revoked, ["UpToDate", "OutOfDate"]),
+    (e: unknown) =>
+      code("tcb_denied")(e) && (e as C8sVerifyError).details.currentStatus === "Revoked",
+  )
+})

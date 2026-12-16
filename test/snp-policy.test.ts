@@ -349,6 +349,29 @@ test("a pinned generation fails as not genuine on another generation's CRL", asy
   }
 })
 
+test("a pinned generation reaches the verifier with the CRLs", async () => {
+  let seen: HardwareRequest | undefined
+  const capture = (request: HardwareRequest) => {
+    seen = request
+    return Promise.reject(
+      Object.assign(new Error("captured"), {
+        kind: "verification_failed",
+      }),
+    )
+  }
+  const crl = snpCrl("genoa")
+  await assert.rejects(
+    verifyEvidenceWith(capture, await genoaEvidence(), {
+      snpCrl: crl,
+      generation: "genoa",
+    }),
+  )
+  assert.deepEqual(seen?.collateral, {
+    snpCrl: crl,
+    generation: "Genoa",
+  })
+})
+
 test("a generation pin that names no SEV-SNP generation is refused upfront", async () => {
   const evidence = await genoaEvidence()
   for (const generation of [42, "genao", "Genoa", ""]) {
