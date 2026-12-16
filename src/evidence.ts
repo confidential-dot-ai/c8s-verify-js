@@ -1,4 +1,5 @@
 import { fail } from "./errors.js"
+import { isUint8Array } from "./hardware.js"
 import type { AzSnpEvidence, AzTdxEvidence, SnpEvidence, TdxEvidence } from "./evidence-types.js"
 import { verifyEvidence, type EvidenceResult, type VerifyEvidenceOptions } from "./verify.js"
 
@@ -51,10 +52,7 @@ function platformOptions(
     }
   }
   const selected = { ...options, platform }
-  if (
-    selected.expectedReportData !== undefined &&
-    !(selected.expectedReportData instanceof Uint8Array)
-  ) {
+  if (selected.expectedReportData !== undefined && !isUint8Array(selected.expectedReportData)) {
     fail("invalid_request", "expectedReportData must be a Uint8Array")
   }
   return selected

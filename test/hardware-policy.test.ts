@@ -118,6 +118,26 @@ test("only a TDX event log that is an undefined value is dropped from the reques
   assert.equal(typeof Object.getOwnPropertyDescriptor(sent[1], "quote")?.get, "function")
 })
 
+test("TDX evidence that is an array reaches the verifier as given", async () => {
+  const evidence = Object.assign([1, 2, 3], {
+    cc_eventlog: undefined,
+  })
+  let sent: unknown
+  const verify: VerifyHardware = (request) => {
+    sent = request.evidence
+    return Promise.reject(new Error("refused"))
+  }
+  await assert.rejects(
+    verifyHardwareWith(verify, {
+      ...POLICY,
+      platform: "tdx",
+      evidence: evidence as never,
+    }),
+    hasCode("verification_failed"),
+  )
+  assert.equal(sent, evidence)
+})
+
 test("each platform's defaults reach the verifier", async () => {
   const cases = [
     {

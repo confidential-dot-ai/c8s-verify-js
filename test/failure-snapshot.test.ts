@@ -9,12 +9,15 @@ import { verifyHardwareWith, type HardwarePolicy, type VerifyHardware } from "..
 import { enforceTdxTcb, validateTdxTcbPolicy, type TdxTcbStatus } from "../src/tdx-tcb.js"
 import type { FirmwareAssessment } from "@confidential.ai/attestation-js"
 import { C8sVerifyError } from "../src/errors.js"
+import { verifySnpEvidence } from "../src/evidence.js"
 
-const FIRMWARE = {
+const FIRMWARE: FirmwareAssessment = {
   status: "OutOfDate",
+  moduleStatus: "UpToDate",
+  qeStatus: "UpToDate",
   fmspc: "00906ed50000",
   advisoryIds: [],
-} as unknown as FirmwareAssessment
+}
 
 function tdxPolicy(): HardwarePolicy {
   return {
@@ -143,6 +146,22 @@ test("a challenge from another realm is snapshotted too", async () => {
   const verify = pendingReportDataRejection(() => challenge.fill(0))
   const e = await rejection(verifyHardwareWith(verify, challengePolicy(challenge)))
   assert.equal(e.details.expected, "ab".repeat(64))
+})
+
+test("a platform API accepts a challenge from another realm and refuses other typed arrays", async () => {
+  const snpError = (expectedReportData: unknown) =>
+    rejection(
+      verifySnpEvidence({} as never, {
+        expectedReportData: expectedReportData as Uint8Array,
+        measurements: [],
+      }),
+    )
+  const local = await snpError(new Uint8Array(64))
+  const foreign = await snpError(runInNewContext("new Uint8Array(64)"))
+  assert.deepEqual([foreign.code, foreign.message], [local.code, local.message])
+  for (const other of [new Uint16Array(32), runInNewContext("new Uint16Array(32)")]) {
+    assert.equal((await snpError(other)).message, "expectedReportData must be a Uint8Array")
+  }
 })
 
 test("a challenge transferred before verification begins is an invalid request", async () => {

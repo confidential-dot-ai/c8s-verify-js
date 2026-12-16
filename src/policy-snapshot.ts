@@ -1,36 +1,111 @@
-import { fail } from "./errors.js"
-import type { VerifyPolicy } from "./verify.js"
+import { resolveBinding, type Rtmr3Binding } from "./binding.js"
+import type { TdxCollateral } from "./collateral.js"
+import { C8sVerifyError, fail } from "./errors.js"
+import type { SnpMinTcb, VerifyPolicy } from "./verify.js"
 
-const POLICY_KEYS: Record<keyof VerifyPolicy, true> = {
-  measurements: true,
-  platform: true,
-  generation: true,
-  requireFreshness: true,
-  meshCaPem: true,
-  allowlist: true,
-  workloadName: true,
-  at: true,
-  expectedRtmr3: true,
-  operatorPublicKeyPem: true,
-  rtmrs: true,
-  rtmr3Binding: true,
-  hostDataBinding: true,
-  pinPolicies: true,
-  initDataHash: true,
-  sandboxId: true,
-  tdxImage: true,
-  routeDigests: true,
-  minTcb: true,
-  snpCrl: true,
-  snpVlekCrl: true,
-  tdxCollateral: true,
-  tdxTcbStatuses: true,
+type Copy = (value: unknown) => unknown
+
+/** A private copy of `value`, its bytes moved off any caller or shared buffer. */
+function copyBytes(value: unknown): unknown {
+  if (value instanceof Uint8Array) {
+    return new Uint8Array(value)
+  }
+  return structuredClone(value)
+}
+
+function copyByteList(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return Array.from(value, copyBytes)
+  }
+  return structuredClone(value)
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object"
+}
+
+function copyMinTcb(value: unknown): unknown {
+  if (!isRecord(value)) {
+    return structuredClone(value)
+  }
+  const { bootloader, tee, snp, microcode, fmc } = value as Partial<SnpMinTcb>
+  return { bootloader, tee, snp, microcode, fmc }
+}
+
+function copyRtmr3Binding(value: unknown): unknown {
+  if (!isRecord(value)) {
+    return structuredClone(value)
+  }
+  return resolveBinding("rtmr3Binding", value)
+}
+
+function copyHostDataBinding(value: unknown): unknown {
+  if (!isRecord(value)) {
+    return structuredClone(value)
+  }
+  const { anchor, anchorDigest, extends: extended, journal } = value as Rtmr3Binding
+  return {
+    anchor: copyBytes(anchor),
+    anchorDigest,
+    extends: extended,
+    journal,
+  }
+}
+
+function copyTdxCollateral(value: unknown): unknown {
+  if (!isRecord(value)) {
+    return structuredClone(value)
+  }
+  const c = value as Partial<TdxCollateral>
+  return {
+    tcbInfo: copyBytes(c.tcbInfo),
+    tcbInfoIssuerChain: c.tcbInfoIssuerChain,
+    qeIdentity: copyBytes(c.qeIdentity),
+    qeIdentityIssuerChain: c.qeIdentityIssuerChain,
+    pckCrl: copyBytes(c.pckCrl),
+    pckCrlIssuerChain: c.pckCrlIssuerChain,
+    rootCaCrl: copyBytes(c.rootCaCrl),
+  }
+}
+
+const POLICY_KEYS: Record<keyof VerifyPolicy, Copy> = {
+  measurements: structuredClone,
+  platform: structuredClone,
+  generation: structuredClone,
+  requireFreshness: structuredClone,
+  meshCaPem: structuredClone,
+  allowlist: copyBytes,
+  workloadName: structuredClone,
+  at: structuredClone,
+  expectedRtmr3: structuredClone,
+  operatorPublicKeyPem: structuredClone,
+  rtmrs: structuredClone,
+  rtmr3Binding: copyRtmr3Binding,
+  hostDataBinding: copyHostDataBinding,
+  pinPolicies: copyByteList,
+  initDataHash: structuredClone,
+  sandboxId: structuredClone,
+  tdxImage: structuredClone,
+  routeDigests: structuredClone,
+  minTcb: copyMinTcb,
+  snpCrl: copyBytes,
+  snpVlekCrl: copyBytes,
+  tdxCollateral: copyTdxCollateral,
+  tdxTcbStatuses: structuredClone,
 }
 
 function copyPolicyKey(policy: VerifyPolicy, key: keyof VerifyPolicy): unknown {
   try {
-    return structuredClone(policy[key])
+    const value: unknown = policy[key]
+    if (value === undefined) {
+      return undefined
+    }
+    const copy = POLICY_KEYS[key]
+    return copy(value)
   } catch (cause) {
+    if (cause instanceof C8sVerifyError) {
+      throw cause
+    }
     fail("invalid_request", `verification policy ${key} could not be read`, {
       cause,
     })

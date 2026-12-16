@@ -309,11 +309,12 @@ without it, verification fails with `collateral_required`, and
 `details.missing` lists the URLs to fetch, built from the evidence:
 
 - SEV-SNP: one AMD KDS CRL URL, `vcek` or `vlek` by the report's signing key,
-  for the chip's generation. A passed CRL of another generation counts as
-  missing.
-- TDX: one Intel URL for each absent record, so all four when
-  `tdxCollateral` is not passed: TCB Info for the quote's FMSPC, QE Identity,
-  the PCK CRL of the PCK's CA, and the Intel SGX Root CA CRL.
+  for the chip's generation. Without a generation, a CRL of another
+  generation counts as missing; with a pinned or declared generation, it
+  fails with `verification_failed`.
+- TDX: all four Intel URLs when `tdxCollateral` is not passed: TCB Info for
+  the quote's FMSPC, QE Identity, the PCK CRL of the PCK's CA, and the Intel
+  SGX Root CA CRL. An incomplete `tdxCollateral` fails with `invalid_request`.
 
 The bytes need no transport trust; the verifier checks each piece against
 its pinned vendor roots.
