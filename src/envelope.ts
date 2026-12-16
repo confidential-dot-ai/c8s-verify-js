@@ -19,6 +19,8 @@ const TEXT = 3
 const ARRAY = 4
 const MAP = 5
 const TAG = 6
+// The CBOR library the router uses refuses deeper nesting by default.
+const MAX_NESTING = 32
 const MAJOR_NAMES = ["unsigned integer", "negative integer", "byte string", "text string"]
 
 /** A decoded CBOR item that keeps its major type. */
@@ -101,10 +103,14 @@ class Decoder {
     return Number(n)
   }
 
-  item(): Item {
+  /** Decode one item; `depth` counts the arrays, maps and tags around it. */
+  item(depth = 0): Item {
     const [initial] = this.take(1)
     const major = initial >> 5
     const info = initial & 0x1f
+    if (major >= ARRAY && major <= TAG && depth >= MAX_NESTING) {
+      throw new MalformedEnvelope(`CBOR nested deeper than ${MAX_NESTING} levels`)
+    }
     switch (major) {
       case UINT:
         return {
@@ -135,7 +141,7 @@ class Decoder {
         const n = this.length(info)
         const value: Item[] = []
         for (let i = 0; i < n; i++) {
-          value.push(this.item())
+          value.push(this.item(depth + 1))
         }
         return { major, value }
       }
@@ -143,20 +149,20 @@ class Decoder {
         const n = this.length(info)
         const value = new Map<string, Item>()
         for (let i = 0; i < n; i++) {
-          const key = this.item()
+          const key = this.item(depth + 1)
           if (key.major !== TEXT) {
             throw new MalformedEnvelope(`map key has CBOR major type ${key.major}, want ${TEXT}`)
           }
           if (value.has(key.value)) {
             throw new MalformedEnvelope(`map key ${JSON.stringify(key.value)} repeats`)
           }
-          value.set(key.value, this.item())
+          value.set(key.value, this.item(depth + 1))
         }
         return { major, value }
       }
       case TAG:
         this.argument(info)
-        this.item()
+        this.item(depth + 1)
         return { major }
       default:
         if (info === 31) {

@@ -1482,3 +1482,19 @@ test("a replay window bound below 1 is refused", () => {
     assert.throws(() => new ReplayWindow(maxIds), RangeError)
   }
 })
+
+test("a response head nested deeper than the router's CBOR limit is malformed", async () => {
+  const nested = (levels: number) =>
+    concatBytes(
+      cborEncode({
+        status: 200,
+        extra: null,
+      }).subarray(0, -1),
+      new Uint8Array(levels - 1).fill(0x81),
+      Uint8Array.of(0xf6),
+    )
+  const ok = await harness(async (writer) => chunked([await writer.head(nested(32), true)]))
+  assert.equal((await ok.tunnel.fetch("/")).status, 200)
+  const deep = await harness(async (writer) => chunked([await writer.head(nested(33), true)]))
+  await assert.rejects(deep.tunnel.fetch("/"), channelError)
+})
