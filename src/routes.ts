@@ -17,6 +17,14 @@ import { bytesToBase64, bytesToBase64Url, bytesToHex, utf8ToBytes } from "./base
 import { subtle } from "./crypto-env.js"
 import { C8sVerifyError, fail } from "./errors.js"
 import { decodePEM } from "./pem.js"
+import {
+  goBase64,
+  Invalid,
+  members,
+  STD_ALPHABET,
+  stringValue,
+  URL_ALPHABET,
+} from "./published-wire.js"
 import { parseStrictJson, type JsonValue } from "./strict-json.js"
 import { parseCertificate } from "./x509.js"
 
@@ -49,9 +57,6 @@ export interface RouteFloor {
   /** 64 lowercase hex. */
   digest: string
 }
-
-/** An error inside a document; the caller adds the error code and context. */
-class Invalid extends Error {}
 
 // ---------------------------------------------------------------------------
 // Operator keys
@@ -409,35 +414,6 @@ function parseManifest(bytes: Uint8Array): Manifest {
     revision,
     hosts: parseHosts(top.get("hosts")),
   }
-}
-
-export function members(
-  value: JsonValue | undefined,
-  at: string,
-  required: string[],
-  optional: string[],
-): Map<string, JsonValue> {
-  if (value?.kind !== "object") {
-    throw new Invalid(`${at}: must be an object`)
-  }
-  for (const name of required) {
-    if (!value.members.has(name)) {
-      throw new Invalid(`${at}: missing member ${JSON.stringify(name)}`)
-    }
-  }
-  for (const name of [...value.members.keys()].sort()) {
-    if (!required.includes(name) && !optional.includes(name)) {
-      throw new Invalid(`${at}: unknown member ${JSON.stringify(name)}`)
-    }
-  }
-  return value.members
-}
-
-export function stringValue(value: JsonValue | undefined, at: string): string {
-  if (value?.kind !== "string") {
-    throw new Invalid(`${at}: must be a string`)
-  }
-  return value.value
 }
 
 /** A decimal integer from 1 to limit, without sign, fraction, exponent or leading zero. */
@@ -967,86 +943,6 @@ function countOf(data: Uint8Array, needle: Uint8Array): number {
     n++
   }
   return n
-}
-
-// ---------------------------------------------------------------------------
-// Base64 (Go encoding/base64, lenient decoding)
-// ---------------------------------------------------------------------------
-
-export const STD_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-const URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
-
-/**
- * Decode as Go's non-strict DecodeString does: CR and LF are skipped and
- * unused trailing bits are ignored. `padded` selects StdEncoding or
- * URLEncoding over their Raw forms.
- */
-export function goBase64(src: string, alphabet: string, padded: boolean): Uint8Array | undefined {
-  const out: number[] = []
-  const isNewline = (c: string) => c === "\n" || c === "\r"
-  let si = 0
-  for (;;) {
-    const quantum = [0, 0, 0, 0]
-    let n = 4
-    let last = false
-    for (let j = 0; j < 4; j++) {
-      if (si === src.length) {
-        if (j === 0) {
-          return Uint8Array.from(out)
-        }
-        if (j === 1 || padded) {
-          return undefined
-        }
-        n = j
-        last = true
-        break
-      }
-      const c = src[si++]
-      const v = alphabet.indexOf(c)
-      if (v >= 0) {
-        quantum[j] = v
-        continue
-      }
-      if (isNewline(c)) {
-        j--
-        continue
-      }
-      if (!padded || c !== "=" || j < 2) {
-        return undefined
-      }
-      if (j === 2) {
-        while (si < src.length && isNewline(src[si])) {
-          si++
-        }
-        if (si === src.length || src[si] !== "=") {
-          return undefined
-        }
-        si++
-      }
-      while (si < src.length && isNewline(src[si])) {
-        si++
-      }
-      if (si < src.length) {
-        return undefined
-      }
-      n = j
-      last = true
-      break
-    }
-    const bits = (quantum[0] << 18) | (quantum[1] << 12) | (quantum[2] << 6) | quantum[3]
-    if (n >= 2) {
-      out.push((bits >> 16) & 0xff)
-    }
-    if (n >= 3) {
-      out.push((bits >> 8) & 0xff)
-    }
-    if (n >= 4) {
-      out.push(bits & 0xff)
-    }
-    if (last) {
-      return Uint8Array.from(out)
-    }
-  }
 }
 
 // ---------------------------------------------------------------------------
