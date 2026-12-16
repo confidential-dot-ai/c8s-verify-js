@@ -3,33 +3,20 @@
 //
 //   node --import tsx refresh-session.ts
 //
-// It runs the attest-pq handshake when KV holds no session, when the session
-// reaches 0.8 of its maximum age, or when the Worker reports that the router
-// retired it. When the Worker reports a digest refusal, it verifies the new
-// digest and publishes it in the record, so the session carries on without a
-// handshake. The handshake needs ML-KEM and the WASM verifier. mlkem-wasm
-// compiles its embedded WASM at runtime, which Workers forbid, so this script
-// runs outside them.
+// It runs the attest-pq handshake when KV holds no readable session, when the
+// session reaches 0.8 of its maximum age, when the Worker reports that the
+// router retired it, and when the Worker reports a router digest change. When
+// the Worker reports a route digest change, it verifies the new digest and
+// publishes it in the record, so the session carries on without a handshake.
+// The handshake needs ML-KEM and the WASM verifier. mlkem-wasm compiles its
+// embedded WASM at runtime, which Workers forbid, so this script runs outside
+// them.
 
-import { createHash } from "node:crypto";
-import {
-  createPublishedClient,
-  decodePEM,
-  encodePEM,
-  routerDigest,
-  verifyPublishedRoutes,
-} from "@confidential.ai/c8s-verify";
+import { createPublishedClient, verifyPublishedRoutes } from "@confidential.ai/c8s-verify";
 import { fetchIntelTdxCollateral } from "./collateral";
 import { OPERATOR_KEYS_PEM, TA_IMAGES_JSON } from "./pins";
-import {
-  DEFAULT_MAX_AGE_SECONDS,
-  SESSION_KEY,
-  SIGNAL_KEY,
-  rotateAt,
-  toHex,
-  type SessionRecord,
-  type Signal,
-} from "./session-record";
+import { refresh } from "./refresh";
+import { DEFAULT_MAX_AGE_SECONDS, SESSION_KEY, type SessionRecord } from "./session-record";
 
 function env(name: string): string {
   const value = process.env[name];
@@ -80,7 +67,7 @@ async function handshake(): Promise<void> {
   }).connect({ shareable: true });
   let record: SessionRecord;
   try {
-    record = { session: session.share(), meshCaSha256: session.attestation.cert.caSha256 };
+    record = { session: session.share() };
   } finally {
     // Holders carry the session on; this process keeps nothing.
     session.close();
@@ -88,57 +75,15 @@ async function handshake(): Promise<void> {
   await store(record);
 }
 
-/**
- * The record's digests with the one `signal` names, once verified: a route
- * digest must be that of the manifest the router publishes under your
- * operator's keys, and a router digest must come from a mesh leaf issued by
- * the CA the handshake verified. Undefined when it does not verify.
- */
-async function verified(record: SessionRecord, signal: Signal): Promise<SessionRecord["expect"]> {
-  try {
-    if (signal.code === "route_digest_changed" && signal.routeDigest !== undefined) {
-      const res = await fetch(`${upstream}/.well-known/c8s/routes`);
-      if (!res.ok) {
-        return undefined;
-      }
-      const routes = await verifyPublishedRoutes(new Uint8Array(await res.arrayBuffer()), OPERATOR_KEYS_PEM);
-      if (routes.routeDigest !== signal.routeDigest) {
-        return undefined;
-      }
-      return { ...record.expect, route: [routes.routeDigest] };
-    }
-    if (signal.code === "router_digest_changed" && signal.taCertPem !== undefined) {
-      const ca = decodePEM(signal.taCertPem, "CERTIFICATE")[1];
-      if (ca === undefined || createHash("sha256").update(ca).digest("hex") !== record.meshCaSha256) {
-        return undefined;
-      }
-      const digest = await routerDigest(signal.taCertPem, encodePEM(ca));
-      return { ...record.expect, router: [toHex(digest)] };
-    }
-  } catch {
-    // Unverifiable: the caller runs a new handshake.
-  }
-  return undefined;
-}
-
-const raw = await kv("GET", SESSION_KEY);
-const record = raw === undefined ? undefined : (JSON.parse(raw) as SessionRecord);
-const rawSignal = await kv("GET", SIGNAL_KEY);
-const signal = rawSignal === undefined ? undefined : (JSON.parse(rawSignal) as Signal);
-// A signal about an older session is stale.
-const pending = signal?.sessionId === record?.session.sessionId ? signal : undefined;
-
-if (record === undefined || Date.now() / 1000 >= rotateAt(record.session) || pending?.code === "session_ended") {
-  await handshake();
-} else if (pending !== undefined) {
-  const expect = await verified(record, pending);
-  if (expect === undefined) {
-    // The full policy decides about a digest this script cannot verify.
-    await handshake();
-  } else {
-    await store({ ...record, expect });
-  }
-}
-if (signal !== undefined) {
-  await kv("DELETE", SIGNAL_KEY);
-}
+await refresh({
+  upstream,
+  fetch,
+  get: (key) => kv("GET", key),
+  delete: async (key) => {
+    await kv("DELETE", key);
+  },
+  store,
+  handshake,
+  verifyRoutes: (publication) => verifyPublishedRoutes(publication, OPERATOR_KEYS_PEM),
+  now: () => Date.now() / 1000,
+});

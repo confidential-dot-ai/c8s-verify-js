@@ -238,7 +238,6 @@ test("the session record's digests become the holder's expect", () => {
       sessionId: "s",
       establishedAt: NOW,
     },
-    meshCaSha256: "00",
   }
   assert.equal(expectOf(base), undefined)
   assert.deepEqual(

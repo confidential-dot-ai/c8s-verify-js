@@ -22,8 +22,6 @@ export interface SessionRecord {
   session: Shared;
   /** Digests, hex, the refresher verified since the handshake; requests may be routed under them. */
   expect?: { route?: string[]; router?: string[] };
-  /** SHA-256, hex, of the mesh CA the handshake verified: the anchor of a new router digest. */
-  meshCaSha256: string;
 }
 
 /** What the Worker learned about the session in KV, for the refresher to act on. */
