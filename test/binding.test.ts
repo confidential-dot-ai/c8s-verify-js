@@ -192,6 +192,57 @@ test("an RTMR[3] binding pin with a missing or accessor entry is refused", async
   }
 })
 
+test("an RTMR[3] binding pin whose length hides entries is refused", async () => {
+  const hidden = (length: number) =>
+    new Proxy([...manifest.digests], {
+      getOwnPropertyDescriptor: (target, key) =>
+        key === "length"
+          ? {
+              value: length,
+              writable: true,
+              enumerable: false,
+              configurable: false,
+            }
+          : Reflect.getOwnPropertyDescriptor(target, key),
+    })
+  for (const [list, message] of [
+    [hidden(0), "entry beyond its length 0"],
+    [hidden(1.5), "at most"],
+    [hidden(-1), "at most"],
+  ] as const) {
+    await assert.rejects(
+      verifyEvidence(EVIDENCE, {
+        ...PINNED,
+        rtmr3Binding: {
+          anchor: ANCHOR,
+          extends: list,
+        },
+      }),
+      (e: unknown) => code("invalid_request")(e) && (e as Error).message.includes(message),
+      message,
+    )
+  }
+})
+
+test("an RTMR[3] binding pin whose descriptors throw fails with invalid_request", async () => {
+  const boom = new Error("trap")
+  const list = new Proxy([...manifest.digests], {
+    getOwnPropertyDescriptor: () => {
+      throw boom
+    },
+  })
+  await assert.rejects(
+    verifyEvidence(EVIDENCE, {
+      ...PINNED,
+      rtmr3Binding: {
+        anchor: ANCHOR,
+        extends: list,
+      },
+    }),
+    (e: unknown) => code("invalid_request")(e) && (e as Error).cause === boom,
+  )
+})
+
 test("an RTMR[3] binding pin the quote does not hold fails with rtmr3_denied", async () => {
   const other = "-----BEGIN PUBLIC KEY-----\nnot the anchor\n-----END PUBLIC KEY-----\n"
   const cases: { name: string; pin: VerifyEvidenceOptions["rtmr3Binding"]; failure: string }[] = [

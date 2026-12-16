@@ -2153,6 +2153,7 @@ export async function verifyEvidenceWith(
   const allow = acceptedMeasurements(opts.measurements, opts.tdxImage).map((m) => m.toLowerCase())
   const collateral = validateCollateralPolicy(wantPlatform, opts)
 
+  const hasCompleteImage = imageComplete(opts.tdxImage, registers)
   const result = await verifyHardwareWith(verify, {
     ...collateral,
     platform: wantPlatform,
@@ -2186,7 +2187,7 @@ export async function verifyEvidenceWith(
     })
   }
   const rtmrsPinned = verifiedRegisterPins(result, opts, registers, rtmr3Extends)
-  if (isTdxPlatform(wantPlatform) && allow.length > 0 && !imageComplete(opts.tdxImage, registers)) {
+  if (isTdxPlatform(wantPlatform) && allow.length > 0 && !hasCompleteImage) {
     warnings.push(
       "TDX measurement policy is not platform-complete: only MRTD (and optionally RTMR[3]) " +
         "is pinned, not RTMR[1]/RTMR[2], so the guest kernel and rootfs are not covered by " +

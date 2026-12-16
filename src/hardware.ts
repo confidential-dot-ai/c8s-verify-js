@@ -163,6 +163,11 @@ export async function verifyHardwareWith(
 // The intrinsic getters read a typed array's internal slots in any realm.
 const TypedArray = Object.getPrototypeOf(Uint8Array.prototype) as object
 
+/** Whether `value` is a Uint8Array from any realm. */
+export function isUint8Array(value: unknown): value is Uint8Array {
+  return Reflect.get(TypedArray, Symbol.toStringTag, value) === "Uint8Array"
+}
+
 /**
  * A copy of caller bytes taken before verification starts, so writes or a
  * transfer while it is pending change nothing it reports. Bytes from any realm
@@ -174,14 +179,14 @@ function snapshotBytes(
   min: number,
   max: number,
 ): Uint8Array | undefined {
-  if (Reflect.get(TypedArray, Symbol.toStringTag, bytes) !== "Uint8Array") {
+  if (!isUint8Array(bytes)) {
     return bytes
   }
   const length = Reflect.get(TypedArray, "byteLength", bytes) as number
   if (length < min || length > max) {
     fail("invalid_request", `${name} must be ${min} to ${max} bytes, got ${length}`)
   }
-  return new Uint8Array(bytes!)
+  return new Uint8Array(bytes)
 }
 
 /** The one place the expected platform selects a request shape. */
@@ -286,20 +291,25 @@ function wireEvidence<P extends Platform>(evidence: Evidence): RequestFor<P>["ev
  * verifier's own checks.
  */
 function withoutUndefinedEventLog(evidence: Evidence): Evidence {
-  let own: PropertyDescriptorMap
-  let proto: object | null
   try {
-    own = Object.getOwnPropertyDescriptors(evidence)
-    proto = Object.getPrototypeOf(evidence) as object | null
+    if (!hasUndefinedEventLog(evidence)) {
+      return evidence
+    }
+    const own = Object.getOwnPropertyDescriptors(evidence)
+    delete own.cc_eventlog
+    return Object.create(Object.getPrototypeOf(evidence) as object | null, own) as Evidence
   } catch {
     return evidence
   }
-  const eventLog = own.cc_eventlog
-  if (eventLog === undefined || !("value" in eventLog) || eventLog.value !== undefined) {
-    return evidence
+}
+
+/** Whether non-array `evidence` has an own `cc_eventlog` data property holding undefined. */
+function hasUndefinedEventLog(evidence: Evidence): boolean {
+  if (Array.isArray(evidence)) {
+    return false
   }
-  delete own.cc_eventlog
-  return Object.create(proto, own) as Evidence
+  const eventLog = Object.getOwnPropertyDescriptor(evidence, "cc_eventlog")
+  return eventLog !== undefined && "value" in eventLog && eventLog.value === undefined
 }
 
 function sharedRequirements(p: HardwarePolicy) {

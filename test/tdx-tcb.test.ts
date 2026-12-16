@@ -379,7 +379,7 @@ test("enforceTdxTcb refuses a status outside the accepted set and a missing one"
   )
   const absent = null as unknown as undefined
   assert.throws(() => enforceTdxTcb(absent, ["UpToDate"]), code("collateral_denied"))
-  for (const field of ["status", "fmspc", "advisoryIds"] as const) {
+  for (const field of ["status", "moduleStatus", "qeStatus", "fmspc", "advisoryIds"] as const) {
     const malformed: Partial<FirmwareAssessment> = { ...tcb }
     delete malformed[field]
     assert.throws(

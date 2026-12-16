@@ -112,7 +112,13 @@ export function enforceTdxTcb(
 /** The verdict's TCB statuses; an assessment without them fails closed. */
 function tdxTcbResult(firmware: Partial<FirmwareAssessment> | undefined): TdxTcbResult {
   const { status, currentStatus, fmspc, advisoryIds } = firmware ?? {}
-  if (typeof status !== "string" || typeof fmspc !== "string" || !Array.isArray(advisoryIds)) {
+  if (
+    typeof status !== "string" ||
+    typeof firmware?.moduleStatus !== "string" ||
+    typeof firmware.qeStatus !== "string" ||
+    typeof fmspc !== "string" ||
+    !Array.isArray(advisoryIds)
+  ) {
     fail(
       "collateral_denied",
       "the verifier evaluated no TDX TCB status — refusing to report a TCB policy that was never enforced",

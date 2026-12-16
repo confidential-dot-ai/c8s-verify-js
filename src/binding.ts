@@ -13,7 +13,7 @@ import {
   type Platform,
   type Rtmr3Binding as BindingRequirement,
 } from "@confidential.ai/attestation-js"
-import { fail } from "./errors.js"
+import { C8sVerifyError, fail } from "./errors.js"
 import { CANONICAL_SHA256_DIGEST } from "./formats.js"
 
 /** The most digests a pin or a journal may list. */
@@ -47,10 +47,27 @@ function boundedLength(name: string, list: unknown): number {
   const length: unknown = Array.isArray(list)
     ? Object.getOwnPropertyDescriptor(list, "length")?.value
     : undefined
-  if (typeof length !== "number" || length > MAX_EXTENDS) {
+  if (!isListLength(length)) {
     fail("invalid_request", `${name} must be an array of at most ${MAX_EXTENDS} digests`)
   }
   return length
+}
+
+function isListLength(length: unknown): length is number {
+  return (
+    typeof length === "number" && Number.isInteger(length) && length >= 0 && length <= MAX_EXTENDS
+  )
+}
+
+function isIndexFrom(key: string | symbol, length: number): boolean {
+  return typeof key === "string" && /^(?:0|[1-9]\d*)$/.test(key) && Number(key) >= length
+}
+
+/** Refuse own indexed entries at or beyond `length`, which a copy would drop. */
+function expectEndsAt(name: string, list: object, length: number): void {
+  if (Reflect.ownKeys(list).some((key) => isIndexFrom(key, length))) {
+    fail("invalid_request", `${name} has an entry beyond its length ${length}`)
+  }
 }
 
 /** The data value at `index` of `list`, read without running caller code. */
@@ -63,14 +80,29 @@ function ownEntry(name: string, list: object, index: number): unknown {
 }
 
 /** A copy of `list`'s indexed entries, bypassing any custom iterator. */
-function indexedEntries(name: string, list: unknown): unknown[] {
+function copyEntries(name: string, list: unknown): unknown[] {
   const length = boundedLength(name, list)
+  expectEndsAt(name, list as object, length)
   return Array.from(
     {
       length,
     },
     (_, i) => ownEntry(name, list as object, i),
   )
+}
+
+/** `copyEntries`, its unexpected failures typed `invalid_request`. */
+function indexedEntries(name: string, list: unknown): unknown[] {
+  try {
+    return copyEntries(name, list)
+  } catch (e) {
+    if (e instanceof C8sVerifyError) {
+      throw e
+    }
+    fail("invalid_request", `${name} is unreadable`, {
+      cause: e,
+    })
+  }
 }
 
 /** A validated copy of `list`, a list of canonical digests. */

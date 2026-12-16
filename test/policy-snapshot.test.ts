@@ -12,12 +12,17 @@ import {
   type HardwareRequest,
   type HardwareResult,
 } from "@confidential.ai/attestation-js"
-import { verifyAttestationWith, type VerifyPolicy } from "../src/verify.js"
+import { verifyAttestationWith, type SnpMinTcb, type VerifyPolicy } from "../src/verify.js"
+import { snapshotPolicy } from "../src/policy-snapshot.js"
+import { MAX_EXTENDS } from "../src/binding.js"
 import type { VerifyHardware } from "../src/hardware.js"
 import { C8sVerifyError } from "../src/errors.js"
 import { generateNonce } from "../src/nonce.js"
 import { DEMO_MEASUREMENTS } from "../demo/config.js"
-import { buildBundle } from "./helpers.js"
+import { buildBundle, loadFixtures } from "./helpers.js"
+import { encodeMatchedWorkload, extension, mintLeaf, OID_15_DER } from "./mint-cert.js"
+import { allowlistDigestHex } from "../src/workload.js"
+import { hexToBytes } from "../src/base64.js"
 import { fixtureCollateral, OCT_2026, pinClock } from "./collateral.js"
 
 pinClock(OCT_2026)
@@ -100,4 +105,93 @@ test("a non-enumerable policy key is honoured", async () => {
   )
   const result = await verifyAttestationWith(verifyHardware, bundle, nonce, policy)
   assert.equal(result.trustClass, "specific-cluster")
+})
+
+const DIGEST = `sha256:${"a".repeat(64)}`
+
+test("nested pins survive the snapshot when inherited or non-enumerable", () => {
+  const minTcb = Object.assign(
+    Object.create({
+      fmc: 2,
+    }) as SnpMinTcb,
+    {
+      bootloader: 1,
+      tee: 1,
+      snp: 1,
+      microcode: 1,
+    },
+  )
+  const rtmr3Binding = Object.defineProperty(
+    {
+      anchor: "anchor",
+    },
+    "extends",
+    {
+      value: [DIGEST],
+      enumerable: false,
+    },
+  )
+  const snapshot = snapshotPolicy({ minTcb, rtmr3Binding })
+  assert.equal(snapshot.minTcb?.fmc, 2)
+  assert.deepEqual(snapshot.rtmr3Binding?.extends, [DIGEST])
+})
+
+test("a binding list with an accessor entry or too many entries is refused unread", () => {
+  let reads = 0
+  const accessor = Object.defineProperty([], 0, {
+    get() {
+      reads += 1
+      return DIGEST
+    },
+    enumerable: true,
+  }) as string[]
+  const oversized = new Proxy(new Array<string>(MAX_EXTENDS + 1), {
+    get(target, key) {
+      if (key !== "length") {
+        reads += 1
+      }
+      return Reflect.get(target, key) as unknown
+    },
+  })
+  for (const list of [accessor, oversized]) {
+    assert.throws(
+      () =>
+        snapshotPolicy({
+          rtmr3Binding: {
+            anchor: "anchor",
+            journal: list,
+          },
+        }),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+    )
+  }
+  assert.equal(reads, 0)
+})
+
+/** A mesh leaf naming `name` under the fixture allowlist's digest. */
+async function stampedLeaf(name: string) {
+  const { caDer, caKeyPem } = await loadFixtures()
+  const digest = hexToBytes(await allowlistDigestHex(await readAllowlistBytes()))
+  return mintLeaf(caDer, caKeyPem, {
+    extensions: [extension(OID_15_DER, encodeMatchedWorkload(name, "7", digest))],
+  })
+}
+
+test("overwriting a shared allowlist mid-verification does not change the verdict", async () => {
+  const nonce = generateNonce()
+  const { bundle } = await buildBundle(nonce, {
+    leaf: await stampedLeaf("sglang-dev"),
+  })
+  const bytes = await readAllowlistBytes()
+  const allowlist = new Uint8Array(new SharedArrayBuffer(bytes.length))
+  allowlist.set(bytes)
+  const policy: VerifyPolicy = {
+    ...fixtureCollateral(),
+    measurements: DEMO_MEASUREMENTS,
+    allowlist,
+  }
+  const overwrite = editingDuringVerify(() => allowlist.fill(0x20))
+  const result = await verifyAttestationWith(overwrite, bundle, nonce, policy)
+  assert.equal(result.workload?.name, "sglang-dev")
+  assert.equal(result.workload?.allowlistDigestHex, await allowlistDigestHex(bytes))
 })
