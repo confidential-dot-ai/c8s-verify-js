@@ -1,8 +1,9 @@
 import { resolveBinding, type Rtmr3Binding } from "./binding.js"
 import type { TdxCollateral } from "./collateral.js"
 import { C8sVerifyError, fail } from "./errors.js"
-import { isUint8Array } from "./hardware.js"
+import { isUint8Array, snapshotBytes } from "./hardware.js"
 import { requireTdxImage, type TdxImage } from "./manifest.js"
+import { validateMeasuredPolicies } from "./rtmr3.js"
 import type { SnpMinTcb, VerifyEvidenceOptions, VerifyPolicy } from "./verify.js"
 
 type Copy = (value: unknown) => unknown
@@ -22,6 +23,19 @@ function copyByteList(value: unknown): unknown {
         length: value.length,
       },
       (_, i) => copyBytes(value[i]),
+    )
+  }
+  return structuredClone(value)
+}
+
+/** Each entry read by index, so hidden or inherited entries survive and holes read as undefined. */
+function copyStringList(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return Array.from(
+      {
+        length: value.length,
+      },
+      (_, i): unknown => value[i],
     )
   }
   return structuredClone(value)
@@ -65,9 +79,8 @@ function copyInheritedRegister(
   rtmrs: Record<string, unknown>,
   key: string,
 ): void {
-  const pin = rtmrs[key]
-  if (pin !== undefined) {
-    copy[key] = pin
+  if (key in rtmrs) {
+    copy[key] = rtmrs[key]
   }
 }
 
@@ -117,7 +130,7 @@ function copyTdxCollateral(value: unknown): unknown {
 }
 
 const POLICY_KEYS: Record<keyof VerifyPolicy, Copy> = {
-  measurements: structuredClone,
+  measurements: copyStringList,
   platform: structuredClone,
   generation: structuredClone,
   requireFreshness: structuredClone,
@@ -139,19 +152,20 @@ const POLICY_KEYS: Record<keyof VerifyPolicy, Copy> = {
   snpCrl: copyBytes,
   snpVlekCrl: copyBytes,
   tdxCollateral: copyTdxCollateral,
-  tdxTcbStatuses: structuredClone,
+  tdxTcbStatuses: copyStringList,
 }
 
 const keep: Copy = (value) => value
 
-/** Report data is copied and size-checked by the hardware verifier, which rejects non-bytes. */
-const EVIDENCE_KEYS: Record<keyof VerifyEvidenceOptions, Copy> = {
+type EvidenceSnapshot = Omit<VerifyEvidenceOptions, "measuredPolicies">
+
+/** Report data is read first, so no later getter can rewrite the challenge before it is copied. */
+const EVIDENCE_KEYS: Record<keyof EvidenceSnapshot, Copy> = {
+  expectedReportData: (value) => snapshotBytes("the challenge", value as Uint8Array, 1, 64),
   generation: POLICY_KEYS.generation,
   measurements: POLICY_KEYS.measurements,
-  expectedReportData: keep,
   platform: POLICY_KEYS.platform,
   expectedRtmr3: POLICY_KEYS.expectedRtmr3,
-  measuredPolicies: keep,
   operatorPublicKeyPem: POLICY_KEYS.operatorPublicKeyPem,
   rtmrs: POLICY_KEYS.rtmrs,
   rtmr3Binding: POLICY_KEYS.rtmr3Binding,
@@ -218,6 +232,17 @@ export function snapshotPolicy(policy: VerifyPolicy): VerifyPolicy {
 }
 
 /** {@link snapshotPolicy} for direct evidence verification options. */
-export function snapshotEvidenceOptions(options: VerifyEvidenceOptions): VerifyEvidenceOptions {
-  return snapshotKeys(options, EVIDENCE_KEYS, "verification options")
+export function snapshotEvidenceOptions(options: VerifyEvidenceOptions): EvidenceSnapshot {
+  return snapshotKeys<EvidenceSnapshot>(options, EVIDENCE_KEYS, "verification options")
+}
+
+/** The caller's measured policy list, read once and only when an RTMR[3] pin needs it. */
+export function readMeasuredPolicies(options: VerifyEvidenceOptions): string[] {
+  const read = copyKey(
+    options as Record<string, unknown>,
+    "measuredPolicies",
+    validateMeasuredPolicies,
+    "verification options",
+  )
+  return (read as string[] | undefined) ?? []
 }

@@ -173,7 +173,7 @@ export function isUint8Array(value: unknown): value is Uint8Array {
  * transfer while it is pending change nothing it reports. Bytes from any realm
  * qualify; anything else passes through for the verifier to reject.
  */
-function snapshotBytes(
+export function snapshotBytes(
   name: string,
   bytes: Uint8Array | undefined,
   min: number,

@@ -178,6 +178,7 @@ test("an RTMR[3] binding pin reads extends once", async () => {
       },
     },
   })
+  assert.equal(reads, 1)
   assert.deepEqual(r.rtmr3Extends, manifest.digests)
 })
 
