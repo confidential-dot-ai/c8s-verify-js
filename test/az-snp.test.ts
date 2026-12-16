@@ -11,13 +11,12 @@ import {
 } from "../src/verify.js"
 import { generateNonce } from "../src/nonce.js"
 import { buildBundle } from "./helpers.js"
-import { snpReportFromHcl } from "../src/hcl.js"
 import { base64UrlToBytes, concatBytes } from "../src/base64.js"
 import { subtle } from "../src/crypto-env.js"
 import { C8sVerifyError } from "../src/errors.js"
 import { verifyAzureSnpEvidence, verifySnpEvidence, type AzureSnpEvidence } from "../src/index.js"
-import type { Evidence } from "../src/hcl.js"
-import { OCT_2026, pinClock, snpCrl, wasmVerify } from "./collateral.js"
+import type { Evidence } from "../src/evidence-types.js"
+import { hardwareVerify, OCT_2026, pinClock, snpCrl } from "./collateral.js"
 
 // Run from source via tsx; fixtures live alongside this file in test/fixtures.
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures")
@@ -58,51 +57,65 @@ test("verifies a second recorded az-snp (Milan) attestation's SNP report", async
   assert.equal(res.platform, "snp")
 })
 
-// The HCL header is host-controlled and untrusted: we only use it to locate the
-// SNP report, so malformed envelopes must be rejected before we slice — never
-// read out of bounds, never hand the WASM a bogus report.
-function hclHeader({ magic = 0x414c4348, requestType = 2 } = {}): Uint8Array {
-  const buf = new Uint8Array(32 + 1184)
-  const dv = new DataView(buf.buffer)
-  dv.setUint32(0, magic, true)
-  dv.setUint32(12, requestType, true)
-  return buf
+for (const fixture of ["az-snp-attestation.json", "az-snp-milan-2.json"]) {
+  test(`${fixture} verifies as az-snp`, async () => {
+    const att = JSON.parse(await readFile(join(FIX, fixture), "utf8"))
+    const res = await verifyEvidence(att.evidence, {
+      platform: "az-snp",
+    })
+    assert.equal(res.platform, "az-snp")
+  })
 }
 
-test("rejects an HCL report that is too short to contain an SNP report", () => {
-  assert.throws(
-    () => snpReportFromHcl(new Uint8Array(64)),
+test("az-snp requires the complete vTPM proof", async () => {
+  const withoutQuote: Partial<AzureSnpEvidence> = await cocoEvidence()
+  delete withoutQuote.tpm_quote
+  await assert.rejects(
+    verifyEvidence(withoutQuote, {
+      platform: "az-snp",
+    }),
     (e: unknown) => e instanceof C8sVerifyError && e.code === "verification_failed",
   )
 })
 
-test("rejects an HCL report with a bad magic", () => {
-  assert.throws(
-    () =>
-      snpReportFromHcl(
-        hclHeader({
-          magic: 0xdeadbeef,
-        }),
-      ),
-    (e: unknown) => e instanceof C8sVerifyError && e.code === "verification_failed",
-  )
-})
+const isVerificationFailed = (e: unknown) =>
+  e instanceof C8sVerifyError && e.code === "verification_failed"
 
-test("rejects an HCL report whose hardware type is not SNP", () => {
-  assert.throws(
-    () =>
-      snpReportFromHcl(
-        hclHeader({
-          requestType: 1,
-        }),
-      ),
-    (e: unknown) => e instanceof C8sVerifyError && e.code === "unsupported",
-  )
+/** `evidence` with its HCL report replaced by `hcl`. */
+function withHclReport(evidence: AzureSnpEvidence, hcl: Uint8Array): AzureSnpEvidence {
+  return {
+    ...evidence,
+    hcl_report: Buffer.from(hcl).toString("base64url"),
+  }
+}
+
+// The HCL header is host-controlled, so a malformed report must fail closed.
+test("az-snp refuses a malformed HCL report", async () => {
+  const evidence = await cocoEvidence()
+  const hcl = Buffer.from(evidence.hcl_report, "base64url")
+  const badMagic = Buffer.from(hcl)
+  badMagic.writeUInt32LE(0xdeadbeef, 0)
+  const { evidence: azTdx } = JSON.parse(await readFile(join(FIX, "az-tdx-evidence.json"), "utf8"))
+  const cases = {
+    truncated: withHclReport(evidence, hcl.subarray(0, 64)),
+    "bad magic": withHclReport(evidence, badMagic),
+    empty: withHclReport(evidence, new Uint8Array(0)),
+    "az-tdx evidence": azTdx,
+  }
+  for (const [name, malformed] of Object.entries(cases)) {
+    await assert.rejects(
+      verifyEvidence(malformed, {
+        platform: "az-snp",
+      }),
+      isVerificationFailed,
+      name,
+    )
+  }
 })
 
 // --- az-snp: full verification including the vTPM quote ---
 //
-// The WASM verifier checks the HCL-wrapped SNP report AND the vTPM quote — the
+// The hardware verifier checks the HCL-wrapped SNP report AND the vTPM quote — the
 // TPM signature against the AK in the HCL runtime data, the AK→TEE binding,
 // and the freshness anchor in the quote's extraData.
 //
@@ -120,8 +133,8 @@ async function cocoEvidence(): Promise<AzureSnpEvidence> {
   return evidence
 }
 
-const reportData = (s: string) => ({
-  report_data: Buffer.from(s).toString("base64"),
+const challenge = (s: string) => ({
+  challenge: utf8(s),
 })
 
 test("verifyAzureSnpEvidence checks the vTPM challenge and preserves missing-pin warnings", async () => {
@@ -212,8 +225,8 @@ test("verifyAzureSnpEvidence requires expectedReportData as bytes", async () => 
   )
 })
 
-test("the WASM verifier checks the vTPM quote and the VEK's revocation", async () => {
-  const out = await wasmVerify(
+test("the hardware verifier checks the vTPM quote and the VEK's revocation", async () => {
+  const out = await hardwareVerify(
     "az-snp",
     await cocoEvidence(),
     {},
@@ -221,22 +234,47 @@ test("the WASM verifier checks the vTPM quote and the VEK's revocation", async (
       snpCrl: MILAN_CRL,
     },
   )
+  const checks: readonly string[] = out.checks
   assert.equal(out.platform, "az-snp")
-  assert.equal(out.passed, true)
-  assert.equal(out.report_data_match, null, "no expected anchor → match is null, not enforced")
-  assert.equal(out.crl_ok, true)
+  assert.equal(checks.includes("report_data_match"), false, "no expected anchor → not compared")
+  assert.equal(checks.includes("crl_ok"), true)
 })
 
-test("the WASM verifier confirms freshness when the quote extraData matches the anchor", async () => {
-  const out = await wasmVerify("az-snp", await cocoEvidence(), reportData("challenge"), {
-    snpCrl: MILAN_CRL,
-  })
-  assert.equal(out.report_data_match, true, "quote extraData binds the expected nonce")
+test("the hardware verifier confirms freshness when the quote extraData matches the anchor", async () => {
+  const out = await hardwareVerify(
+    "az-snp",
+    await cocoEvidence(),
+    {
+      ...challenge("challenge"),
+      measurements: [COCO_MEASUREMENT],
+    },
+    {
+      snpCrl: MILAN_CRL,
+    },
+  )
+  const checks: readonly string[] = out.checks
+  assert.equal(
+    checks.includes("report_data_match"),
+    true,
+    "quote extraData binds the expected nonce",
+  )
+  assert.equal(out.challengeBinding, "tpm_nonce")
 })
 
-test("the WASM verifier fails closed (throws) on an az-snp freshness mismatch", async () => {
+test("the hardware verifier refuses a matching anchor without the paravisor's measurement", async () => {
   await assert.rejects(
-    wasmVerify("az-snp", await cocoEvidence(), reportData("wrong-nonce"), {
+    hardwareVerify("az-snp", await cocoEvidence(), challenge("challenge"), {
+      snpCrl: MILAN_CRL,
+    }),
+    (e: unknown) =>
+      (e as { kind?: unknown }).kind === "policy_rejected" &&
+      (e as { failures: string[] }).failures.includes("tpm_measurement_required"),
+  )
+})
+
+test("the hardware verifier fails closed (throws) on an az-snp freshness mismatch", async () => {
+  await assert.rejects(
+    hardwareVerify("az-snp", await cocoEvidence(), challenge("wrong-nonce"), {
       snpCrl: MILAN_CRL,
     }),
     (e: unknown) =>
@@ -319,6 +357,9 @@ test("verifyEvidence(platform:az-snp) rejects tampered evidence (HW signature fa
 // Unlike the coco fixture's 9-byte ASCII nonce, its vTPM quote binds the
 // production 48-byte freshness anchor SHA-384(x25519 ‖ mlkem768 ‖ nonce), so this
 // exercises a production-sized quote freshness anchor end to end.
+const LB_MEASUREMENT =
+  "41f77fe5c1416343f84dbeeded504eb4a2c450861317ed3e4e46cd771c79243a4cbeb3d75ec663e6a7a47bd1f4fab503"
+
 test("verifyEvidence(platform:az-snp) verifies a captured LB freshness anchor", async () => {
   const bundle = JSON.parse(
     await readFile(join(FIX, "c8s-verify-v1", "az-snp-bundle.json"), "utf8"),
@@ -336,6 +377,7 @@ test("verifyEvidence(platform:az-snp) verifies a captured LB freshness anchor", 
 
   const res = await verifyEvidence(bundle.evidence, {
     platform: "az-snp",
+    measurements: [LB_MEASUREMENT],
     expectedReportData: expected, // 48-byte SHA-384, carried in the vTPM quote extraData
   })
   assert.equal(res.ok, true)

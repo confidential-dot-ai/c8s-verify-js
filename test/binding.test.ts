@@ -28,9 +28,8 @@ import {
 import { operatorSeed } from "../src/pins.js"
 import { extendRegister } from "../src/rtmr3.js"
 import { bytesToHex, hexToBytes } from "../src/base64.js"
-import { rtmr3_event, rtmr3_extend, rtmr3_seed } from "../src/wasm/attestation_wasm.js"
-import { collateralNeeded, initVerifier, verifyEnvelope } from "../src/wasm-loader.js"
-import type { Evidence } from "../src/hcl.js"
+import { collateralNeeded, verifyEnvelope } from "../src/wasm-loader.js"
+import type { Evidence } from "../src/evidence-types.js"
 import {
   DEC_2026,
   HW_DIR,
@@ -479,17 +478,13 @@ test("the binding helpers refuse malformed input", async () => {
 
 // The client's synchronous RTMR[3] arithmetic must stay byte for byte the
 // verifier's.
-test("operatorSeed and extendRegister match the verifier's RTMR[3] primitives", async () => {
-  await initVerifier()
-  const anchorB64 = Buffer.from(ANCHOR).toString("base64")
-  assert.equal(operatorSeed(ANCHOR), rtmr3_seed(anchorB64))
+test("operatorSeed and extendRegister match the verifier's RTMR[3] replay", async () => {
+  assert.equal(operatorSeed(ANCHOR), await rtmr3Expected(ANCHOR, []))
   assert.equal(operatorSeed(ANCHOR), manifest.seed_hex)
   let reg = hexToBytes(manifest.seed_hex)
-  let wasm = manifest.seed_hex
-  for (const d of manifest.digests) {
+  for (const [i, d] of manifest.digests.entries()) {
     reg = extendRegister(reg, d)
-    wasm = rtmr3_extend(wasm, rtmr3_event(d))
-    assert.equal(bytesToHex(reg), wasm, d)
+    assert.equal(bytesToHex(reg), await rtmr3Expected(ANCHOR, manifest.digests.slice(0, i + 1)), d)
   }
-  assert.equal(wasm, manifest.expected_rtmr3_hex)
+  assert.equal(bytesToHex(reg), manifest.expected_rtmr3_hex)
 })

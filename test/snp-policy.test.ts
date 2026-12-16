@@ -14,8 +14,8 @@ import { dirname, join } from "node:path"
 import { verifyEvidence } from "../src/verify.js"
 import { heldCollateral } from "../src/collateral.js"
 import { C8sVerifyError } from "../src/errors.js"
-import type { Evidence } from "../src/hcl.js"
-import { OCT_2026, pinClock, snpCrl, wasmVerify } from "./collateral.js"
+import type { Evidence } from "../src/evidence-types.js"
+import { hardwareVerify, OCT_2026, pinClock, snpCrl } from "./collateral.js"
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures")
 
@@ -302,6 +302,61 @@ test("a pinned generation must be the one the VEK chains to", async () => {
   )
 })
 
+test("the Genoa VCEK cannot use its CRL from the VLEK field", async () => {
+  const evidence = await genoaEvidence()
+  await assert.rejects(
+    verifyEvidence(evidence, {
+      platform: "snp",
+      snpVlekCrl: snpCrl("genoa"),
+    }),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "collateral_required" &&
+      JSON.stringify(e.details.missing).includes("/vcek/v1/Genoa/crl"),
+  )
+})
+
+test("a bare SNP result reports the reported TCB among its claims", async () => {
+  const r = await verifyEvidence(await genoaEvidence(), {
+    platform: "snp",
+    snpCrl: snpCrl("genoa"),
+  })
+  assert.deepEqual(Object.keys(r.claims).sort(), [
+    "init_data",
+    "launch_digest",
+    "platform_data",
+    "report_data",
+    "signed_data",
+    "tcb",
+  ])
+  assert.deepEqual(r.claims.tcb, {
+    type: "Snp",
+    bootloader: 10,
+    tee: 0,
+    snp: 27,
+    microcode: 27,
+  })
+  assert.equal(r.claims.launch_digest, r.measurement)
+})
+
+test("a pinned generation fails as not genuine on another generation's CRL", async () => {
+  const evidence = await genoaEvidence()
+  for (const [generation, crl] of [
+    ["milan", "milan"],
+    ["genoa", "milan"],
+  ] as const) {
+    await assert.rejects(
+      verifyEvidence(evidence, {
+        platform: "snp",
+        snpCrl: snpCrl(crl),
+        generation,
+      }),
+      code("verification_failed"),
+      `${generation} pin, ${crl} CRL`,
+    )
+  }
+})
+
 test("a generation pin that names no SEV-SNP generation is refused upfront", async () => {
   const evidence = await genoaEvidence()
   for (const generation of [42, "genao", "Genoa", ""]) {
@@ -317,9 +372,9 @@ test("a generation pin that names no SEV-SNP generation is refused upfront", asy
   }
 })
 
-// --- the WASM verifier on bare SNP ---
+// --- the hardware verifier on bare SNP ---
 
-test("the WASM verifier enforces the minimum-TCB floor on bare SNP", async () => {
+test("the hardware verifier enforces the minimum-TCB floor on bare SNP", async () => {
   const evidence = await genoaEvidence()
   const crl = {
     snpCrl: snpCrl("genoa"),
@@ -330,22 +385,23 @@ test("the WASM verifier enforces the minimum-TCB floor on bare SNP", async () =>
     snp: 0,
     microcode: 0,
   }
-  const ok = await wasmVerify(
+  const ok = await hardwareVerify(
     "snp",
     evidence,
     {
-      min_tcb: zero,
+      minTcb: zero,
     },
     crl,
   )
-  assert.equal(ok.min_tcb_met, true)
-  assert.equal(ok.crl_ok, true)
+  const checks: readonly string[] = ok.checks
+  assert.equal(checks.includes("min_tcb_met"), true)
+  assert.equal(checks.includes("crl_ok"), true)
   await assert.rejects(
-    wasmVerify(
+    hardwareVerify(
       "snp",
       evidence,
       {
-        min_tcb: {
+        minTcb: {
           ...zero,
           microcode: 255,
         },
@@ -358,13 +414,13 @@ test("the WASM verifier enforces the minimum-TCB floor on bare SNP", async () =>
   )
 })
 
-test("the WASM verifier refuses a malformed min TCB rather than dropping it", async () => {
+test("the hardware verifier refuses a malformed min TCB rather than dropping it", async () => {
   await assert.rejects(
-    wasmVerify(
+    hardwareVerify(
       "snp",
       await genoaEvidence(),
       {
-        min_tcb: {
+        minTcb: {
           tee: 1,
         },
       },
@@ -372,6 +428,6 @@ test("the WASM verifier refuses a malformed min TCB rather than dropping it", as
         snpCrl: snpCrl("genoa"),
       },
     ),
-    (e: unknown) => (e as { kind?: unknown }).kind === "bad_request",
+    (e: unknown) => (e as { kind?: unknown }).kind === "invalid_request",
   )
 })

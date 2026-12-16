@@ -13,8 +13,8 @@ import { generateNonce } from "../src/nonce.js"
 import { buildBundle } from "./helpers.js"
 import { C8sVerifyError } from "../src/errors.js"
 import { verifyAzureTdxEvidence, type AzureTdxEvidence } from "../src/index.js"
-import type { Evidence, AzTdxEvidence } from "../src/hcl.js"
-import { OCT_2026, pinClock, tdxCollateral, wasmVerify } from "./collateral.js"
+import type { Evidence, AzTdxEvidence } from "../src/evidence-types.js"
+import { hardwareVerify, OCT_2026, pinClock, tdxCollateral } from "./collateral.js"
 
 pinClock(OCT_2026)
 // Intel grades the fixture's TDX module OutOfDate, so every check accepts it.
@@ -38,39 +38,72 @@ async function tdxEvidence(): Promise<Evidence> {
   return JSON.parse(await readFile(join(FIX, "az-tdx-evidence.json"), "utf8")).evidence as Evidence
 }
 
-// MRTD (TD launch measurement) surfaced by the verifier as claims.launch_digest.
+// MRTD (TD launch measurement) surfaced by the verifier as claims.launchDigest.
 // This is what a client would pin for the workload/node image on Azure TDX.
 const TDX_MRTD =
   "024a32b070383331181619fa387cb4d55d1e38879f989933055ccad5bc2db795d1737b66205949d15469dc8c1ba7ab7b"
 
-// --- The WASM verifier on az-tdx: full verification including the vTPM quote ---
+// --- The hardware verifier on az-tdx: full verification including the vTPM quote ---
 //
 // It verifies the HCL-wrapped TD report AND the vTPM quote — the TPM
 // signature against the AK in the HCL runtime data, the AK->TEE binding, the
 // TD quote's ECDSA signature, DCAP chain and Intel collateral, the TD debug
 // policy, and the freshness anchor in the quote's extraData.
 
-const wasmParams = {
-  accepted_tcb_statuses: COLLATERAL.tdxTcbStatuses,
+const requirements = {
+  acceptedTcbStatuses: COLLATERAL.tdxTcbStatuses,
 }
 
-test("the WASM verifier verifies the TD quote + vTPM quote of a recorded az-tdx bundle", async () => {
-  const out = await wasmVerify("az-tdx", await tdxEvidence(), wasmParams, COLLATERAL)
+test("the hardware verifier verifies the TD quote + vTPM quote of a recorded az-tdx bundle", async () => {
+  const out = await hardwareVerify("az-tdx", await tdxEvidence(), requirements, COLLATERAL)
+  const checks: readonly string[] = out.checks
   assert.equal(out.platform, "az-tdx")
-  assert.equal(out.passed, true, "TD quote signature + DCAP chain + collateral must verify")
-  assert.equal(out.report_data_match, null, "no expected anchor → freshness not enforced, null")
-  assert.equal(out.tcb_status?.tcb_status, "OutOfDate")
-  assert.equal(out.claims.launch_digest, TDX_MRTD, "MRTD surfaces as claims.launch_digest")
+  assert.equal(checks.includes("crl_ok"), true, "TD quote signature + DCAP chain + collateral")
+  assert.equal(checks.includes("report_data_match"), false, "no expected anchor → not compared")
+  assert.equal("firmware" in out && out.firmware.status, "OutOfDate")
+  assert.equal(out.claims.launchDigest, TDX_MRTD, "MRTD surfaces as claims.launchDigest")
 })
 
-test("the WASM verifier fails closed (throws) on an az-tdx freshness mismatch", async () => {
+// The fixture's vTPM quote binds the ASCII nonce "challenge".
+const NONCE = new TextEncoder().encode("challenge")
+
+test("the hardware verifier confirms az-tdx freshness with the paravisor's measurement", async () => {
+  const pinned = {
+    ...requirements,
+    challenge: NONCE,
+    measurements: [TDX_MRTD],
+  }
+  const out = await hardwareVerify("az-tdx", await tdxEvidence(), pinned, COLLATERAL)
+  const checks: readonly string[] = out.checks
+  assert.equal(checks.includes("report_data_match"), true)
+  assert.equal(out.challengeBinding, "tpm_nonce")
+})
+
+test("the hardware verifier refuses a matching az-tdx anchor without the paravisor's measurement", async () => {
   await assert.rejects(
-    wasmVerify(
+    hardwareVerify(
       "az-tdx",
       await tdxEvidence(),
       {
-        ...wasmParams,
-        report_data: Buffer.alloc(48).toString("base64"),
+        ...requirements,
+        challenge: NONCE,
+      },
+      COLLATERAL,
+    ),
+    (e: unknown) =>
+      (e as { kind?: unknown }).kind === "policy_rejected" &&
+      (e as { failures: string[] }).failures.includes("tpm_measurement_required"),
+  )
+})
+
+test("the hardware verifier fails closed (throws) on an az-tdx freshness mismatch", async () => {
+  await assert.rejects(
+    hardwareVerify(
+      "az-tdx",
+      await tdxEvidence(),
+      {
+        ...requirements,
+        challenge: new Uint8Array(48),
       },
       COLLATERAL,
     ),
@@ -118,6 +151,15 @@ test("verifyEvidence(platform:az-tdx) fails closed when the freshness anchor is 
     }),
     (e: unknown) => e instanceof C8sVerifyError && e.code === "report_data_mismatch",
   )
+})
+
+test("verifyEvidence(platform:az-tdx) passes with a matching freshness anchor", async () => {
+  const res = await verifyEvidence(await tdxEvidence(), {
+    platform: "az-tdx",
+    measurements: [TDX_MRTD],
+    expectedReportData: NONCE,
+  })
+  assert.equal(res.reportDataMatch, true)
 })
 
 test("verifyEvidence(platform:az-tdx) warns (does not fail) when no anchor is supplied", async () => {
@@ -236,6 +278,40 @@ test("verifyEvidence(platform:az-tdx) warns when the image policy is not platfor
   )
 })
 
+/** `evidence` with its HCL report replaced by `hcl`. */
+function withHclReport(evidence: AzTdxEvidence, hcl: Uint8Array): AzTdxEvidence {
+  return {
+    ...evidence,
+    hcl_report: Buffer.from(hcl).toString("base64url"),
+  }
+}
+
+// The HCL header is host-controlled, so a malformed report must fail closed.
+test("az-tdx refuses a malformed HCL report", async () => {
+  const evidence = (await tdxEvidence()) as AzTdxEvidence
+  const hcl = Buffer.from(evidence.hcl_report!, "base64url")
+  const badMagic = Buffer.from(hcl)
+  badMagic.writeUInt32LE(0xdeadbeef, 0)
+  const { evidence: azSnp } = JSON.parse(
+    await readFile(join(FIX, "az-snp-coco-bound.json"), "utf8"),
+  )
+  const cases = {
+    truncated: withHclReport(evidence, hcl.subarray(0, 64)),
+    "bad magic": withHclReport(evidence, badMagic),
+    empty: withHclReport(evidence, new Uint8Array(0)),
+    "az-snp evidence": azSnp,
+  }
+  for (const [name, malformed] of Object.entries(cases)) {
+    await assert.rejects(
+      verifyEvidence(malformed, {
+        platform: "az-tdx",
+      }),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "verification_failed",
+      name,
+    )
+  }
+})
+
 test("verifyEvidence(platform:az-tdx) rejects tampered evidence (HW verification fails)", async () => {
   const evidence = (await tdxEvidence()) as AzTdxEvidence
   // Flip a byte deep in the HCL report (base64url) — verification must break.
@@ -250,7 +326,7 @@ test("verifyEvidence(platform:az-tdx) rejects tampered evidence (HW verification
   )
 })
 
-// az-tdx has no WASM RTMR[3] argument either way; the measured list is
+// With a measured list the verifier is not given the RTMR[3] pin; the list is
 // replayed against the verified claim exactly as on bare TDX.
 test("verifyEvidence(platform:az-tdx) enforces an RTMR[3] pin with a measured list", async () => {
   const measuredPolicies = ["sha256:" + "1".repeat(64)]
