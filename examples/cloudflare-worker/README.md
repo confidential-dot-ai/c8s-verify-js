@@ -200,8 +200,10 @@ back. It answers 503 with:
   the session passed its 5-hour maximum age. The Worker fails closed on that
   session until the next refresh stores a new one.
 
-An upload over 8 MiB returns `413 {"error":"upload_too_large"}` unsent, and
-any other failure inside the tunnel `502 {"error":"tunnel_failed"}`.
+An upload over 7.75 MiB returns `413 {"error":"upload_too_large"}` unsent: the
+router's 8 MiB limit also covers the headers and the envelope. Any other
+failure inside the tunnel, including a status or header the Workers runtime
+cannot send, returns `502 {"error":"tunnel_failed"}`.
 
 ### Limits
 
