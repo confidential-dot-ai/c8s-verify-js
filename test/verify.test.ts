@@ -619,6 +619,42 @@ test("verifyEvidence ignores measured policies on SNP without a register pin", a
   assert.equal(result.verdict, "verified")
 })
 
+test("verifyEvidence does not read measured policies on SNP without a register pin", async () => {
+  const { snpEvidence } = await loadFixtures()
+  const options = withCollateral<VerifyEvidenceOptions>({
+    measurements: DEMO_MEASUREMENTS,
+  })
+  Object.defineProperty(options, "measuredPolicies", {
+    get() {
+      throw new Error("measuredPolicies was read")
+    },
+    enumerable: true,
+  })
+  assert.equal((await verifyEvidenceAnyTime(snpEvidence, options)).verdict, "verified")
+})
+
+test("a later option getter cannot rewrite the challenge sent to the verifier", async () => {
+  const { snpEvidence } = await loadFixtures()
+  const challenge = new Uint8Array(64)
+  let sent: unknown
+  const capture = (async (request: HardwareRequest) => {
+    sent = (request.requirements as Record<string, unknown>).challenge
+    return verifyHardware(request)
+  }) as VerifyHardware
+  const options = withCollateral<VerifyEvidenceOptions>({
+    expectedReportData: challenge,
+  })
+  Object.defineProperty(options, "hostDataBinding", {
+    get() {
+      challenge.fill(1)
+      return undefined
+    },
+    enumerable: true,
+  })
+  await assert.rejects(verifyEvidenceWithAnyTime(capture, snpEvidence, options))
+  assert.deepEqual(sent, new Uint8Array(64))
+})
+
 test("verifyEvidence refuses a TDX collateral policy on SNP", async () => {
   const { snpEvidence } = await loadFixtures()
   await assert.rejects(

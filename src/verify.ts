@@ -42,7 +42,7 @@ import {
   resolveWorkload,
 } from "./workload.js"
 import { requireTdxImage, type TdxImage } from "./manifest.js"
-import { snapshotEvidenceOptions, snapshotPolicy } from "./policy-snapshot.js"
+import { readMeasuredPolicies, snapshotEvidenceOptions, snapshotPolicy } from "./policy-snapshot.js"
 import {
   enforceTdxTcb,
   validateTdxTcbPolicy,
@@ -2154,7 +2154,7 @@ export async function verifyEvidenceWith(
   if (nonceBound === true && expected === undefined) {
     fail("invalid_request", "nonceBound requires expectedReportData: no binding, no nonce")
   }
-  const measured = wantRtmr3 === undefined ? [] : validateMeasuredPolicies(opts.measuredPolicies)
+  const measured = wantRtmr3 === undefined ? [] : readMeasuredPolicies(callerOptions)
   // INVARIANT: Pins come from this private copy, so edits during verification have no effect.
   const tdxImage = evidenceTdxImage(wantPlatform, opts.tdxImage)
   const allow = acceptedMeasurements(opts.measurements, tdxImage).map((m) => m.toLowerCase())

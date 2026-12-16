@@ -260,6 +260,47 @@ test("explicit undefined and unknown register keys reach validation", () => {
   assert.equal(Object.getOwnPropertyDescriptor(copy, "__proto__")?.value, "y")
 })
 
+test("a hidden or inherited undefined register reaches validation", () => {
+  const hidden = Object.defineProperty(
+    {
+      1: REG("a"),
+    },
+    2,
+    {
+      value: undefined,
+    },
+  )
+  const inherited = Object.assign(
+    Object.create({
+      2: undefined,
+    }) as object,
+    {
+      1: REG("a"),
+    },
+  )
+  for (const rtmrs of [hidden, inherited]) {
+    const copy = snapshotPolicy({ rtmrs }).rtmrs as object
+    assert.ok(Object.hasOwn(copy, "2"))
+  }
+})
+
+test("string lists keep hidden entries and ignore their iterator", () => {
+  const list = (value: string) => {
+    const hidden = Object.defineProperty([""], 0, {
+      value,
+      enumerable: false,
+    })
+    hidden[Symbol.iterator] = [].values.bind([])
+    return hidden
+  }
+  const snapshot = snapshotPolicy({
+    measurements: list(REG("a")),
+    tdxTcbStatuses: list("UpToDate") as VerifyPolicy["tdxTcbStatuses"],
+  })
+  assert.deepEqual(snapshot.measurements, [REG("a")])
+  assert.deepEqual(snapshot.tdxTcbStatuses, ["UpToDate"])
+})
+
 test("absent registers are not manufactured", () => {
   const copy = snapshotPolicy({
     rtmrs: {
