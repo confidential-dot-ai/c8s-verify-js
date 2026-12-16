@@ -5,11 +5,10 @@
 import { sha384 } from "@noble/hashes/sha2.js"
 import { bytesToHex, hexToBytes, utf8ToBytes } from "./base64.js"
 import { fail } from "./errors.js"
+import { CANONICAL_SHA256_DIGEST } from "./formats.js"
 
 /** The most measured policies a node may report. */
 export const MAX_MEASURED_POLICIES = 256
-
-const CANONICAL_POLICY_DIGEST = /^sha256:[0-9a-f]{64}$/
 
 /**
  * Fold one policy digest into an RTMR value the way the node measures it:
@@ -51,7 +50,7 @@ export function validateMeasuredPolicies(list: unknown): string[] {
 }
 
 function requirePolicyDigest(entry: unknown): string {
-  if (typeof entry !== "string" || !CANONICAL_POLICY_DIGEST.test(entry)) {
+  if (typeof entry !== "string" || !CANONICAL_SHA256_DIGEST.test(entry)) {
     fail(
       "rtmr3_denied",
       `measured policy list is malformed: ${JSON.stringify(entry)} is not a canonical sha256:<64 lowercase hex> digest`,

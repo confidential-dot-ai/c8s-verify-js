@@ -14,6 +14,7 @@
 // extra fields are allowed (build manifests carry other data).
 
 import { fail } from "./errors.js"
+import { CANONICAL_REGISTER_HEX } from "./formats.js"
 import { parseStrictJson, type JsonValue } from "./strict-json.js"
 
 const REGISTERS = ["mrtd", "rtmr1", "rtmr2"] as const
@@ -30,13 +31,6 @@ export interface TdxImage {
   /** Guest rootfs / UKI section chain (`claims.platform_data.rtmr_2`). */
   rtmr2: string
 }
-
-/**
- * Exactly 96 lowercase hex chars. Uppercase is rejected rather than folded:
- * the manifest is a measurement reference, and accepting mixed case would let
- * two spellings of one value slip past byte-exact comparisons elsewhere.
- */
-const REGISTER_HEX = /^[0-9a-f]{96}$/
 
 /**
  * Validate one register field of a tuple; `context` names the source for the
@@ -60,7 +54,7 @@ function requireRegister(context: string, name: string, value: unknown): string 
       `${context}: ${JSON.stringify(name)} is ${value.length} chars, want 96 lowercase hex chars`,
     )
   }
-  if (!REGISTER_HEX.test(value)) {
+  if (!CANONICAL_REGISTER_HEX.test(value)) {
     fail("invalid_request", `${context}: ${JSON.stringify(name)} is not 96 lowercase hex chars`)
   }
   return value

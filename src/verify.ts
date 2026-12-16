@@ -14,6 +14,7 @@ import {
   hexToBytes,
 } from "./base64.js"
 import { C8sVerifyError, fail } from "./errors.js"
+import { CALLER_REGISTER_HEX, CANONICAL_REGISTER_HEX } from "./formats.js"
 import { snpReportVersion, toWasmEvidence, type Evidence } from "./hcl.js"
 import {
   BINDING_ATTEST_LB,
@@ -1048,16 +1049,13 @@ function rtmrFromClaims(result: WasmVerifyResult, idx: number): unknown {
   return pd?.[`rtmr_${idx}`]
 }
 
-/** The exact register encoding the claims carry: 96 lowercase hex chars. */
-const CLAIM_REGISTER_HEX = /^[0-9a-f]{96}$/
-
 /**
  * The `rtmrsPinned` entry an `rtmr3Binding` pin proves: the verified RTMR[3].
  * A claim that is absent or malformed fails closed.
  */
 function boundRtmr3(result: WasmVerifyResult): string {
   const got = rtmrFromClaims(result, 3)
-  if (typeof got !== "string" || !CLAIM_REGISTER_HEX.test(got)) {
+  if (typeof got !== "string" || !CANONICAL_REGISTER_HEX.test(got)) {
     fail("rtmr3_denied", "the verifier held the RTMR[3] binding but reported no RTMR[3]", {
       details: {
         register: "rtmr_3",
@@ -1098,7 +1096,7 @@ function enforceRegisterPin(
   code: "rtmr_denied" | "rtmr3_denied",
 ): string {
   const got = rtmrFromClaims(result, idx)
-  if (typeof got !== "string" || !CLAIM_REGISTER_HEX.test(got)) {
+  if (typeof got !== "string" || !CANONICAL_REGISTER_HEX.test(got)) {
     fail(
       code,
       `cannot enforce the RTMR[${idx}] pin: the verified claims carry no well-formed ` +
@@ -1149,7 +1147,7 @@ export function enforceRtmr3Pin(
   if (
     measured.length > 0 &&
     typeof got === "string" &&
-    CLAIM_REGISTER_HEX.test(got) &&
+    CANONICAL_REGISTER_HEX.test(got) &&
     got !== want
   ) {
     const replayed = replayMeasuredPolicies(want, measured, got)
@@ -1217,7 +1215,7 @@ function acceptedMeasurements(
       fail("invalid_request", "measurements must be an array of hex strings")
     }
     for (const m of measurements) {
-      if (typeof m !== "string" || !/^[0-9a-fA-F]{96}$/.test(m)) {
+      if (typeof m !== "string" || !CALLER_REGISTER_HEX.test(m)) {
         fail(
           "invalid_request",
           `measurements entry ${JSON.stringify(m)} is not 96 hex characters (SHA-384)`,

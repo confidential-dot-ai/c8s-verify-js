@@ -16,6 +16,7 @@ import { parse as parseYaml } from "yaml"
 import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "./base64.js"
 import { subtle } from "./crypto-env.js"
 import { C8sVerifyError, fail } from "./errors.js"
+import { CANONICAL_REGISTER_HEX } from "./formats.js"
 import type { TdxImage } from "./manifest.js"
 import { encodePEM } from "./pem.js"
 import { launchSeed } from "./pins.js"
@@ -51,7 +52,6 @@ const IPV4 = /^((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(25[0-5]|2[0-4]\d|1\d\d|[
 /** golang.org/x/mod/semver.IsValid. */
 const SEMVER =
   /^v(0|[1-9]\d*)(\.(0|[1-9]\d*)(\.(0|[1-9]\d*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?)?)?$/
-const REGISTER = /^[0-9a-f]{96}$/
 const CURVE_BYTES: Record<string, number> = {
   "P-256": 32,
   "P-384": 48,
@@ -194,7 +194,7 @@ export function parseImages(doc: string | Uint8Array, at: string): ImagePin[] {
 
 function register(value: JsonValue | undefined, at: string): string {
   const s = str(value, at)
-  if (!REGISTER.test(s)) {
+  if (!CANONICAL_REGISTER_HEX.test(s)) {
     throw new Error(`${at}: must be 96 lowercase hex characters`)
   }
   return s
