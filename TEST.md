@@ -62,9 +62,9 @@ export SNP_CRL_FILE=crl.der
 
 node --import tsx --input-type=module <<'JS'
 import { readFile } from "node:fs/promises";
-import { C8sClient } from "./src/index.js";
+import { createPinnedClient } from "./src/index.js";
 
-const client = new C8sClient({
+const client = createPinnedClient({
   baseUrl: process.env.ROUTER_URL,
   platform: "snp",
   measurements: [process.env.SNP_MEASUREMENT],

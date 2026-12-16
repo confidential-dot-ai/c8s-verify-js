@@ -5,7 +5,13 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
-import { C8sClient, type C8sClientOptions, type TdxCollateral } from "../src/index.js";
+import {
+  C8sClient,
+  createPinnedClient,
+  createPublishedClient,
+  type C8sClientOptions,
+  type TdxCollateral,
+} from "../src/index.js";
 import { C8sVerifyError } from "../src/errors.js";
 import { base64UrlToBytes } from "../src/base64.js";
 import { parseImages, publishedPolicy, type PublishedCache } from "../src/published.js";
@@ -396,6 +402,70 @@ async function syntheticCluster(listed = "") {
     attesting: (f: () => void) => (onAttest = f),
   };
 }
+
+test("createPinnedClient accepts a mesh CA, an allowlist or both", () => {
+  const baseUrl = "https://router.test";
+  const meshCaPem = "pinned CA";
+  const allowlist = new Uint8Array([1]);
+  for (const pins of [{ meshCaPem }, { allowlist }, { meshCaPem, allowlist }]) {
+    const options = { baseUrl, ...pins, ...fixtureCollateral("snp") };
+    const client = createPinnedClient(options);
+    assert.ok(client instanceof C8sClient);
+    assert.deepEqual(client.policy, new C8sClient(options).policy);
+  }
+});
+
+test("createPublishedClient connects using the cluster's published pins", async (t) => {
+  pinClock(OCT_2026, t);
+  const c = await syntheticCluster();
+  c.add("nodes", { nodes: c.image({ launch_file_digest: NODE_LAUNCH }) });
+  c.routes("m1");
+  const client = createPublishedClient({
+    baseUrl: "https://router.test",
+    taImages: c.image({}),
+    operatorKeys: c.operatorPem,
+    fetch: c.fetch,
+    ...SYNTHETIC,
+  });
+  const session = await injectVerifiers(client, c.verifiers).connect();
+  assert.equal(session.attestation.verdict, "verified");
+  assert.equal(session.attestation.routeDigest, sha256hex("m1"));
+});
+
+test("the client factories refuse missing or mixed trust anchors", async () => {
+  const baseUrl = "https://router.test";
+  const taImages = await read("ta-images.json");
+  const operatorKeys = await read("operator-keys.pem");
+  const pinned = { baseUrl, meshCaPem: "pinned CA" };
+  const published = { baseUrl, taImages, operatorKeys };
+  const mixed = { ...published, ...pinned };
+  const invalid = { name: "C8sVerifyError", code: "invalid_request" };
+  assert.throws(() => createPinnedClient({ ...pinned, ...RECORDED }), invalid);
+  assert.throws(
+    () => createPublishedClient({ ...published, ...fixtureCollateral("snp") }),
+    invalid,
+  );
+  // @ts-expect-error A pinned client requires a mesh CA or allowlist.
+  assert.throws(() => createPinnedClient({ baseUrl }), invalid);
+  // @ts-expect-error A published client requires operator keys.
+  assert.throws(() => createPublishedClient({ baseUrl, taImages }), invalid);
+  // @ts-expect-error A published configuration cannot stand in for pinned trust.
+  assert.throws(() => createPinnedClient(published), invalid);
+
+  // @ts-expect-error Published images cannot select trust for a pinned client.
+  assert.throws(() => createPinnedClient(mixed), invalid);
+  // @ts-expect-error A published client derives its mesh CA.
+  assert.throws(() => createPublishedClient(mixed), invalid);
+  // @ts-expect-error A pinned configuration cannot stand in for the publication.
+  assert.throws(() => createPublishedClient(pinned), invalid);
+  // @ts-expect-error Operator keys require published images.
+  assert.throws(() => createPinnedClient({ ...pinned, operatorKeys }), invalid);
+  // @ts-expect-error Trust Authority collateral requires published images.
+  assert.throws(() => createPinnedClient({ ...pinned, taCollateral: {} }), invalid);
+  const routeFloor = { revision: 1, digest: "01".repeat(32) };
+  // @ts-expect-error Published clients derive their route policy.
+  assert.throws(() => createPublishedClient({ ...published, routeFloor }), invalid);
+});
 
 test("connect reads the routes entry the router applied after the chain was read", async (t) => {
   pinClock(OCT_2026, t);

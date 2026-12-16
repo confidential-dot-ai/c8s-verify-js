@@ -5,7 +5,7 @@
 // terminates inside the LB's enclave — so a malicious TLS-terminating proxy in
 // front of the LB cannot read or forge application traffic.
 //
-//   const client = new C8sClient({ baseUrl, measurements: [...], meshCaPem, snpCrl });
+//   const client = createPinnedClient({ baseUrl, measurements: [...], meshCaPem, snpCrl });
 //   const session = await client.connect();
 //   console.log(session.attestation.measurement);
 //   const res = await session.fetch("/v1/chat", { method: "POST", body: "..." });
@@ -299,6 +299,31 @@ const DERIVED = [
   "routeDigests",
   "routeOperatorKeys",
 ] as const;
+
+type PublishedTrust = "taImages" | "operatorKeys" | "taCollateral";
+type ManualPins = (typeof DERIVED)[number] | "routeFloor";
+
+export type PinnedClientOptions = C8sClientOptions &
+  Partial<Record<PublishedTrust, never>> &
+  ({ meshCaPem: string } | { allowlist: string | Uint8Array });
+
+export type PublishedClientOptions = C8sClientOptions &
+  Partial<Record<ManualPins, never>> &
+  Required<Pick<C8sClientOptions, "taImages" | "operatorKeys">>;
+
+export function createPinnedClient(options: PinnedClientOptions): C8sClient {
+  if (options?.taImages !== undefined) {
+    fail("invalid_request", "createPinnedClient cannot accept taImages");
+  }
+  return new C8sClient(options);
+}
+
+export function createPublishedClient(options: PublishedClientOptions): C8sClient {
+  if (options?.taImages === undefined) {
+    fail("invalid_request", "createPublishedClient requires taImages");
+  }
+  return new C8sClient(options);
+}
 
 export interface RequestInit {
   method?: string;
