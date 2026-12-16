@@ -6,7 +6,12 @@ import assert from "node:assert/strict"
 
 import type { HardwareRequest } from "@confidential.ai/attestation-js"
 import { verifyEvidenceWith, type VerifyEvidenceOptions } from "../src/verify.js"
-import { type HardwareResult, type VerifyHardware } from "../src/hardware.js"
+import {
+  verifyHardwareWith,
+  type HardwarePolicy,
+  type HardwareResult,
+  type VerifyHardware,
+} from "../src/hardware.js"
 import { C8sVerifyError } from "../src/errors.js"
 import { hexToBytes } from "../src/base64.js"
 import { snpCrl, tdxCollateral } from "./collateral.js"
@@ -14,6 +19,7 @@ import { snpCrl, tdxCollateral } from "./collateral.js"
 const HEX48 = (b: string) => b.repeat(48)
 const HEX32 = (b: string) => b.repeat(32)
 const DIGEST = `sha256:${HEX32("cd")}`
+const DIGEST2 = `sha256:${HEX32("ef")}`
 const IMAGE = {
   mrtd: HEX48("01"),
   rtmr1: HEX48("02"),
@@ -48,6 +54,40 @@ function capturing(): { verify: VerifyHardware; request: () => HardwareRequest }
 function answering(result: unknown): VerifyHardware {
   return (() => Promise.resolve(result)) as VerifyHardware
 }
+
+test("two pins on one register are refused before the verifier runs", async () => {
+  const pin = {
+    anchorDigest: HEX32("ee"),
+  }
+  const cases = [
+    {
+      platform: "snp",
+      initData: hexToBytes(HEX32("aa")),
+      hostDataPin: pin,
+    },
+    {
+      platform: "tdx",
+      rtmrs: {
+        3: HEX48("04"),
+      },
+      rtmr3Pin: pin,
+    },
+  ]
+  for (const c of cases) {
+    const { verify, request } = capturing()
+    await assert.rejects(
+      verifyHardwareWith(verify, {
+        evidence: {},
+        measurements: [],
+        rtmrs: {},
+        ...c,
+      }),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+      c.platform,
+    )
+    assert.equal(request(), undefined, c.platform)
+  }
+})
 
 test("each option reaches the verifier as its platform's requirement", async () => {
   const cases: {
@@ -402,6 +442,37 @@ test("each verifier answer maps to its c8s-verify error code", async () => {
   }
 })
 
+test("a TCB rejection reports the graded status", async () => {
+  const firmware = {
+    fmspc: "00a06d080000",
+    status: "OutOfDate",
+  }
+  const verify = (() =>
+    Promise.reject(
+      Object.assign(new Error("rejected"), {
+        kind: "policy_rejected",
+        failures: ["tcb_status_accepted"],
+        firmware,
+      }),
+    )) as VerifyHardware
+  await assert.rejects(
+    verifyEvidenceWith(
+      verify,
+      {},
+      {
+        ...TDX,
+        platform: "tdx",
+        tdxImage: IMAGE,
+      },
+    ),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "tcb_denied" &&
+      e.details.status === "OutOfDate" &&
+      e.details.fmspc === "00a06d080000",
+  )
+})
+
 /** A passing TDX result for the IMAGE pin, with `overrides`. */
 function tdxResult(overrides: Record<string, unknown> = {}): HardwareResult {
   return {
@@ -443,6 +514,72 @@ const imagePolicy = {
   tdxImage: IMAGE,
 }
 
+test("an inherited FMC minimum reaches the verifier", async () => {
+  class Floor {
+    bootloader = 1
+    tee = 2
+    snp = 3
+    microcode = 4
+    get fmc() {
+      return this.microcode + 1
+    }
+  }
+  const probe = capturing()
+  await assert.rejects(
+    verifyEvidenceWith(
+      probe.verify,
+      {},
+      {
+        ...SNP,
+        minTcb: new Floor(),
+      },
+    ),
+  )
+  assert.deepEqual(probe.request().requirements.minTcb, {
+    bootloader: 1,
+    tee: 2,
+    snp: 3,
+    microcode: 4,
+    fmc: 5,
+  })
+})
+
+test("an unchecked SNP minimum cannot satisfy policy", async () => {
+  const result = {
+    platform: "snp",
+    checks: ["crl_ok"],
+    collateral: tdxResult().collateral,
+  }
+  const minTcb = {
+    bootloader: 1,
+    tee: 2,
+    snp: 3,
+    microcode: 4,
+  }
+  await assert.rejects(
+    verifyEvidenceWith(answering(result), {}, { ...SNP, minTcb }),
+    (e: unknown) =>
+      e instanceof C8sVerifyError && e.code === "tcb_denied" && e.message.includes("min_tcb_met"),
+  )
+})
+
+test("TDX 1.5 can fail on current firmware alone", async () => {
+  const reject = rejecting({
+    failures: ["tcb_status_accepted"],
+    firmware: {
+      status: "UpToDate",
+      currentStatus: "OutOfDate",
+    },
+  })
+  await assert.rejects(
+    verifyEvidenceWith(reject, {}, imagePolicy),
+    (e: unknown) =>
+      e instanceof C8sVerifyError && e.code === "tcb_denied" && e.details.status === "OutOfDate",
+  )
+})
+
+// A result is checked, not trusted: one that passed but lists collateral
+// that is missing or not current fails closed.
 test("a passing result without current collateral fails closed", async () => {
   const cases = [
     {
@@ -529,6 +666,314 @@ test("a passing result without current collateral fails closed", async () => {
   }
 })
 
+// A requested check the result does not list was not enforced, so it fails
+// closed with the code of the rule it stands for.
+test("a passing result that omits a requested check fails closed", async () => {
+  const cases = [
+    {
+      omit: "mrtd_match",
+      want: "measurement_denied",
+    },
+    {
+      omit: "rtmr_match[1]",
+      want: "rtmr_denied",
+    },
+    {
+      omit: "tcb_status_accepted",
+      want: "tcb_denied",
+    },
+    {
+      omit: "crl_ok",
+      want: "collateral_denied",
+    },
+  ]
+  for (const c of cases) {
+    const checks = tdxResult().checks.filter((check) => check !== c.omit)
+    await assert.rejects(
+      verifyEvidenceWith(answering(tdxResult({ checks })), {}, imagePolicy),
+      (e: unknown) =>
+        e instanceof C8sVerifyError &&
+        e.code === c.want &&
+        (e.details.failures as string[]).includes(c.omit),
+      c.omit,
+    )
+  }
+})
+
+const BINDING_PIN = {
+  anchorDigest: HEX32("ee"),
+}
+
+/** Policies, each with the checks its pins require and the code each omission fails with. */
+const REQUIRED_CHECKS: {
+  name: string
+  policy: Omit<HardwarePolicy, "evidence">
+  codes: Record<string, string>
+}[] = [
+  {
+    name: "snp with init data",
+    policy: {
+      platform: "snp",
+      reportData: REPORT_DATA,
+      initData: hexToBytes(HEX32("aa")),
+      measurements: [HEX48("bb")],
+      rtmrs: {},
+      minTcb: {
+        bootloader: 1,
+        tee: 2,
+        snp: 3,
+        microcode: 4,
+      },
+    },
+    codes: {
+      crl_ok: "collateral_denied",
+      report_data_match: "report_data_mismatch",
+      host_data_match: "init_data_denied",
+      launch_digest_match: "measurement_denied",
+      min_tcb_met: "tcb_denied",
+    },
+  },
+  {
+    name: "snp with a HOSTDATA binding",
+    policy: {
+      platform: "snp",
+      measurements: [],
+      rtmrs: {},
+      hostDataPin: BINDING_PIN,
+    },
+    codes: {
+      crl_ok: "collateral_denied",
+      host_data_binding_match: "init_data_denied",
+    },
+  },
+  {
+    name: "tdx with register pins",
+    policy: {
+      platform: "tdx",
+      reportData: REPORT_DATA,
+      initData: hexToBytes(HEX48("aa")),
+      measurements: [IMAGE.mrtd],
+      rtmrs: {
+        1: IMAGE.rtmr1,
+        2: IMAGE.rtmr2,
+        3: HEX48("04"),
+      },
+    },
+    codes: {
+      crl_ok: "collateral_denied",
+      tcb_status_accepted: "tcb_denied",
+      report_data_match: "report_data_mismatch",
+      init_data_match: "init_data_denied",
+      mrtd_match: "measurement_denied",
+      "rtmr_match[1]": "rtmr_denied",
+      "rtmr_match[2]": "rtmr_denied",
+      "rtmr_match[3]": "rtmr3_denied",
+    },
+  },
+  {
+    name: "tdx with an RTMR[3] binding",
+    policy: {
+      platform: "tdx",
+      measurements: [],
+      rtmrs: {},
+      rtmr3Pin: BINDING_PIN,
+    },
+    codes: {
+      crl_ok: "collateral_denied",
+      tcb_status_accepted: "tcb_denied",
+      rtmr3_binding_match: "rtmr3_denied",
+    },
+  },
+]
+
+test("a passing result that omits any one requested check fails with that check's code", async () => {
+  for (const { name, policy, codes } of REQUIRED_CHECKS) {
+    const verifyListing = (checks: string[]) =>
+      verifyHardwareWith(
+        answering({
+          platform: policy.platform,
+          checks,
+          collateral: tdxResult().collateral,
+        }),
+        {
+          ...policy,
+          evidence: {},
+        },
+      )
+    const required = Object.keys(codes)
+    assert.equal((await verifyListing(required)).platform, policy.platform, name)
+    for (const [omit, code] of Object.entries(codes)) {
+      await assert.rejects(
+        verifyListing(required.filter((check) => check !== omit)),
+        (e: unknown) => {
+          assert.ok(e instanceof C8sVerifyError)
+          assert.equal(e.code, code)
+          assert.deepEqual(e.details.failures, [omit])
+          return true
+        },
+        `${name}: ${omit}`,
+      )
+    }
+  }
+})
+
+test("the SNP generation reaches the verifier as AMD's name, and an unknown one is refused", async () => {
+  const policy = {
+    platform: "snp",
+    evidence: {},
+    measurements: [],
+    rtmrs: {},
+  }
+  const known = capturing()
+  await assert.rejects(
+    verifyHardwareWith(known.verify, {
+      ...policy,
+      generation: "GENOA",
+    }),
+  )
+  assert.deepEqual(known.request().collateral, {
+    generation: "Genoa",
+  })
+  const unknown = capturing()
+  await assert.rejects(
+    verifyHardwareWith(unknown.verify, {
+      ...policy,
+      generation: "rome",
+    }),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+  )
+  assert.equal(unknown.request(), undefined)
+})
+
+/** A verifier that rejects every request on policy, carrying `rejection`. */
+function rejecting(rejection: Record<string, unknown>): VerifyHardware {
+  const error = Object.assign(
+    new Error("policy rejected"),
+    {
+      kind: "policy_rejected",
+    },
+    rejection,
+  )
+  return () => Promise.reject(error)
+}
+
+test("a policy rejection reports what the evidence showed", async () => {
+  const observed = {
+    reportData: "0a".repeat(64),
+    initData: HEX48("0b"),
+    launchDigest: HEX48("0c"),
+    rtmrs: [HEX48("10"), HEX48("11"), HEX48("12"), HEX48("13")],
+  }
+  const cases = [
+    {
+      failure: "report_data_match",
+      want: "report_data_mismatch",
+      got: observed.reportData,
+    },
+    {
+      failure: "host_data_binding_match",
+      want: "init_data_denied",
+      got: observed.initData,
+    },
+    {
+      failure: "rtmr_match[1]",
+      want: "rtmr_denied",
+      got: HEX48("11"),
+    },
+    {
+      failure: "rtmr_match[2]",
+      want: "rtmr_denied",
+      got: HEX48("12"),
+    },
+    {
+      failure: "rtmr_match[3]",
+      want: "rtmr3_denied",
+      got: HEX48("13"),
+    },
+  ]
+  for (const c of cases) {
+    await assert.rejects(
+      verifyEvidenceWith(
+        rejecting({
+          failures: [c.failure],
+          observed,
+        }),
+        {},
+        imagePolicy,
+      ),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === c.want && e.details.got === c.got,
+      c.failure,
+    )
+  }
+  await assert.rejects(
+    verifyEvidenceWith(
+      rejecting({
+        failures: ["mrtd_match"],
+        observed,
+      }),
+      {},
+      imagePolicy,
+    ),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "measurement_denied" &&
+      e.details.measurement === observed.launchDigest &&
+      e.message.includes(observed.launchDigest),
+  )
+})
+
+test("an expired record is named among the broken rules", async () => {
+  const expired = rejecting({
+    failures: ["collateral expired"],
+    expired: ["tcb-info 00a06d080000", "root-crl"],
+  })
+  await assert.rejects(
+    verifyEvidenceWith(expired, {}, imagePolicy),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "collateral_denied" &&
+      JSON.stringify(e.details.failures) ===
+        JSON.stringify(["collateral tcb-info 00a06d080000", "collateral root-crl"]),
+  )
+})
+
+test("missing collateral names the records to fetch", async () => {
+  const url = "https://kdsintf.amd.com/vcek/v1/Genoa/crl"
+  const verify = (() =>
+    Promise.reject(
+      Object.assign(new Error("AMD CRL required"), {
+        kind: "collateral_required",
+        missing: [url],
+      }),
+    )) as VerifyHardware
+  await assert.rejects(
+    verifyEvidenceWith(verify, {}, SNP),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "collateral_required" &&
+      JSON.stringify(e.details.missing) === JSON.stringify([url]),
+  )
+})
+
+test("a result reports its claims under their attestation-rs names", async () => {
+  const r = await verifyEvidenceWith(answering(tdxResult()), {}, imagePolicy)
+  assert.deepEqual(r.claims, {
+    launch_digest: IMAGE.mrtd,
+    report_data: "00".repeat(64),
+    signed_data: "",
+    init_data: "00".repeat(48),
+    tcb: {
+      type: "Tdx",
+      tcb_svn: "00",
+    },
+    platform_data: {
+      rtmr_1: IMAGE.rtmr1,
+      rtmr_2: IMAGE.rtmr2,
+    },
+  })
+})
+
+/** A result holding an RTMR[3] binding, reporting `platformData.rtmr_3` and `extra`. */
 function boundResult(rtmr3: unknown, extra: Record<string, unknown> = {}): HardwareResult {
   const base = tdxResult()
   return tdxResult({
@@ -567,6 +1012,46 @@ test("a held RTMR[3] binding without a well-formed RTMR[3] fails closed", async 
       run(rtmr3),
       (e: unknown) => e instanceof C8sVerifyError && e.code === "rtmr3_denied",
       String(rtmr3),
+    )
+  }
+})
+
+// The verifier names the journal prefix the register proves; the result
+// reports only that, and only if it is a prefix of the caller's journal.
+test("a journal binding reports exactly the measured prefix", async () => {
+  const run = (extra: Record<string, unknown>) =>
+    verifyEvidenceWith(
+      answering(boundResult(HEX48("0a"), extra)),
+      {},
+      {
+        ...imagePolicy,
+        rtmr3Binding: {
+          anchorDigest: HEX48("05"),
+          journal: [DIGEST, DIGEST2],
+        },
+      },
+    )
+  assert.deepEqual(
+    (
+      await run({
+        measuredPrefix: [],
+      })
+    ).rtmr3Extends,
+    [],
+  )
+  assert.deepEqual(
+    (
+      await run({
+        measuredPrefix: [DIGEST],
+      })
+    ).rtmr3Extends,
+    [DIGEST],
+  )
+  for (const measuredPrefix of [undefined, [DIGEST2], [DIGEST, DIGEST2, DIGEST]]) {
+    await assert.rejects(
+      run({ measuredPrefix }),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "rtmr3_denied",
+      JSON.stringify(measuredPrefix),
     )
   }
 })
