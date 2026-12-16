@@ -443,9 +443,6 @@ const client = new C8sClient({
 });
 const verdict = await client.attestLB(observedLeafSha256); // optional: the leaf you saw
 // Pin verdict.servingLeafSha256 (hex) on every TLS connection you send requests on.
-// Send verdict.routeDigest as X-C8s-Expect-Route, and the workload stamp's
-// verdict.workload.allowlistDigestHex as X-C8s-Expect-Allowlist, so the router
-// refuses requests once the route manifest or its allowlist changes.
 ```
 
 The verdict is a statement about a leaf hash, not about one connection or
@@ -459,9 +456,8 @@ Workers `fetch()`) verifies only the returned evidence and the leaf it names —
 it does not authenticate the HTTPS connection or make application requests fail
 closed against a TLS-terminating MITM, because an attacker who can terminate
 HTTPS for the origin can relay the attestation challenge and still read or
-modify application traffic even when `X-C8s-Expect-*` headers are sent.
-Certificate-blind clients that need an attested channel should use `attest-pq`
-(`connect()`).
+modify application traffic. Certificate-blind clients that need an attested
+channel should use `attest-pq` (`connect()`).
 
 On Cloudflare Workers, import the WASM verifier as a module from the exported
 `"c8s-verify/wasm/attestation_wasm_bg.wasm"` subpath and pass it to
