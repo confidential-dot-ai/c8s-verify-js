@@ -35,12 +35,15 @@ import {
   type XWingKeyPair,
 } from "./keyagreement.js"
 import {
+  SESSION_MAX_AGE_LIMIT_SECONDS,
   SESSION_MAX_AGE_SECONDS,
   Tunnel,
   originHost,
+  type PreparedRequest,
   type RequestInit,
   type TunnelResponse,
 } from "./tunnel.js"
+import type { Expect } from "./envelope.js"
 import { bytesToBase64Url } from "./base64.js"
 import { C8sVerifyError, fail } from "./errors.js"
 import type { TdxImage } from "./manifest.js"
@@ -133,7 +136,8 @@ export { decodePEM, decodeOnePEM, encodePEM } from "./pem.js"
 export { generateNonce } from "./nonce.js"
 export { initVerifier, collateralNeeded, evaluateEnvelope, verifyEnvelope } from "./wasm-loader.js"
 export type { Evidence, SnpEvidence, AzSnpEvidence, AzTdxEvidence, TdxEvidence } from "./hcl.js"
-export type { RequestInit, TunnelResponse } from "./tunnel.js"
+export type { PreparedRequest, RequestInit, TunnelResponse } from "./tunnel.js"
+export type { Expect } from "./envelope.js"
 
 const WELL_KNOWN = "/.well-known/c8s"
 
@@ -361,6 +365,10 @@ interface SessionOptions {
   routes?: PublishedRoutes
   /** Unix seconds of the handshake, from which the maximum age runs; default now. */
   establishedAt?: number
+  /** The bundle's `session_max_age`, in seconds; default 5 hours, at most 24. */
+  maxAgeSeconds?: number
+  /** The bundle's `session_idle_ttl`, in seconds. */
+  idleTtlSeconds?: number
   /** The clock, in Unix seconds. */
   now?: () => number
 }
@@ -642,8 +650,9 @@ export class C8sClient {
   async connect(): Promise<Session> {
     const establishedAt = this.now()
     const keyPair = await generateXWingKeyPair()
+    let bundle: AttestationBundle | undefined
     const { attestation, routes } = await this.attest(
-      (nonce) => this.fetchAttestation(nonce, keyPair),
+      async (nonce) => (bundle = await this.fetchAttestation(nonce, keyPair)),
       (bundle, nonce, policy) =>
         verifyAttestationWith(verifiersOf(this), bundle, nonce, policy, keyPair.ek),
     )
@@ -664,6 +673,8 @@ export class C8sClient {
       attestation,
       routes,
       establishedAt,
+      maxAgeSeconds: lifetime(bundle?.session_max_age),
+      idleTtlSeconds: lifetime(bundle?.session_idle_ttl),
       now: this.now,
     })
   }
@@ -790,13 +801,17 @@ export class C8sClient {
   }
 }
 
+/** A bundle's session lifetime in seconds, or undefined when absent or not a positive integer. */
+function lifetime(seconds: unknown): number | undefined {
+  return Number.isSafeInteger(seconds) && (seconds as number) > 0 ? (seconds as number) : undefined
+}
+
 /**
  * An established, verified, over-encrypted session with the LB. It erases its
- * request secret once closed, once the router ends the session (HTTP 401
- * `channel_error`, 503 `route_digest_changed` or `router_digest_changed`),
- * and on its first use 5 hours or more after the handshake, the router's
- * default maximum age; later requests fail with `channel_error` without being
- * sent.
+ * request secret once closed, once the router retires the session (401
+ * `channel_error`, sealed or not), and on its first use `maxAgeSeconds` or
+ * more after the handshake; later requests fail with `channel_error` without
+ * being sent.
  */
 export class Session {
   readonly baseUrl: string
@@ -811,18 +826,35 @@ export class Session {
    * application can bind bearer credentials to this exact channel.
    */
   readonly exporter: Uint8Array
+  /**
+   * Seconds after the handshake at which the session's secret is erased: the
+   * bundle's `session_max_age`, at most 24 hours, else the router's default
+   * of 5 hours.
+   */
+  readonly maxAgeSeconds: number
+  /**
+   * The bundle's `session_idle_ttl`: seconds the router keeps an unused
+   * session. Only the router enforces it; schedule a request or a new
+   * handshake before it lapses.
+   */
+  readonly idleTtlSeconds?: number
   private readonly tunnel: Tunnel
 
   constructor(o: SessionOptions) {
     const now = o.now ?? (() => Date.now() / 1000)
     const routes = o.routes
+    this.maxAgeSeconds = Math.min(
+      o.maxAgeSeconds ?? SESSION_MAX_AGE_SECONDS,
+      SESSION_MAX_AGE_LIMIT_SECONDS,
+    )
+    this.idleTtlSeconds = o.idleTtlSeconds
     this.tunnel = new Tunnel({
       baseUrl: o.baseUrl,
       prefix: o.prefix,
       fetch: o.fetch,
       sessionId: o.sessionId,
       requestSecret: o.requestSecret,
-      expiresAt: (o.establishedAt ?? now()) + SESSION_MAX_AGE_SECONDS,
+      expiresAt: (o.establishedAt ?? now()) + this.maxAgeSeconds,
       now,
       admit:
         routes &&
@@ -859,15 +891,47 @@ export class Session {
    * form (start with `/`) and the headers may carry at most one `Host`. With
    * `routeOperatorKeys`, a request the attested manifest routes to no backend
    * is refused (`route_unmatched`); connect again to attest a newer manifest.
-   * A sealed request over 8 MiB is refused (`invalid_request`). A non-200
-   * outer response fails with `channel_error`, its `details.status` and, when
-   * the router sent its JSON error envelope, `details.code`.
+   * A sealed request over 8 MiB is refused (`invalid_request`).
+   *
+   * A refusal fails with `channel_error`. `details.sealed` says whether the
+   * router authenticated it: a sealed refusal carries `details.status`,
+   * `details.code` and, by code, `details.time`, `details.routeDigest` or
+   * `details.taCertPem`; an unsealed one, a non-200 outer response, carries
+   * `details.status` and, when the body is the router's JSON error envelope,
+   * `details.code`. An unsealed answer says nothing about whether the router
+   * ran the request. `fetch` is {@link Session.prepare} then `send`; with
+   * `repeatable`, a `clock_skew` refusal seals the request again once.
    */
   fetch(path: string, init: RequestInit = {}): Promise<TunnelResponse> {
     return this.tunnel.fetch(path, init)
   }
 
-  /** Why the session ended (`closed`, `expired` or the router's code), or undefined while live. */
+  /**
+   * Seal a request without sending it. Every `send()` posts the same bytes,
+   * and the router runs one request ID at most once: to retry a request that
+   * must not run twice, send the same prepared request again, never a new
+   * one. A `request_replayed` refusal then means an earlier copy ran and its
+   * response is lost; `request_expired` says nothing about an earlier copy.
+   */
+  prepare(path: string, init: RequestInit = {}): Promise<PreparedRequest> {
+    return this.tunnel.prepare(path, init)
+  }
+
+  /**
+   * The digests later requests may be routed under, in place of those the
+   * handshake bound; a request's own `expect` replaces it. Set it after a
+   * `route_digest_changed` or `router_digest_changed` refusal once you have
+   * verified the new digest; sealing the request again is then safe.
+   */
+  get expect(): Expect | undefined {
+    return this.tunnel.expect
+  }
+
+  set expect(expect: Expect | undefined) {
+    this.tunnel.expect = expect
+  }
+
+  /** Why the session ended (`closed`, `expired` or `channel_error`), or undefined while live. */
   get ended(): string | undefined {
     return this.tunnel.ended
   }

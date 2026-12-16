@@ -365,6 +365,17 @@ export interface AttestationBundle {
    * `expectedRtmr3` pin, and trusted only as far as it replays.
    */
   measured_policies?: string[]
+  /**
+   * attest-pq: seconds a session may stay unused before the router retires
+   * it. Unauthenticated: used for scheduling only.
+   */
+  session_idle_ttl?: number
+  /**
+   * attest-pq: seconds after the handshake at which the router retires the
+   * session. Unauthenticated: used for scheduling and as the erasure
+   * deadline, at most 24 hours.
+   */
+  session_max_age?: number
 }
 
 /** Claims block inside the WASM verifier's JSON result. */
