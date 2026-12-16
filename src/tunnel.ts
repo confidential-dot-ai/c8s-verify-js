@@ -334,6 +334,7 @@ export async function openResponse(
       responseAadPrefix(ctx.sessionId, ctx.requestId, responseId),
     )
     const head = await frames.open()
+    ctx.signal?.throwIfAborted()
     return {
       head: head.plaintext,
       body: head.final ? emptyStream() : frameStream(src, frames, ctx.signal),
@@ -367,6 +368,7 @@ function frameStream(
           signal?.throwIfAborted()
           for (;;) {
             const { plaintext, final } = await frames.open()
+            signal?.throwIfAborted()
             if (plaintext.length > 0) {
               controller.enqueue(plaintext)
             }
