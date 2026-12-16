@@ -1,5 +1,6 @@
+import type { FirmwareAssessment } from "@confidential.ai/attestation-js"
 // TDX TCB-status policy: the TCB levels the caller accepts, enforced by the
-// WASM verifier and checked again against its verdict.
+// hardware verifier and checked again against its result.
 
 import { fail } from "./errors.js"
 
@@ -37,6 +38,8 @@ const DEFAULT_ACCEPTED: readonly TdxTcbStatus[] = ["UpToDate"]
 /** The TCB status a verdict evaluated from Intel's collateral. */
 export interface TdxTcbResult {
   status: TdxTcbStatus
+  /** The TCB status after a TD-preserving update, when the quote reports one. */
+  currentStatus?: TdxTcbStatus
   /** The platform's FMSPC, from its PCK certificate (hex). */
   fmspc: string
   /** Intel security advisories listed for the matched TCB level. */
@@ -107,14 +110,39 @@ export function enforceTdxTcb(
     fmspc: tcb.fmspc,
     advisoryIds: tcb.advisory_ids ?? [],
   }
-  if (!accepted.includes(status)) {
+  const denied = unacceptedStatus(result, accepted)
+  if (denied !== undefined) {
     fail(
       "tcb_denied",
-      `TDX TCB status is ${status}, not one of the accepted ${accepted.join(", ")}: genuine silicon, but platform firmware or configuration the policy does not accept`,
+      `TDX TCB status is ${denied}, not one of the accepted ${accepted.join(", ")}: genuine silicon, but platform firmware or configuration the policy does not accept`,
       {
         details: { ...result, accepted },
       },
     )
   }
   return result
+}
+
+export function tdxTcbResult(firmware: FirmwareAssessment): TdxTcbResult {
+  const { status, currentStatus, fmspc } = firmware
+  return {
+    status,
+    ...(currentStatus !== undefined ? { currentStatus } : {}),
+    fmspc,
+    advisoryIds: [...firmware.advisoryIds],
+  }
+}
+
+/** The launch or current TCB status the policy does not accept, if any. */
+function unacceptedStatus(
+  result: TdxTcbResult,
+  accepted: readonly TdxTcbStatus[],
+): TdxTcbStatus | undefined {
+  if (!accepted.includes(result.status)) {
+    return result.status
+  }
+  if (result.currentStatus !== undefined && !accepted.includes(result.currentStatus)) {
+    return result.currentStatus
+  }
+  return undefined
 }

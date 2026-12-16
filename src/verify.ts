@@ -1,7 +1,12 @@
-// The verification policy layer. Wraps the attestation-rs WASM verifier and the
-// X.509 chain check, and turns their raw outputs into a pass/fail decision against
-// a caller-supplied policy (expected measurements, platform, freshness binding).
+// The verification policy layer. Wraps the hardware verifier and the X.509
+// chain check, and turns their outputs into a pass/fail decision against a
+// caller-supplied policy (expected measurements, platform, freshness binding).
 
+import type {
+  HardwareResult,
+  FirmwareAssessment,
+  Rtmr3Binding as BindingRequirement,
+} from "@confidential.ai/attestation-js"
 import * as z from "zod/mini"
 import { collateralNeeded, verifyEnvelope } from "./wasm-loader.js"
 import { verifyCertChain, type Certificate, type ChainResult } from "./x509.js"
@@ -1154,12 +1159,69 @@ async function bindingExtends(
   return pin.journal.slice(0, n)
 }
 
+export function hardwareBindingExtends(
+  result: HardwareResult,
+  pin: BindingRequirement | undefined,
+): string[] | undefined {
+  if (pin === undefined) {
+    return undefined
+  }
+  if (pin.journal === undefined) {
+    return [...(pin.extends ?? [])]
+  }
+  const prefix = "measuredPrefix" in result ? result.measuredPrefix : undefined
+  if (!isJournalPrefix(prefix, pin.journal)) {
+    fail("rtmr3_denied", "the verifier proved no prefix of the RTMR[3] binding's journal", {
+      details: {
+        register: "rtmr_3",
+        got: result.claims.platformData?.rtmr_3,
+        failures: ["rtmr3_binding_match"],
+      },
+    })
+  }
+  return [...prefix]
+}
+
+/** Whether the verified challenge dates the hardware report, not only an Azure vTPM quote. */
+export function bindsHardwareReport(result: HardwareResult): boolean {
+  return result.challengeBinding === "report_data"
+}
+
+/** `true` when the verifier compared report_data to the freshness anchor, else `null`. */
+export function reportDataChecked(result: HardwareResult): true | null {
+  const checks: readonly string[] = result.checks
+  return checks.includes("report_data_match") ? true : null
+}
+
+/** The Intel firmware assessment of a TDX result. */
+export function firmwareOf(result: HardwareResult): FirmwareAssessment | undefined {
+  return "firmware" in result ? result.firmware : undefined
+}
+
+/** The verified report's version: the SNP report's, 0 on TDX. */
+export function hardwareReportversionof(result: HardwareResult): number {
+  return "reportVersion" in result ? result.reportVersion : 0
+}
+
+/** Whether `prefix` is the start of `journal`, entry for entry. */
+export function isJournalPrefix(
+  prefix: readonly string[] | undefined,
+  journal: readonly string[],
+): prefix is readonly string[] {
+  return (
+    Array.isArray(prefix) &&
+    prefix.length <= journal.length &&
+    prefix.every((digest, i) => digest === journal[i])
+  )
+}
+
 interface PreparedIdentity {
   chain: ChainResult
   proof: MeshIdentityProof
   transcript: Uint8Array
   frontDoorMode: string
   routeDigest: string
+  caPinned: boolean
 }
 
 /**
@@ -1671,9 +1733,10 @@ async function prepareIdentity(
     fail("invalid_cert", "identity verification requires a served leaf certificate")
   }
 
+  const meshCaPem = policy.meshCaPem
   let selectedCA: Uint8Array | undefined
-  if (policy.meshCaPem !== undefined) {
-    const pinnedCAs = decodePEM(policy.meshCaPem, "CERTIFICATE")
+  if (meshCaPem !== undefined) {
+    const pinnedCAs = decodePEM(meshCaPem, "CERTIFICATE")
     if (pinnedCAs.length === 0) {
       fail("invalid_cert", "meshCaPem contains no PEM CERTIFICATE block")
     }
@@ -1726,6 +1789,7 @@ async function prepareIdentity(
     transcript,
     frontDoorMode: fields.frontDoorMode,
     routeDigest: fields.routeDigest,
+    caPinned: meshCaPem !== undefined,
   }
 }
 
@@ -2211,7 +2275,7 @@ async function verifyBundle(
             ? {
                 kind: "none",
               }
-            : leafPolicy(identity.chain.leaf, policy.meshCaPem !== undefined),
+            : leafPolicy(identity.chain.leaf, identity.caPinned),
           fresh,
           warnings,
         )
@@ -2224,7 +2288,7 @@ async function verifyBundle(
   // cluster identity does not depend on the measurement pins, so the gap is a
   // prominent warning instead.
   if (isTdxPlatform(wantPlatform) && !imageComplete(policy.tdxImage, registers)) {
-    if (policy.meshCaPem === undefined) {
+    if (!identity.caPinned) {
       fail(
         "measurement_incomplete",
         "TDX deployment-class verdict requires a platform-complete image pin: MRTD alone " +
@@ -2256,7 +2320,7 @@ async function verifyBundle(
     cert: certInfo(identity.chain),
     claims: result.claims,
     workload,
-    trustClass: policy.meshCaPem !== undefined ? "specific-cluster" : "deployment-class",
+    trustClass: identity.caPinned ? "specific-cluster" : "deployment-class",
     ...(rtmrsPinned.length > 0 ? { rtmrsPinned } : {}),
     ...(rtmr3Extends !== undefined ? { rtmr3Extends } : {}),
     ...(measuredPolicies.length > 0 ? { measuredPolicies } : {}),
@@ -2401,6 +2465,7 @@ export interface EvidenceResult {
   measurement: string
   /** The SEV-SNP report's version (e.g. 5); 0 on TDX. */
   reportVersion: number
+  /** See {@link AttestationResult.reportDataMatch}. */
   reportDataMatch: boolean | null
   /** The TDX TCB status this verdict evaluated and accepted; present on TDX platforms. */
   tdxTcb?: TdxTcbResult

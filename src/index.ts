@@ -91,6 +91,7 @@ export type {
   SnpMinTcb,
   Verdict,
 } from "./verify.js"
+export type { HardwareClaims, TcbClaim } from "./hardware.js"
 export { operatorSeed } from "./pins.js"
 export {
   canonicalDigest,
@@ -127,7 +128,13 @@ export type { PublishedRoutes, RouteFloor } from "./routes.js"
 export { decodePEM, decodeOnePEM, encodePEM } from "./pem.js"
 export { generateNonce } from "./nonce.js"
 export { initVerifier, collateralNeeded, evaluateEnvelope, verifyEnvelope } from "./wasm-loader.js"
-export type { Evidence, SnpEvidence, AzSnpEvidence, AzTdxEvidence, TdxEvidence } from "./hcl.js"
+export type {
+  Evidence,
+  SnpEvidence,
+  AzSnpEvidence,
+  AzTdxEvidence,
+  TdxEvidence,
+} from "./evidence-types.js"
 
 const WELL_KNOWN = "/.well-known/c8s"
 
