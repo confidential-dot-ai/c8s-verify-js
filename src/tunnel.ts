@@ -658,7 +658,8 @@ export class Tunnel {
     }
 
     const requestId = randomBytes(REQUEST_ID_BYTES)
-    const timestamp = Math.max(0, Math.floor(this.now()) + this.clockOffset)
+    const offset = this.clockOffset
+    const timestamp = Math.max(0, Math.floor(this.now()) + offset)
     const sealed = await sealRequest(
       this.live(),
       this.sessionIdBytes,
@@ -670,7 +671,7 @@ export class Tunnel {
       requestId: bytesToBase64Url(requestId),
       timestamp,
       send: (options = {}) =>
-        this.send(sealed, requestId, BigInt(timestamp), options.signal ?? init.signal),
+        this.send(sealed, requestId, BigInt(timestamp), offset, options.signal ?? init.signal),
     }
   }
 
@@ -678,6 +679,7 @@ export class Tunnel {
     sealed: Uint8Array,
     requestId: Uint8Array,
     timestamp: bigint,
+    offset: number,
     signal?: AbortSignal,
   ): Promise<TunnelResponse> {
     this.live()
@@ -713,7 +715,7 @@ export class Tunnel {
       throw e
     }
     if ("refusal" in head) {
-      throw this.refused(head.refusal)
+      throw this.refused(head.refusal, offset)
     }
     const stream = opened.body
     return {
@@ -727,12 +729,16 @@ export class Tunnel {
   }
 
   /** The error a sealed refusal surfaces as, learning the router's clock from `clock_skew`. */
-  private refused(refusal: Refusal): C8sVerifyError {
+  private refused(refusal: Refusal, offset: number): C8sVerifyError {
     if (endsSession(refusal.status, refusal.code)) {
       this.end(refusal.code)
     }
     if (refusal.code === "clock_skew" && refusal.time !== undefined) {
       this.clockOffset = refusal.time - Math.floor(this.now())
+    }
+    // The offset outlived a correction of the local clock: relearn it.
+    if (refusal.code === "request_expired" && offset !== 0 && offset === this.clockOffset) {
+      this.clockOffset = 0
     }
     return new C8sVerifyError(
       "channel_error",

@@ -1130,6 +1130,22 @@ test("after clock_skew the tunnel stamps requests with the router's clock", asyn
   assert.equal(await (await prepared.send()).text(), "null")
 })
 
+test("a request_expired refusal drops a clock offset the local clock outgrew", async () => {
+  let holder = NOW + 500
+  const r = await routed({
+    holder: () => holder,
+    server: () => NOW,
+  })
+  await assert.rejects(r.tunnel.fetch("/"), refused("clock_skew"))
+  assert.equal(await (await r.tunnel.fetch("/")).text(), "null")
+  // The local clock is corrected: the learned offset now stamps 500 s behind.
+  holder = NOW
+  await assert.rejects(r.tunnel.fetch("/"), refused("request_expired"))
+  const next = await r.tunnel.prepare("/")
+  assert.equal(next.timestamp, NOW)
+  assert.equal(await (await next.send()).text(), "null")
+})
+
 test("a repeatable request is sealed again once after clock_skew", async () => {
   const r = await routed({
     holder: () => NOW + 500,
