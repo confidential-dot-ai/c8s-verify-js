@@ -3,7 +3,7 @@ import type { TdxCollateral } from "./collateral.js"
 import { C8sVerifyError, fail } from "./errors.js"
 import { isUint8Array } from "./hardware.js"
 import { requireTdxImage, type TdxImage } from "./manifest.js"
-import type { SnpMinTcb, VerifyPolicy } from "./verify.js"
+import type { SnpMinTcb, VerifyEvidenceOptions, VerifyPolicy } from "./verify.js"
 
 type Copy = (value: unknown) => unknown
 
@@ -39,19 +39,45 @@ function copyMinTcb(value: unknown): unknown {
   return { bootloader, tee, snp, microcode, fmc }
 }
 
-/** Own enumerable keys plus registers 1-3 by name, each read once. */
+/**
+ * Own enumerable keys, undefined values included, plus any other register
+ * 1-3 by name, each read once; malformed pins stay for the resolver to reject.
+ */
 function copyRtmrs(value: unknown): unknown {
   if (!isRecord(value) || Array.isArray(value)) {
-    return structuredClone(value)
+    return value
   }
-  const copy: Record<string, unknown> = {}
-  for (const key of new Set([...Object.keys(value), "1", "2", "3"])) {
-    const pin = value[key]
-    if (pin !== undefined) {
-      copy[key] = structuredClone(pin)
+  const copy = Object.create(null) as Record<string, unknown>
+  const own = Object.keys(value)
+  for (const key of own) {
+    copy[key] = value[key]
+  }
+  for (const key of ["1", "2", "3"]) {
+    if (!own.includes(key)) {
+      copyInheritedRegister(copy, value, key)
     }
   }
   return copy
+}
+
+function copyInheritedRegister(
+  copy: Record<string, unknown>,
+  rtmrs: Record<string, unknown>,
+  key: string,
+): void {
+  const pin = rtmrs[key]
+  if (pin !== undefined) {
+    copy[key] = pin
+  }
+}
+
+/** The image tuple's fields, read once and left for the verifier to validate in order. */
+function copyTdxImage(value: unknown): unknown {
+  if (!isRecord(value) || Array.isArray(value)) {
+    return value
+  }
+  const { mrtd, rtmr1, rtmr2 } = value as Partial<TdxImage>
+  return { mrtd, rtmr1, rtmr2 }
 }
 
 function copyRtmr3Binding(value: unknown): unknown {
@@ -116,22 +142,67 @@ const POLICY_KEYS: Record<keyof VerifyPolicy, Copy> = {
   tdxTcbStatuses: structuredClone,
 }
 
-function copyPolicyKey(policy: VerifyPolicy, key: keyof VerifyPolicy): unknown {
+const keep: Copy = (value) => value
+
+/** Report data is copied and size-checked by the hardware verifier, which rejects non-bytes. */
+const EVIDENCE_KEYS: Record<keyof VerifyEvidenceOptions, Copy> = {
+  generation: POLICY_KEYS.generation,
+  measurements: POLICY_KEYS.measurements,
+  expectedReportData: keep,
+  platform: POLICY_KEYS.platform,
+  expectedRtmr3: POLICY_KEYS.expectedRtmr3,
+  measuredPolicies: keep,
+  operatorPublicKeyPem: POLICY_KEYS.operatorPublicKeyPem,
+  rtmrs: POLICY_KEYS.rtmrs,
+  rtmr3Binding: POLICY_KEYS.rtmr3Binding,
+  hostDataBinding: POLICY_KEYS.hostDataBinding,
+  pinPolicies: POLICY_KEYS.pinPolicies,
+  initDataHash: POLICY_KEYS.initDataHash,
+  nonceBound: keep,
+  tdxImage: copyTdxImage,
+  minTcb: POLICY_KEYS.minTcb,
+  snpCrl: POLICY_KEYS.snpCrl,
+  snpVlekCrl: POLICY_KEYS.snpVlekCrl,
+  tdxCollateral: POLICY_KEYS.tdxCollateral,
+  tdxTcbStatuses: POLICY_KEYS.tdxTcbStatuses,
+}
+
+function copyKey(
+  options: Record<string, unknown>,
+  key: string,
+  copy: Copy,
+  label: string,
+): unknown {
   try {
-    const value: unknown = policy[key]
+    const value = options[key]
     if (value === undefined) {
       return undefined
     }
-    const copy = POLICY_KEYS[key]
     return copy(value)
   } catch (cause) {
     if (cause instanceof C8sVerifyError) {
       throw cause
     }
-    fail("invalid_request", `verification policy ${key} could not be read`, {
+    fail("invalid_request", `${label} ${key} could not be read`, {
       cause,
     })
   }
+}
+
+/** A private copy of `options` holding the keys of `copiers`, each read exactly once. */
+function snapshotKeys<T extends object>(
+  options: T,
+  copiers: Record<keyof T & string, Copy>,
+  label: string,
+): T {
+  const snapshot: Record<string, unknown> = {}
+  for (const [key, copy] of Object.entries<Copy>(copiers)) {
+    const value = copyKey(options as Record<string, unknown>, key, copy, label)
+    if (value !== undefined) {
+      snapshot[key] = value
+    }
+  }
+  return snapshot as T
 }
 
 /**
@@ -143,12 +214,10 @@ export function snapshotPolicy(policy: VerifyPolicy): VerifyPolicy {
   if (!policy) {
     return policy
   }
-  const snapshot: Record<string, unknown> = {}
-  for (const key of Object.keys(POLICY_KEYS) as (keyof VerifyPolicy)[]) {
-    const value = copyPolicyKey(policy, key)
-    if (value !== undefined) {
-      snapshot[key] = value
-    }
-  }
-  return snapshot
+  return snapshotKeys(policy, POLICY_KEYS, "verification policy")
+}
+
+/** {@link snapshotPolicy} for direct evidence verification options. */
+export function snapshotEvidenceOptions(options: VerifyEvidenceOptions): VerifyEvidenceOptions {
+  return snapshotKeys(options, EVIDENCE_KEYS, "verification options")
 }

@@ -221,11 +221,14 @@ test("inherited register pins survive the snapshot", () => {
       1: REG("a"),
     },
   )
-  assert.deepEqual(snapshotPolicy({ rtmrs }).rtmrs, {
-    1: REG("a"),
-    2: REG("b"),
-    3: REG("c"),
-  })
+  assert.deepEqual(
+    { ...snapshotPolicy({ rtmrs }).rtmrs },
+    {
+      1: REG("a"),
+      2: REG("b"),
+      3: REG("c"),
+    },
+  )
 })
 
 test("pinPolicies is copied by index, not by its iterator", () => {
@@ -246,4 +249,22 @@ test("an image tuple with inherited registers keeps all three", () => {
     rtmr1: REG("b"),
     rtmr2: REG("c"),
   })
+})
+
+test("explicit undefined and unknown register keys reach validation", () => {
+  const rtmrs = JSON.parse('{"1": "x", "__proto__": "y"}') as Record<string, unknown>
+  rtmrs[2] = undefined
+  rtmrs[7] = undefined
+  const copy = snapshotPolicy({ rtmrs }).rtmrs as Record<string, unknown>
+  assert.deepEqual(Object.keys(copy).sort(), ["1", "2", "7", "__proto__"])
+  assert.equal(Object.getOwnPropertyDescriptor(copy, "__proto__")?.value, "y")
+})
+
+test("absent registers are not manufactured", () => {
+  const copy = snapshotPolicy({
+    rtmrs: {
+      1: REG("a"),
+    },
+  }).rtmrs as object
+  assert.deepEqual(Object.keys(copy), ["1"])
 })

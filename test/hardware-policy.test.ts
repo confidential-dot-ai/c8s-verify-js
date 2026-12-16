@@ -171,3 +171,43 @@ test("each platform's defaults reach the verifier", async () => {
     assert.equal(ran(), true, c.platform)
   }
 })
+
+test("challenge and initDataHash are refused past their hardware widths", async () => {
+  const cases = [
+    {
+      reportData: new Uint8Array(65),
+    },
+    {
+      initData: new Uint8Array(31),
+    },
+    {
+      initData: new Uint8Array(33),
+    },
+  ]
+  for (const c of cases) {
+    const { verify, ran } = refusing()
+    await assert.rejects(
+      verifyHardwareWith(verify, {
+        ...POLICY,
+        platform: "tdx",
+        ...c,
+      }),
+      hasCode("invalid_request"),
+    )
+    assert.equal(ran(), false)
+  }
+})
+
+test("challenge and initDataHash at their hardware widths reach the verifier", async () => {
+  const { verify, ran } = refusing()
+  await assert.rejects(
+    verifyHardwareWith(verify, {
+      ...POLICY,
+      platform: "tdx",
+      reportData: new Uint8Array(64),
+      initData: new Uint8Array(32),
+    }),
+    hasCode("verification_failed"),
+  )
+  assert.equal(ran(), true)
+})

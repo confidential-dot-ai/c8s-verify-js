@@ -120,14 +120,21 @@ function digests(name: string, list: unknown): string[] {
   return copy as string[]
 }
 
+// The intrinsic getter reads a typed array's internal slot in any realm.
+const TypedArray = Object.getPrototypeOf(Uint8Array.prototype) as object
+
+/** Whether `value` is a Uint8Array from any realm holding at least one byte. */
+function isNonEmptyBytes(value: unknown): value is Uint8Array {
+  return isUint8Array(value) && (Reflect.get(TypedArray, "byteLength", value) as number) > 0
+}
+
 /** A non-empty anchor, copied. */
 function anchorCopy(name: string, anchor: unknown): string | Uint8Array {
   if (typeof anchor === "string" && anchor.length > 0) {
     return anchor
   }
-  const copy = isUint8Array(anchor) ? new Uint8Array(anchor) : undefined
-  if (copy !== undefined && copy.length > 0) {
-    return copy
+  if (isNonEmptyBytes(anchor)) {
+    return new Uint8Array(anchor)
   }
   fail("invalid_request", `${name}.anchor must be a non-empty string or byte array`)
 }

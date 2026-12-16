@@ -194,9 +194,14 @@ test("an RTMR[3] binding pin takes anchor bytes from another realm", async () =>
     },
   })
   assert.deepEqual(r.rtmr3Extends, manifest.digests)
+  const detached = new Uint8Array(read("anchor.pem"))
+  structuredClone(detached.buffer, {
+    transfer: [detached.buffer],
+  })
   for (const anchor of [
     foreign("Uint8Array", new Uint8Array()),
     foreign("Uint16Array", read("anchor.pem")),
+    detached,
   ]) {
     await assert.rejects(
       verifyEvidence(EVIDENCE, {
