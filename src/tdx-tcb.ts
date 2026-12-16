@@ -68,10 +68,11 @@ export function validateTdxTcbPolicy(
   if (accepted === undefined) {
     return DEFAULT_ACCEPTED
   }
-  if (!Array.isArray(accepted) || accepted.length === 0) {
+  const statuses = Array.isArray(accepted) ? Object.freeze([...accepted]) : []
+  if (statuses.length === 0) {
     fail("invalid_request", "tdxTcbStatuses must list at least one TCB status")
   }
-  for (const status of accepted) {
+  for (const status of statuses) {
     if (!TCB_STATUSES.includes(status) || REFUSED.includes(status)) {
       fail(
         "invalid_request",
@@ -79,7 +80,7 @@ export function validateTdxTcbPolicy(
       )
     }
   }
-  return accepted
+  return statuses
 }
 
 /**
@@ -91,12 +92,6 @@ export function enforceTdxTcb(
   firmware: FirmwareAssessment | undefined,
   accepted: readonly TdxTcbStatus[],
 ): TdxTcbResult {
-  if (firmware == null) {
-    fail(
-      "collateral_denied",
-      "the verifier evaluated no TDX TCB status — refusing to report a TCB policy that was never enforced",
-    )
-  }
   const result = tdxTcbResult(firmware)
   const denied = unacceptedStatus(result, accepted)
   if (denied !== undefined) {
@@ -114,13 +109,20 @@ export function enforceTdxTcb(
   return result
 }
 
-function tdxTcbResult(firmware: FirmwareAssessment): TdxTcbResult {
-  const { status, currentStatus, fmspc } = firmware
+/** The verdict's TCB statuses; an assessment without them fails closed. */
+function tdxTcbResult(firmware: Partial<FirmwareAssessment> | undefined): TdxTcbResult {
+  const { status, currentStatus, fmspc, advisoryIds } = firmware ?? {}
+  if (typeof status !== "string" || typeof fmspc !== "string" || !Array.isArray(advisoryIds)) {
+    fail(
+      "collateral_denied",
+      "the verifier evaluated no TDX TCB status — refusing to report a TCB policy that was never enforced",
+    )
+  }
   return {
     status,
     ...(currentStatus !== undefined ? { currentStatus } : {}),
     fmspc,
-    advisoryIds: [...firmware.advisoryIds],
+    advisoryIds: [...(advisoryIds as readonly string[])],
   }
 }
 

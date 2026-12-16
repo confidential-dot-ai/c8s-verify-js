@@ -78,7 +78,7 @@ async function tlsCertAnchor(): Promise<Uint8Array> {
 //
 // It verifies the TD quote's ECDSA signature, the DCAP chain to the pinned
 // Intel SGX Root CA and Intel's collateral, rejects debug TDs, replays the CC
-// event log against RTMR0-3, and binds report_data directly.
+// event log against RTMR0-2, and binds report_data directly.
 
 /** Run the hardware verifier on bare TDX evidence with the fixture's collateral. */
 function verifyTdx(evidence: TdxEvidence, requirements: Record<string, unknown> = {}) {

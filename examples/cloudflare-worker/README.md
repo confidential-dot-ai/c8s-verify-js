@@ -29,8 +29,9 @@ compiled by the Worker's own toolchain during `cf deploy`.)*
 `createPublishedClient` defaults to TDX and reuses `tdxCollateral` for both the
 router and the Trust Authority. If your Trust Authority runs on a different
 FMSPC than your router, pass `taCollateral: { tdxCollateral: taTdxCollateral }`
-alongside `tdxCollateral`; supplying collateral for the wrong FMSPC fails with
-`verification_failed`.
+alongside `tdxCollateral`. Collateral for the wrong FMSPC fails with
+`verification_failed` for the router, and with `published_denied` for the Trust
+Authority, whose `cause` is the `verification_failed` error.
 
 ## Verifying the deployment
 

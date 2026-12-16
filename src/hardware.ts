@@ -123,11 +123,10 @@ export async function verifyHardwareWith(
   verify: VerifyHardware,
   policy: HardwarePolicy,
 ): Promise<HardwareResult> {
-  if (policy.reportData instanceof Uint8Array) {
-    policy = {
-      ...policy,
-      reportData: new Uint8Array(policy.reportData),
-    }
+  policy = {
+    ...policy,
+    reportData: snapshotBytes("the challenge", policy.reportData, 1, 64),
+    initData: snapshotBytes("initDataHash", policy.initData, 32, 32),
   }
   const { request, checks } = prepareRequest(policy)
   let result: HardwareResult
@@ -159,6 +158,30 @@ export async function verifyHardwareWith(
   }
   checkGeneration(result, policy.generation)
   return result
+}
+
+// The intrinsic getters read a typed array's internal slots in any realm.
+const TypedArray = Object.getPrototypeOf(Uint8Array.prototype) as object
+
+/**
+ * A copy of caller bytes taken before verification starts, so writes or a
+ * transfer while it is pending change nothing it reports. Bytes from any realm
+ * qualify; anything else passes through for the verifier to reject.
+ */
+function snapshotBytes(
+  name: string,
+  bytes: Uint8Array | undefined,
+  min: number,
+  max: number,
+): Uint8Array | undefined {
+  if (Reflect.get(TypedArray, Symbol.toStringTag, bytes) !== "Uint8Array") {
+    return bytes
+  }
+  const length = Reflect.get(TypedArray, "byteLength", bytes) as number
+  if (length < min || length > max) {
+    fail("invalid_request", `${name} must be ${min} to ${max} bytes, got ${length}`)
+  }
+  return new Uint8Array(bytes!)
 }
 
 /** The one place the expected platform selects a request shape. */
@@ -198,7 +221,7 @@ function prepareRequest(p: HardwarePolicy): PreparedRequest {
       return {
         request: {
           platform: "tdx",
-          evidence: wireEvidence<"tdx">(p.evidence),
+          evidence: wireEvidence<"tdx">(withoutUndefinedEventLog(p.evidence)),
           requirements: tdxRequirements(p),
           ...intelCollateral(p.tdxCollateral),
         },
@@ -255,6 +278,28 @@ function refuseForeignPins(platform: string, pins: Record<string, unknown>): voi
 /** Untrusted evidence, typed as the expected platform's; the verifier parses it. */
 function wireEvidence<P extends Platform>(evidence: Evidence): RequestFor<P>["evidence"] {
   return evidence as RequestFor<P>["evidence"]
+}
+
+/**
+ * `evidence` without an explicitly undefined `cc_eventlog`, which the verifier
+ * refuses as a value; every other property keeps its descriptor for the
+ * verifier's own checks.
+ */
+function withoutUndefinedEventLog(evidence: Evidence): Evidence {
+  let own: PropertyDescriptorMap
+  let proto: object | null
+  try {
+    own = Object.getOwnPropertyDescriptors(evidence)
+    proto = Object.getPrototypeOf(evidence) as object | null
+  } catch {
+    return evidence
+  }
+  const eventLog = own.cc_eventlog
+  if (eventLog === undefined || !("value" in eventLog) || eventLog.value !== undefined) {
+    return evidence
+  }
+  delete own.cc_eventlog
+  return Object.create(proto, own) as Evidence
 }
 
 function sharedRequirements(p: HardwarePolicy) {

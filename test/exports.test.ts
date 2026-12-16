@@ -29,12 +29,19 @@ test("the package exposes no WASM asset subpath", async () => {
 
 const STALE_WASM_PATHS = [
   "src/wasm/attestation_wasm.js",
+  "src/wasm/attestation_wasm.d.ts",
   "src/wasm/attestation_wasm_bg.wasm",
   "dist/wasm/attestation_wasm.js",
+  "dist/wasm/attestation_wasm.d.ts",
   "dist/wasm/attestation_wasm_bg.wasm",
   "dist/wasm-loader.js",
+  "dist/wasm-loader.js.map",
   "dist/wasm-loader.d.ts",
+  "dist/wasm-loader.d.ts.map",
 ]
+
+const isWasmPath = (path: string) =>
+  path.startsWith("src/wasm/") || path.startsWith("dist/wasm/") || path.includes("wasm-loader")
 
 async function writeFiles(dir: string, paths: string[]): Promise<void> {
   for (const path of paths) {
@@ -45,12 +52,32 @@ async function writeFiles(dir: string, paths: string[]): Promise<void> {
   }
 }
 
+/** npm as an executable plus leading arguments; Windows needs `shell` to run npm.cmd. */
+function npmCommand(): { file: string; args: string[]; shell: boolean } {
+  const npmCli = process.env.npm_execpath
+  if (npmCli !== undefined) {
+    return {
+      file: process.execPath,
+      args: [npmCli],
+      shell: false,
+    }
+  }
+  return {
+    file: "npm",
+    args: [],
+    shell: process.platform === "win32",
+  }
+}
+
 async function packedPaths(dir: string): Promise<string[]> {
+  const npm = npmCommand()
   const { stdout } = await promisify(execFile)(
-    "npm",
-    ["pack", "--dry-run", "--json", "--ignore-scripts"],
+    npm.file,
+    [...npm.args, "pack", "--dry-run", "--json", "--ignore-scripts"],
     {
+      shell: npm.shell,
       cwd: dir,
+      timeout: 60_000,
     },
   )
   const [pack] = JSON.parse(stdout) as [{ files: { path: string }[] }]
@@ -65,9 +92,7 @@ test("the package leaves out WASM verifier files left over from an earlier build
     const packed = await packedPaths(dir)
     assert.ok(packed.includes("src/index.ts"))
     assert.ok(packed.includes("dist/index.js"))
-    for (const path of STALE_WASM_PATHS) {
-      assert.equal(packed.includes(path), false, path)
-    }
+    assert.deepEqual(packed.filter(isWasmPath), [])
   } finally {
     await rm(dir, {
       recursive: true,
