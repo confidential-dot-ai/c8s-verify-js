@@ -43,6 +43,15 @@ alongside `tdxCollateral`; supplying collateral for the wrong FMSPC fails with
   `VERDICT_TTL_SECONDS` expires, so `VERDICT_TTL_SECONDS` bounds maximum
   staleness across cron failures.
 
+`VERDICT_TTL_SECONDS` is a text binding holding the maximum verdict age in
+seconds; fractions such as `"0.5"` are allowed. Without the binding, the Worker
+uses 300 seconds. A verified verdict is fresh through the exact TTL. Older
+verdicts and future timestamps return `503 {"error":"verdict_stale"}`.
+
+If the KV read fails, the Worker returns `503 {"error":"verdict_unavailable"}`.
+Otherwise, a blank, nonnumeric, zero or negative TTL, or one that overflows
+when converted to milliseconds, returns `503 {"error":"config_invalid"}`.
+
 ## Security scope
 
 The cached verdict proves the endpoint's TDX evidence at proof time and

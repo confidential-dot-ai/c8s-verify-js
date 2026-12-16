@@ -1,20 +1,14 @@
 import wasm from "c8s-verify/wasm/attestation_wasm_bg.wasm";
 import { createPublishedClient, initVerifier, type TdxCollateral } from "c8s-verify";
 import { OPERATOR_KEYS_PEM, TA_IMAGES_JSON } from "./pins";
+import { type CachedVerdict, validateCachedVerdict } from "./verdict"
 
 export interface Env {
   VERDICTS: KVNamespace;
   UPSTREAM_BASE_URL: string;   // e.g. "https://api.confidential.ai"
-  VERDICT_TTL_SECONDS: string; // e.g. "300"
+  VERDICT_TTL_SECONDS?: string // e.g. "300"; absent means 300
   FMSPC: string;               // e.g. "70a06d070000"
   PCK_CA?: string;             // "platform" or "processor" (default "platform")
-}
-
-interface CachedVerdict {
-  verdict: string;
-  trust_class: string;
-  serving_leaf_sha256: string;
-  at: number;
 }
 
 const KV_KEY = "c8s:verdict";
@@ -82,9 +76,10 @@ export default {
     );
   },
 
-  // Request-time gate: refuses with 503 if KV is missing, unparseable, or older
-  // than VERDICT_TTL_SECONDS. Forwarded HTTPS traffic relies on Web PKI because
-  // Workers fetch() cannot inspect the peer TLS certificate; use connect()
+  // Request-time gate: refuses with 503 unless KV holds a verified
+  // specific-cluster verdict aged 0..VERDICT_TTL_SECONDS. Forwarded HTTPS
+  // traffic relies on Web PKI because Workers fetch() cannot inspect the peer
+  // TLS certificate; use connect()
   // (attest-pq) if you need a cryptographically bound channel over fetch().
   async fetch(request: Request, env: Env): Promise<Response> {
     let raw: string | null;
@@ -93,18 +88,14 @@ export default {
     } catch {
       return Response.json({ error: "verdict_unavailable" }, { status: 503 });
     }
-    if (!raw) {
-      return Response.json({ error: "verdict_missing" }, { status: 503 });
-    }
-    let cached: CachedVerdict;
-    try {
-      cached = JSON.parse(raw) as CachedVerdict;
-    } catch {
-      return Response.json({ error: "verdict_invalid" }, { status: 503 });
-    }
-    const maxAgeSec = Number(env.VERDICT_TTL_SECONDS || "300");
-    if (typeof cached.at !== "number" || (Date.now() - cached.at) / 1000 > maxAgeSec) {
-      return Response.json({ error: "verdict_stale" }, { status: 503 });
+    const error = validateCachedVerdict(raw, Date.now(), env.VERDICT_TTL_SECONDS)
+    if (error !== undefined) {
+      return Response.json(
+        { error },
+        {
+          status: 503,
+        },
+      )
     }
 
     const reqUrl = new URL(request.url);
