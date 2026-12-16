@@ -8,7 +8,7 @@ against a deployed router.
 ## Offline demo
 
 From a checkout of this repository, follow the [demo setup](README.md#demo)
-to build the WASM verifier and browser assets. The JS mock serves the demo at
+to build the browser assets. The JS mock serves the demo at
 `http://localhost:8799`. Run `npm test` for the automated end-to-end suite,
 including the [Go interoperability vectors](test/vectors.test.ts).
 
@@ -36,8 +36,7 @@ current signed route manifest from the TA. Configure a GET route to a test
 backend with a known response. Choose its hostname for `ROUTER_URL` and its
 path for `ROUTE_PATH`. The router's HTTPS certificate must cover that hostname.
 
-Install the dependencies with `npm ci` and build the verifier as described in
-the [WASM setup](src/wasm/README.md). Obtain the router node's expected SNP
+Install the dependencies with `npm ci`. Obtain the router node's expected SNP
 launch measurement, the cluster's mesh CA certificate, and the expected route
 digest from the operator. The digest is the output of `c8s routes digest` on
 the operator's route manifest. Download the current AMD KDS CRL for the
@@ -98,5 +97,5 @@ response against the test backend's expected status and body.
 | `route_unmatched` | The attested manifest routes no backend for the request's `Host` and path; connect again to attest the current manifest. |
 | `route_manifest_denied` | With `details.reason` `below_floor`: a router replica still serves a revision below `routeFloor` (the client already retried once), or the manifest was rolled back. With `revision_conflict`: the accepted revision now has another digest. A message naming the alg means the token was signed with an algorithm that does not match your key's curve, which c8s accepts; re-sign it with the matching one. Otherwise the token does not verify under your `routeOperatorKeys` on the matching curve, its claims do not cover this manifest, or the manifest fails the `c8s.routes/v1` schema. |
 | `collateral_required` | The verifier needs collateral you did not pass; `details.missing` lists the vendor URLs. Pass `snpCrl` for a `vcek` CRL URL, `snpVlekCrl` for a `vlek` one, or `tdxCollateral` for that FMSPC on `tdx` and `az-tdx`. |
-| `collateral_denied` | `details.failures` names `crl_ok` (a revoked certificate in the VEK or PCK chain) or a `collateral …` piece past its nextUpdate (`collateral <name> not current`: no grace), or below the verifier's version floor; fetch fresh collateral. |
+| `collateral_denied` | `details.failures` names `crl_ok` (a revoked certificate in the VEK or PCK chain) or `collateral <name>` (also `collateral <name> not current`): a piece past its nextUpdate (no grace) or below the verifier's version floor; fetch fresh collateral. |
 | `tcb_denied` on TDX | Intel grades the platform's TCB other than `UpToDate` (`details.status`); list the status in `tdxTcbStatuses` to accept it, unless it is `Revoked` or `NoMatchingLevel`, which no policy accepts. |
