@@ -57,13 +57,14 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
+    "@confidential.ai/attestation-js": "0.1.3",
     "@noble/hashes": "^2.4.0",
     "mlkem-wasm": "^0.0.7",
     "yaml": "^2.9.1",
     "zod": "4.6.7"
   },
   "engines": {
-    "node": ">=20"
+    "node": "^20.19.0 || >=22.12.0"
   },
   "devDependencies": {
     "@eslint/js": "^9.39.4",

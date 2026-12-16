@@ -14,7 +14,8 @@ export type C8sErrorCode =
   // (mrtd+rtmr1+rtmr2) the guest kernel and rootfs are unmeasured. Distinct
   // from invalid_request: the policy shape is fine, it is the combination of
   // platform and trust class that makes it insufficient, which is a verdict
-  // decision rather than an input-validation one.
+  // decision rather than an input-validation one. On az-snp and az-tdx, also
+  // expectedReportData or initDataHash without a pin for the paravisor.
   | "measurement_incomplete"
   // An RTMR[1]/RTMR[2] image-tuple register check ran and failed — either the
   // register differs from the pin, or the verified claims carry no well-formed
