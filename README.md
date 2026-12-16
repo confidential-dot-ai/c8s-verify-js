@@ -147,8 +147,8 @@ post-quantum as long as ML-KEM-768 remains secure.
 
 ## Library
 
-`c8s-verify` is a zero-build ES-module library (browser + Node ≥ 20). Verification
-of the LB's hardware evidence runs in your browser via the
+`@confidential.ai/c8s-verify` is a zero-build ES-module library (browser +
+Node ≥ 20.19.0). Verification of the LB's hardware evidence runs in your browser via the
 [`attestation-rs`](https://github.com/confidential-dot-ai/attestation-rs) TEE
 verifier compiled to WebAssembly — AMD SEV-SNP and Intel TDX, bare metal or
 Azure vTPM-wrapped (bundled AMD/Intel trust roots, no network; you supply the
@@ -162,7 +162,7 @@ and selected attestation response fields. The exact wire formats are
 specified in [`PROTOCOL.md`](./PROTOCOL.md).
 
 ```sh
-npm install c8s-verify
+npm install @confidential.ai/c8s-verify
 ```
 
 Choose how to establish trust:
@@ -173,7 +173,7 @@ Choose how to establish trust:
 Both return a `C8sClient` with `connect()` and `attestLB()`. Existing calls to `new C8sClient(options)` still work.
 
 ```js
-import { createPinnedClient, parseImageManifest } from "c8s-verify";
+import { createPinnedClient, parseImageManifest } from "@confidential.ai/c8s-verify";
 
 const client = createPinnedClient({
   baseUrl: "https://lb.example.com", // a relative path needs a page to resolve against
@@ -390,7 +390,7 @@ verdict for reports. They apply attestation-rs's rules as they are, 7-day
 collateral grace included; check `collateral[].current` yourself.
 
 ```js
-import { verifySnpEvidence } from "c8s-verify";
+import { verifySnpEvidence } from "@confidential.ai/c8s-verify";
 
 const r = await verifySnpEvidence(evidence, {
   snpCrl,                              // DER AMD KDS CRL for the generation
@@ -410,7 +410,7 @@ client derives every other pin from them, as `c8s verify --ta-images
 --operator-keys` does:
 
 ```js
-import { createPublishedClient } from "c8s-verify";
+import { createPublishedClient } from "@confidential.ai/c8s-verify";
 
 const client = createPublishedClient({
   baseUrl: "https://lb.example.com",
@@ -467,7 +467,7 @@ needs a transport that exposes the peer certificate (Node `tls`, a raw-socket
 TLS client); browser and Workers `fetch()` do not expose it.
 
 ```js
-import { createPublishedClient } from "c8s-verify";
+import { createPublishedClient } from "@confidential.ai/c8s-verify";
 
 const client = createPublishedClient({
   baseUrl: "https://lb.example.com",
@@ -494,14 +494,14 @@ modify application traffic. Certificate-blind clients that need an attested
 channel should use `attest-pq` (`connect()`).
 
 On Cloudflare Workers, import the WASM verifier as a module from the exported
-`"c8s-verify/wasm/attestation_wasm_bg.wasm"` subpath and pass it to
+`"@confidential.ai/c8s-verify/wasm/attestation_wasm_bg.wasm"` subpath and pass it to
 `initVerifier` once; runtime compilation and module-relative URLs are not
 available there. `fetch` needs no injection, and the Worker fetches the Intel
 PCS collateral itself:
 
 ```js
-import wasm from "c8s-verify/wasm/attestation_wasm_bg.wasm";
-import { createPublishedClient, initVerifier } from "c8s-verify";
+import wasm from "@confidential.ai/c8s-verify/wasm/attestation_wasm_bg.wasm";
+import { createPublishedClient, initVerifier } from "@confidential.ai/c8s-verify";
 await initVerifier(wasm);
 const verdict = await createPublishedClient({
   baseUrl: "https://lb.example.com",
@@ -532,7 +532,7 @@ boot, not that you accept them. Pass `pinPolicies` with the ones you do, as
 `GET /allowlist` served, hashed as is):
 
 ```js
-import { createPinnedClient, parseImageManifest } from "c8s-verify";
+import { createPinnedClient, parseImageManifest } from "@confidential.ai/c8s-verify";
 
 const client = createPinnedClient({
   baseUrl: "https://lb.example.com",
@@ -591,7 +591,7 @@ the allowlist store version, and SHA-256 of the canonical allowlist document
 the match was decided under.
 
 ```js
-import { createPinnedClient } from "c8s-verify";
+import { createPinnedClient } from "@confidential.ai/c8s-verify";
 
 // The exact canonical allowlist bytes, obtained out of band (or from
 // `GET /allowlist`, which serves canonical bytes). Hash-exact: never
@@ -658,8 +658,8 @@ npm run browser-check          # headless-Chromium run of the demo (needs `npx p
 ```
 
 The library is written in TypeScript (`src/*.ts`) and compiled with `tsc` to a
-flat `dist/` (the published `c8s-verify` package points at `dist/index.js` with
-bundled `.d.ts` types). `npm run build` runs the compiler. `npm test` and `npm
+flat `dist/` (the published `@confidential.ai/c8s-verify` package points at
+`dist/index.js` with bundled `.d.ts` types). `npm run build` runs the compiler. `npm test` and `npm
 run demo` run the sources directly via `tsx` (no build step); `npm run
 browser-check` compiles a browser bundle first (`npm run build:demo`).
 
@@ -673,3 +673,8 @@ browser-check` compiles a browser bundle first (`npm run build:demo`).
   `ta_cert_pem`. This client requires the wire format introduced in
   [C8s v0.109.0](https://github.com/confidential-dot-ai/confidential-kubernetes/releases/tag/v0.109.0).
   See [TEST.md](TEST.md) to exercise the JavaScript demo or a deployed router.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option.

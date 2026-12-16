@@ -11,7 +11,7 @@ name: Release
 # published package embeds the exact WASM verifier artifact the tests ran against.
 #
 # Publishing needs the `NPM_TOKEN` repository secret: an npm granular access
-# token with read/write on the c8s-verify package. `--provenance` additionally
+# token with read/write on the @confidential.ai/c8s-verify package. `--provenance` additionally
 # requires this repository to be public and `repository.url` in package.json to
 # point at it.
 
@@ -80,12 +80,12 @@ jobs:
         run: |
           version="${GITHUB_REF_NAME#v}"
           # Pre-releases (any `-` suffix) publish under the `next` dist-tag so
-          # `npm install c8s-verify` never resolves to an RC.
+          # `npm install @confidential.ai/c8s-verify` never resolves to an RC.
           case "$version" in
             *-*) dist_tag=next ;;
             *) dist_tag=latest ;;
           esac
-          echo "publishing c8s-verify@$version with dist-tag '$dist_tag'"
+          echo "publishing @confidential.ai/c8s-verify@$version with dist-tag '$dist_tag'"
           npm publish --provenance --access public --tag "$dist_tag"
       - name: Create GitHub release
         env:
@@ -96,4 +96,4 @@ jobs:
           case "$version" in
             *-*) args+=(--prerelease) ;;
           esac
-          gh release create "$GITHUB_REF_NAME" "c8s-verify-$version.tgz" "${args[@]}"
+          gh release create "$GITHUB_REF_NAME" "confidential.ai-c8s-verify-$version.tgz" "${args[@]}"
