@@ -1218,6 +1218,15 @@ function registerPins(
   return resolveRegisterPins({ ...o, imagePinned: o.tdxImage !== undefined });
 }
 
+function validateTdxImagePlatform(platform: string): void {
+  if (!isTdxPlatform(platform)) {
+    fail(
+      "invalid_request",
+      `tdxImage requires a TDX platform (${TDX_PLATFORM_LIST}; got ${JSON.stringify(platform)}): SNP's launch measurement already covers the full image and has no runtime-register equivalent, so the pin could not be enforced`,
+    );
+  }
+}
+
 function validatePolicy(policy: VerifyPolicy): ResolvedPins {
   if (!policy) {
     fail("invalid_request", "verification policy is required");
@@ -1266,15 +1275,7 @@ function validatePolicy(policy: VerifyPolicy): ResolvedPins {
   validateGeneration(policy.platform ?? "snp", policy.generation);
   const pins = validatePins(policy);
   if (policy.tdxImage !== undefined) {
-    // Same platform rule as expectedRtmr3: a pin the verifier would silently
-    // drop is worse than no pin.
-    const platform = policy.platform ?? "snp";
-    if (!isTdxPlatform(platform)) {
-      fail(
-        "invalid_request",
-        `tdxImage requires a TDX platform (${TDX_PLATFORM_LIST}; got ${JSON.stringify(platform)}): SNP's launch measurement already covers the full image and has no runtime-register equivalent, so the pin could not be enforced`,
-      );
-    }
+    validateTdxImagePlatform(policy.platform ?? "snp");
     requireTdxImage("tdxImage", policy.tdxImage);
   }
   validateRouteDigests(policy.routeDigests);
@@ -1538,6 +1539,35 @@ async function prepareIdentity(
     frontDoorMode: bundle.front_door_mode,
     routeDigest: bundle.route_digest,
   };
+}
+
+function exactRegisterPins(
+  policy: { tdxImage?: TdxImage },
+  registers: RegisterPins,
+  measuredPolicies: readonly string[],
+): RtmrPins {
+  return {
+    1: policy.tdxImage?.rtmr1 ?? registers.rtmr1,
+    2: policy.tdxImage?.rtmr2 ?? registers.rtmr2,
+    // INVARIANT: Replay measured history against the verified RTMR[3] claim.
+    3: measuredPolicies.length === 0 ? registers.rtmr3 : undefined,
+  };
+}
+
+function verifiedRegisterPins(
+  result: WasmVerifyResult,
+  policy: { tdxImage?: TdxImage },
+  registers: RegisterPins,
+  rtmr3Extends: readonly string[] | undefined,
+): string[] {
+  const pinned: string[] = [];
+  if (policy.tdxImage !== undefined) {
+    pinned.push(...enforceTdxImagePins(result, policy.tdxImage));
+  }
+  pinned.push(...enforceManualRegisterPins(result, registers));
+  if (registers.rtmr3 !== undefined) pinned.push(`3:${registers.rtmr3}`);
+  if (rtmr3Extends !== undefined) pinned.push(boundRtmr3(result));
+  return pinned;
 }
 
 /** RTMR[1]/RTMR[2] pins set by hand, as `rtmrsPinned` entries. */
@@ -1844,7 +1874,8 @@ async function verifyBundle(
   live: boolean,
 ): Promise<{ transcript: Uint8Array; verdict: BundleVerdict }> {
   const pins = validatePolicy(policy);
-  const rtmr3 = pins.registers.rtmr3;
+  const { registers } = pins;
+  const { rtmr3 } = registers;
   const warnings: string[] = [];
   const wantPlatform = policy.platform ?? "snp";
   const acceptedTcb = validateCollateralPolicy(wantPlatform, policy);
@@ -1885,13 +1916,7 @@ async function verifyBundle(
     reportData: requireFreshness ? identity.transcript : undefined,
     initData: pins.initDataHash,
     measurements: accepted,
-    rtmrs: {
-      1: policy.tdxImage?.rtmr1 ?? pins.registers.rtmr1,
-      2: policy.tdxImage?.rtmr2 ?? pins.registers.rtmr2,
-      // The verifier compares RTMR[3] to the pin exactly, so a measured
-      // history is replayed against the verified claim instead.
-      3: measured.length === 0 ? rtmr3 : undefined,
-    },
+    rtmrs: exactRegisterPins(policy, registers, measured),
     tcbStatuses: acceptedTcb,
     rtmr3Pin: pins.rtmr3Binding,
     hostDataPin: pins.hostDataBinding,
@@ -1902,13 +1927,7 @@ async function verifyBundle(
   const tdxTcb =
     acceptedTcb === undefined ? undefined : enforceTdxTcb(result.tcb_status, acceptedTcb);
   const measurement = verifyMeasurement(result, accepted);
-  const rtmrsPinned: string[] = [];
-  if (policy.tdxImage !== undefined) {
-    rtmrsPinned.push(...enforceTdxImagePins(result, policy.tdxImage));
-  }
-  rtmrsPinned.push(...enforceManualRegisterPins(result, pins.registers));
-  if (rtmr3 !== undefined) rtmrsPinned.push(`3:${rtmr3}`);
-  if (rtmr3Extends !== undefined) rtmrsPinned.push(boundRtmr3(result));
+  const rtmrsPinned = verifiedRegisterPins(result, policy, registers, rtmr3Extends);
   const reportDataMatch =
     !requireFreshness && wantPlatform === "snp"
       ? reportDataBinds(result, identity.transcript)
@@ -1949,7 +1968,7 @@ async function verifyBundle(
   // there the incomplete policy is rejected outright; with a pinned mesh CA
   // cluster identity does not depend on the measurement pins, so the gap is a
   // prominent warning instead.
-  if (isTdxPlatform(wantPlatform) && !imageComplete(policy.tdxImage, pins.registers)) {
+  if (isTdxPlatform(wantPlatform) && !imageComplete(policy.tdxImage, registers)) {
     if (policy.meshCaPem === undefined) {
       fail(
         "measurement_incomplete",
@@ -2185,14 +2204,7 @@ export async function verifyEvidenceWith(
   }
   const measured = wantRtmr3 === undefined ? [] : validateMeasuredPolicies(opts.measuredPolicies);
   if (opts.tdxImage !== undefined) {
-    // Same platform rule as expectedRtmr3: a pin the verifier would silently
-    // drop is worse than no pin.
-    if (!isTdxPlatform(wantPlatform)) {
-      fail(
-        "invalid_request",
-        `tdxImage requires a TDX platform (${TDX_PLATFORM_LIST}; got ${JSON.stringify(wantPlatform)}): SNP's launch measurement already covers the full image and has no runtime-register equivalent, so the pin could not be enforced`,
-      );
-    }
+    validateTdxImagePlatform(wantPlatform);
     requireTdxImage("tdxImage", opts.tdxImage);
   }
   const allow = acceptedMeasurements(opts.measurements, opts.tdxImage).map((m) => m.toLowerCase());
@@ -2206,11 +2218,7 @@ export async function verifyEvidenceWith(
     reportData: expected,
     initData: initDataHash,
     measurements: allow,
-    rtmrs: {
-      1: opts.tdxImage?.rtmr1 ?? registers.rtmr1,
-      2: opts.tdxImage?.rtmr2 ?? registers.rtmr2,
-      3: measured.length === 0 ? registers.rtmr3 : undefined,
-    },
+    rtmrs: exactRegisterPins(opts, registers, measured),
     tcbStatuses: acceptedTcb,
     rtmr3Pin: bindings.rtmr3Binding,
     hostDataPin: bindings.hostDataBinding,
@@ -2230,15 +2238,7 @@ export async function verifyEvidenceWith(
       details: { measurement, allowed: allow },
     });
   }
-  const rtmrsPinned: string[] = [];
-  if (opts.tdxImage !== undefined) {
-    rtmrsPinned.push(...enforceTdxImagePins(result, opts.tdxImage));
-  }
-  rtmrsPinned.push(...enforceManualRegisterPins(result, registers));
-  if (registers.rtmr3 !== undefined) {
-    rtmrsPinned.push(`3:${registers.rtmr3}`);
-  }
-  if (rtmr3Extends !== undefined) rtmrsPinned.push(boundRtmr3(result));
+  const rtmrsPinned = verifiedRegisterPins(result, opts, registers, rtmr3Extends);
   if (isTdxPlatform(wantPlatform) && allow.length > 0 && !imageComplete(opts.tdxImage, registers)) {
     warnings.push(
       "TDX measurement policy is not platform-complete: only MRTD (and optionally RTMR[3]) " +
