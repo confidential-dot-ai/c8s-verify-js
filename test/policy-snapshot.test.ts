@@ -296,9 +296,74 @@ test("string lists keep hidden entries and ignore their iterator", () => {
   const snapshot = snapshotPolicy({
     measurements: list(REG("a")),
     tdxTcbStatuses: list("UpToDate") as VerifyPolicy["tdxTcbStatuses"],
+    routeDigests: list("a".repeat(64)),
   })
   assert.deepEqual(snapshot.measurements, [REG("a")])
   assert.deepEqual(snapshot.tdxTcbStatuses, ["UpToDate"])
+  assert.deepEqual(snapshot.routeDigests, ["a".repeat(64)])
+})
+
+test("an empty measurement list stays empty", () => {
+  assert.deepEqual(
+    snapshotPolicy({
+      measurements: [],
+    }).measurements,
+    [],
+  )
+})
+
+test("a list hiding its entries behind a zero length does not empty the allowlist", () => {
+  const measurements = new Proxy([REG("a")], {
+    get(target, key) {
+      return key === "length" ? 0 : (Reflect.get(target, key) as unknown)
+    },
+  })
+  let kept: unknown
+  try {
+    kept = snapshotPolicy({ measurements }).measurements
+  } catch (e) {
+    kept = e instanceof C8sVerifyError && e.code
+  }
+  assert.ok(kept === "invalid_request" || String(kept) === REG("a"), String(kept))
+})
+
+test("a sparse list is refused at its first hole, before later entries are read", () => {
+  let reads = 0
+  const sparse = () =>
+    Object.defineProperty(new Array<string>(3), 2, {
+      get() {
+        reads += 1
+        throw new Error("read past the hole")
+      },
+    })
+  for (const policy of [
+    {
+      measurements: sparse(),
+    },
+    {
+      tdxTcbStatuses: sparse(),
+    },
+  ]) {
+    assert.throws(
+      () => snapshotPolicy(policy as VerifyPolicy),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+    )
+  }
+  assert.equal(reads, 0)
+})
+
+test("a register supplied only by a getter survives the snapshot", () => {
+  const rtmrs = new Proxy(
+    {
+      1: REG("a"),
+    },
+    {
+      get(target, key) {
+        return key === "2" ? REG("b") : (Reflect.get(target, key) as unknown)
+      },
+    },
+  )
+  assert.equal((snapshotPolicy({ rtmrs }).rtmrs as Record<string, unknown>)[2], REG("b"))
 })
 
 test("absent registers are not manufactured", () => {
