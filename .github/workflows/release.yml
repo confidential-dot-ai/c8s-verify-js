@@ -7,8 +7,7 @@ name: Release
 #   git push origin <tag>
 #
 # The tag must match the version in package.json (and package-lock.json) — the
-# version-guard job fails the release otherwise. Tests run via test.yml, and the
-# published package embeds the exact WASM verifier artifact the tests ran against.
+# version-guard job fails the release otherwise. Tests run via test.yml.
 #
 # Publishing needs the `NPM_TOKEN` repository secret: an npm granular access
 # token with read/write on the c8s-verify package. `--provenance` additionally
@@ -59,12 +58,6 @@ jobs:
       id-token: write # npm --provenance attestation
     steps:
       - uses: actions/checkout@v4
-      # The WASM verifier built and tested in the test workflow (same run) —
-      # publish those exact bytes rather than rebuilding.
-      - uses: actions/download-artifact@v4
-        with:
-          name: wasm
-          path: src/wasm
       - uses: actions/setup-node@v4
         with:
           node-version: 24
