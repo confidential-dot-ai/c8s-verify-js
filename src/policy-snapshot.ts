@@ -16,29 +16,59 @@ function copyBytes(value: unknown): unknown {
   return structuredClone(value)
 }
 
-function copyByteList(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return Array.from(
-      {
-        length: value.length,
-      },
-      (_, i) => copyBytes(value[i]),
-    )
+/** A private copy of a pin policy entry; any other entry is malformed. */
+function copyPinPolicy(entry: unknown): unknown {
+  if (typeof entry !== "string" && !isUint8Array(entry)) {
+    throw new TypeError("a pin policy entry is missing or not a string or bytes")
   }
-  return structuredClone(value)
+  return copyBytes(entry)
 }
 
-/** Each entry read by index, so hidden or inherited entries survive and holes read as undefined. */
-function copyStringList(value: unknown): unknown {
-  if (Array.isArray(value)) {
-    return Array.from(
-      {
-        length: value.length,
-      },
-      (_, i): unknown => value[i],
-    )
+function copyString(entry: unknown): unknown {
+  if (typeof entry !== "string") {
+    throw new TypeError("a list entry is missing or not a string")
   }
-  return structuredClone(value)
+  return entry
+}
+
+function isIndexFrom(key: string | symbol, length: number): boolean {
+  return typeof key === "string" && /^(?:0|[1-9]\d*)$/.test(key) && Number(key) >= length
+}
+
+/** The list's own length, refused when an own indexed entry lies beyond it. */
+function listLength(list: unknown[]): number {
+  const length: unknown = Object.getOwnPropertyDescriptor(list, "length")?.value
+  if (typeof length !== "number" || !Number.isSafeInteger(length) || length < 0) {
+    throw new TypeError("invalid pin list length")
+  }
+  if (Reflect.ownKeys(list).some((key) => isIndexFrom(key, length))) {
+    throw new TypeError("a list has entries beyond its length")
+  }
+  return length
+}
+
+/**
+ * Each entry read by index, so hidden or inherited entries survive;
+ * the first malformed entry fails before any later one is read.
+ */
+function copyList(value: unknown, copyEntry: Copy): unknown {
+  if (!Array.isArray(value)) {
+    return structuredClone(value)
+  }
+  const length = listLength(value)
+  const copy: unknown[] = []
+  for (let i = 0; i < length; i++) {
+    copy.push(copyEntry(value[i]))
+  }
+  return copy
+}
+
+function copyPinPolicies(value: unknown): unknown {
+  return copyList(value, copyPinPolicy)
+}
+
+function copyStringList(value: unknown): unknown {
+  return copyList(value, copyString)
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -74,13 +104,15 @@ function copyRtmrs(value: unknown): unknown {
   return copy
 }
 
+/** Kept when defined or present, so a getter-only pin and an explicit undefined both reach validation. */
 function copyInheritedRegister(
   copy: Record<string, unknown>,
   rtmrs: Record<string, unknown>,
   key: string,
 ): void {
-  if (key in rtmrs) {
-    copy[key] = rtmrs[key]
+  const register = rtmrs[key]
+  if (register !== undefined || key in rtmrs) {
+    copy[key] = register
   }
 }
 
@@ -143,11 +175,11 @@ const POLICY_KEYS: Record<keyof VerifyPolicy, Copy> = {
   rtmrs: copyRtmrs,
   rtmr3Binding: copyRtmr3Binding,
   hostDataBinding: copyHostDataBinding,
-  pinPolicies: copyByteList,
+  pinPolicies: copyPinPolicies,
   initDataHash: structuredClone,
   sandboxId: structuredClone,
   tdxImage: (value) => requireTdxImage("tdxImage", value as TdxImage),
-  routeDigests: structuredClone,
+  routeDigests: copyStringList,
   minTcb: copyMinTcb,
   snpCrl: copyBytes,
   snpVlekCrl: copyBytes,
