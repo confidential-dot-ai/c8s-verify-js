@@ -910,8 +910,9 @@ export class Session {
    * Seal a request without sending it. Every `send()` posts the same bytes,
    * and the router runs one request ID at most once: to retry a request that
    * must not run twice, send the same prepared request again, never a new
-   * one. A `request_replayed` refusal then means an earlier copy ran and its
-   * response is lost; `request_expired` says nothing about an earlier copy.
+   * one. A `request_replayed` refusal then means an earlier copy was
+   * accepted, not that it ran, and its response is lost; `request_expired`
+   * says nothing about an earlier copy.
    */
   prepare(path: string, init: RequestInit = {}): Promise<PreparedRequest> {
     return this.tunnel.prepare(path, init)

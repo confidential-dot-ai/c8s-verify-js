@@ -762,8 +762,9 @@ the first rule that matches:
 A refusal records nothing. The router's clock serves the `clock_skew` rule
 only, so holders share no counter but their clocks must agree within 120
 seconds. After `clock_skew`, a holder keeps the offset between `time` and its
-own clock and adds it to later timestamps. The window-full refusal is
-transient: the same sealed request succeeds once older IDs leave the window.
+own clock and adds it to later timestamps, until a request stamped with it
+gets `request_expired`. The window moves only when
+the router accepts a request stamped later, not as time passes.
 
 **Envelopes.** The entire request is sealed — method, path, headers, and
 body — so a TLS-terminating proxy in front of the LB sees only ciphertext
@@ -889,12 +890,15 @@ What a holder may conclude about a request it sent:
   again (`Session.prepare`, then `send()`), never a request sealed anew: the
   router runs one request ID at most once.
 - `request_replayed` means an earlier copy was accepted and its response is
-  lost.
+  lost. Accepted is not run: a copy refused for a digest was accepted too.
 - `request_expired` says nothing about an earlier copy.
-- After a digest refusal, `clock_skew` or `tunnel_busy`, the router did not
-  run the request, so sealing it again is safe. `Session.fetch` with
-  `repeatable: true` seals it again once after `clock_skew`; without it, the
-  error reaches the caller.
+- After a sealed digest refusal the router recorded the request and will not
+  route it, so sealing it again is safe.
+- A sealed `clock_skew` or `tunnel_busy` refusal records nothing: a copy of
+  the same bytes held on the path can still be accepted later. Seal the
+  request again only when it may run twice; otherwise send the same prepared
+  request again later. `Session.fetch` with `repeatable: true` seals it again
+  once after `clock_skew`; without it, the error reaches the caller.
 
 The client MUST fail closed. Typed errors (mirroring c8s error codes) include:
 `invalid_request`, `nonce_mismatch`, `verification_failed` (signature/chain/JsError),

@@ -271,17 +271,22 @@ const request = await session.prepare("/v1/payments", { method: "POST", body });
 let res;
 try {
   res = await request.send();
-} catch {
+} catch (e) {
+  if (e instanceof C8sVerifyError && e.details.sealed === true) {
+    throw e; // the router answered this copy
+  }
   res = await request.send(); // the same sealed bytes
 }
 ```
 
-A `request_replayed` refusal of the repeat means an earlier copy ran and its
-response is lost; `request_expired` says nothing about an earlier copy. After
-`clock_skew` the session stamps later requests with the router's clock; pass
-`repeatable: true` to `session.fetch` to have it seal the request again once
-on its own. A 503 `tunnel_busy` refusal, the replay window or the router's
-budget being full, asks you to back off.
+A `request_replayed` refusal of the repeat means an earlier copy was
+accepted, not that it ran, and its response is lost; `request_expired` says
+nothing about an earlier copy. After `clock_skew` the session stamps later
+requests with the router's clock. A `clock_skew` or 503 `tunnel_busy`
+refusal records nothing, so a copy held on the path can still run later:
+seal such a request again only when it may run twice, and otherwise send the
+same prepared request again after backing off. Pass `repeatable: true` to
+`session.fetch` to have it seal the request again once after `clock_skew`.
 
 After `route_digest_changed` or `router_digest_changed` the session stays
 live. Verify the new digest, then name it for later requests with
