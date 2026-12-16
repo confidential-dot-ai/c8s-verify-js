@@ -19,6 +19,27 @@ const NULL_BODY = [204, 205, 304];
 
 export const unavailable = (error: string) => Response.json({ error }, { status: 503 });
 
+/** A sealed refusal naming the digest the router applies now. */
+export interface DigestRefusal {
+  code: "route_digest_changed" | "router_digest_changed";
+  routeDigest?: Uint8Array;
+  taCertPem?: string;
+}
+
+/** The sealed digest refusal `e` reports, if it is one. */
+function digestRefusal(e: unknown): DigestRefusal | undefined {
+  const details = (e as { details?: Record<string, unknown> } | null)?.details;
+  const code = details?.code;
+  if (details?.sealed !== true || (code !== "route_digest_changed" && code !== "router_digest_changed")) {
+    return undefined;
+  }
+  return {
+    code,
+    ...(details.routeDigest instanceof Uint8Array && { routeDigest: details.routeDigest }),
+    ...(typeof details.taCertPem === "string" && { taCertPem: details.taCertPem }),
+  };
+}
+
 /** The request body, or undefined when it exceeds `max` bytes. */
 async function readUpload(request: Request, max: number): Promise<Uint8Array | undefined> {
   if (Number(request.headers.get("content-length") ?? 0) > max) {
@@ -50,10 +71,15 @@ async function readUpload(request: Request, max: number): Promise<Uint8Array | u
 
 /**
  * Seal `request` into the session and stream the decrypted response back.
- * Answers 413 for an upload too large to seal, 502 when the tunnel fails and
- * 503 once the session ended.
+ * Answers 413 for an upload too large to seal, 502 when the tunnel fails, and
+ * 503 once the session ended or on a digest refusal, which it also hands to
+ * `onRefusal`: the session stays live for requests under the new digests.
  */
-export async function forward(request: Request, h: Sender): Promise<Response> {
+export async function forward(
+  request: Request,
+  h: Sender,
+  onRefusal?: (refusal: DigestRefusal) => void,
+): Promise<Response> {
   let body: Uint8Array | undefined;
   if (request.method !== "GET" && request.method !== "HEAD") {
     body = await readUpload(request, MAX_UPLOAD_BYTES);
@@ -70,8 +96,13 @@ export async function forward(request: Request, h: Sender): Promise<Response> {
   let res;
   try {
     res = await h.fetch(url.pathname + url.search, { method: request.method, headers, body });
-  } catch {
-    return failed();
+  } catch (e) {
+    const refusal = digestRefusal(e);
+    if (refusal === undefined) {
+      return failed();
+    }
+    onRefusal?.(refusal);
+    return unavailable(refusal.code);
   }
   // The body keeps the backend's Content-Encoding: send it as is, not encoded again.
   const init = { status: res.status, headers: res.headersList, encodeBody: "manual" };

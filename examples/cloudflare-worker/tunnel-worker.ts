@@ -4,14 +4,13 @@
 
 import { openHolder, type Holder } from "@confidential.ai/c8s-verify/holder";
 import { forward, unavailable } from "./forward";
+import { SESSION_KEY, SIGNAL_KEY, expectOf, toHex, type SessionRecord, type Signal } from "./session-record";
 
 export interface Env {
   // Holds the shared session: a secret that decrypts the session's traffic.
   SESSIONS: KVNamespace;
   UPSTREAM_BASE_URL: string; // e.g. "https://api.confidential.ai"
 }
-
-const KV_KEY = "c8s:session";
 
 // The holder of this isolate and the KV value it was opened from. A replaced
 // holder is dropped, not closed, so requests still in flight on it finish.
@@ -21,7 +20,7 @@ let current: { raw: string; holder: Promise<Holder> } | undefined;
 async function holder(env: Env): Promise<Holder | Response> {
   let raw: string | null;
   try {
-    raw = await env.SESSIONS.get(KV_KEY);
+    raw = await env.SESSIONS.get(SESSION_KEY);
   } catch {
     return unavailable("session_unavailable");
   }
@@ -32,26 +31,56 @@ async function holder(env: Env): Promise<Holder | Response> {
     const value = raw;
     current = {
       raw,
-      holder: Promise.resolve().then(() =>
-        openHolder(JSON.parse(value), { baseUrl: env.UPSTREAM_BASE_URL }),
-      ),
+      holder: Promise.resolve().then(async () => {
+        const record = JSON.parse(value) as SessionRecord;
+        const h = await openHolder(record.session, { baseUrl: env.UPSTREAM_BASE_URL });
+        // The digests the refresher verified since the handshake.
+        h.expect = expectOf(record);
+        return h;
+      }),
     };
   }
-  let h: Holder;
   try {
-    h = await current.holder;
+    return await current.holder;
   } catch {
     return unavailable("session_invalid");
   }
-  // An ended session stays refused until the refresher stores a new one.
-  return h.ended === undefined ? h : unavailable("session_ended");
+}
+
+/** Tell the refresher what the session needs, writing KV only when that changes. */
+async function signal(env: Env, s: Signal): Promise<void> {
+  const value = JSON.stringify(s);
+  if ((await env.SESSIONS.get(SIGNAL_KEY)) !== value) {
+    await env.SESSIONS.put(SIGNAL_KEY, value, { expirationTtl: 60 * 60 });
+  }
 }
 
 export default {
   // Seal the request into the shared session, so the TLS leg to the router
   // carries only ciphertext. Without a live session, answer 503.
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const h = await holder(env);
-    return h instanceof Response ? h : forward(request, h);
+    if (h instanceof Response) {
+      return h;
+    }
+    // An ended session stays refused until the refresher stores a new one.
+    const res =
+      h.ended === undefined
+        ? await forward(request, h, (refusal) =>
+            ctx.waitUntil(
+              signal(env, {
+                sessionId: h.sessionId,
+                code: refusal.code,
+                ...(refusal.routeDigest !== undefined && { routeDigest: toHex(refusal.routeDigest) }),
+                ...(refusal.taCertPem !== undefined && { taCertPem: refusal.taCertPem }),
+              }),
+            ),
+          )
+        : unavailable("session_ended");
+    // The router retired the session: the refresher runs a new handshake.
+    if (h.ended === "channel_error") {
+      ctx.waitUntil(signal(env, { sessionId: h.sessionId, code: "session_ended" }));
+    }
+    return res;
   },
 };

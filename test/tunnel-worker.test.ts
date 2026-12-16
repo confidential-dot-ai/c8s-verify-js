@@ -4,7 +4,13 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { MAX_UPLOAD_BYTES, forward } from "../examples/cloudflare-worker/forward.js"
+import {
+  MAX_UPLOAD_BYTES,
+  forward,
+  type DigestRefusal,
+} from "../examples/cloudflare-worker/forward.js"
+import { expectOf, fromHex, rotateAt, toHex } from "../examples/cloudflare-worker/session-record.js"
+import type { Refusal } from "../src/envelope.js"
 import { openHolder } from "../src/holder.js"
 import { bytesToBase64Url } from "../src/base64.js"
 import { cborDecode, cborEncode } from "../src/cbor.js"
@@ -14,6 +20,8 @@ import { TunnelServer } from "../src/tunnel-server.js"
 const NOW = 1_800_000_000
 
 interface Backend {
+  /** Refuse every request with this sealed refusal instead. */
+  refuse?: Refusal
   status: number
   headers?: [string, string][]
   body?: Uint8Array
@@ -53,6 +61,9 @@ async function holder(backend: Backend) {
         const opened = await server.openRequest(init?.body as Uint8Array)
         stub.bodies.push((cborDecode(opened.plaintext) as { body: Uint8Array }).body)
         const writer = await server.respond(opened)
+        if (backend.refuse !== undefined) {
+          return new Response(await writer.refuse(backend.refuse))
+        }
         const frames = [
           await writer.head(
             cborEncode({
@@ -163,4 +174,92 @@ test("forward answers 413 for an upload over the limit without sending it", asyn
   })
   assert.deepEqual(await errorOf(await forward(request, h)), [413, "upload_too_large"])
   assert.equal(stub.bodies.length, 0)
+})
+
+for (const refusal of [
+  {
+    status: 503,
+    code: "route_digest_changed",
+    routeDigest: new Uint8Array(32).fill(0xab),
+  },
+  {
+    status: 503,
+    code: "router_digest_changed",
+    taCertPem: "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n",
+  },
+]) {
+  test(`forward answers 503 on ${refusal.code} and keeps the session`, async () => {
+    const backend: Backend = {
+      status: 200,
+      refuse: refusal,
+    }
+    const { h } = await holder(backend)
+    const reported: DigestRefusal[] = []
+    const res = await forward(new Request("https://worker.test/"), h, (r) => reported.push(r))
+    assert.deepEqual(await errorOf(res), [503, refusal.code])
+    assert.equal(h.ended, undefined)
+    assert.deepEqual(reported, [
+      {
+        code: refusal.code,
+        ...(refusal.routeDigest !== undefined && {
+          routeDigest: refusal.routeDigest,
+        }),
+        ...(refusal.taCertPem !== undefined && {
+          taCertPem: refusal.taCertPem,
+        }),
+      },
+    ])
+    backend.refuse = undefined
+    assert.equal((await forward(new Request("https://worker.test/"), h)).status, 200)
+  })
+}
+
+test("forward answers 502 on other sealed refusals and reports nothing", async () => {
+  const { h } = await holder({
+    status: 200,
+    refuse: {
+      status: 503,
+      code: "tunnel_busy",
+    },
+  })
+  const reported: DigestRefusal[] = []
+  const res = await forward(new Request("https://worker.test/"), h, (r) => reported.push(r))
+  assert.deepEqual(await errorOf(res), [502, "tunnel_failed"])
+  assert.deepEqual(reported, [])
+})
+
+test("the session record's digests become the holder's expect", () => {
+  const digest = new Uint8Array(32).fill(0x0f)
+  assert.equal(toHex(digest), "0f".repeat(32))
+  assert.deepEqual(fromHex(toHex(digest)), digest)
+  assert.throws(() => fromHex("0F"))
+  const base = {
+    session: {
+      sessionId: "s",
+      establishedAt: NOW,
+    },
+    meshCaSha256: "00",
+  }
+  assert.equal(expectOf(base), undefined)
+  assert.deepEqual(
+    expectOf({
+      ...base,
+      expect: {
+        route: [toHex(digest)],
+        router: [""],
+      },
+    }),
+    {
+      route: [digest],
+      router: [new Uint8Array(0)],
+    },
+  )
+  assert.equal(rotateAt(base.session), NOW + 0.8 * 5 * 60 * 60)
+  assert.equal(
+    rotateAt({
+      ...base.session,
+      maxAgeSeconds: 1000,
+    }),
+    NOW + 800,
+  )
 })
