@@ -72,6 +72,8 @@ interface Setup {
   session: Session
   router: Router
   clock: { now: number }
+  /** The raw request secret the session keeps for share(). */
+  raw?: Uint8Array
 }
 
 async function setup(shareable = true): Promise<Setup> {
@@ -101,6 +103,7 @@ async function setup(shareable = true): Promise<Setup> {
     session,
     router: r,
     clock,
+    raw: rawRequestSecret,
   }
 }
 
@@ -334,6 +337,45 @@ for (const fail of [
     assert.deepEqual(s.router.paths, ["/ends"])
   })
 }
+
+const erased = (bytes: Uint8Array | undefined) => bytes?.every((b) => b === 0) === true
+
+test("a shareable session overwrites its raw request secret when it ends", async () => {
+  const closed = await setup()
+  assert.ok(!erased(closed.raw))
+  closed.session.close()
+  assert.ok(erased(closed.raw), "closed")
+
+  const expired = await setup()
+  expired.clock.now = NOW + MAX_AGE
+  await assert.rejects(expired.session.fetch("/"), isError("channel_error"))
+  assert.ok(erased(expired.raw), "expired")
+
+  const ended = await setup()
+  ended.router.fail = {
+    status: 401,
+    code: "channel_error",
+  }
+  await assert.rejects(ended.session.fetch("/"), isError("channel_error"))
+  assert.ok(erased(ended.raw), "ended by the router")
+})
+
+test("openHolder overwrites the request secret it decoded", async (t) => {
+  const s = await setup()
+  const shared = s.session.share()
+  const subtle = globalThis.crypto.subtle
+  const importKey = subtle.importKey.bind(subtle) as (...args: unknown[]) => Promise<CryptoKey>
+  const imported: Uint8Array[] = []
+  t.mock.method(subtle, "importKey", (...args: unknown[]) => {
+    if (args[0] === "raw" && args[2] === "HKDF") {
+      imported.push(args[1] as Uint8Array)
+    }
+    return importKey(...args)
+  })
+  await openHolder(shared, holderOptions(s))
+  assert.equal(imported.length, 1)
+  assert.ok(erased(imported[0]))
+})
 
 test("a session that ends at the router can no longer be shared", async () => {
   const s = await setup()
