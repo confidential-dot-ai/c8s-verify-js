@@ -13,7 +13,12 @@ import {
   type HeldResponse,
   type TdxCollateral,
 } from "../src/collateral.js"
-import { base64ToBytes } from "../src/base64.js"
+import {
+  verifyHardware,
+  type HardwareRequest,
+  type HardwareResult,
+} from "@confidential.ai/attestation-js"
+import { base64ToBytes, utf8ToBytes } from "../src/base64.js"
 import type { WasmVerifyResult } from "../src/verify.js"
 import type { TdxTcbStatus } from "../src/tdx-tcb.js"
 import { collateralNeeded, verifyEnvelope } from "../src/wasm-loader.js"
@@ -126,6 +131,35 @@ export async function wasmVerify(
     [platform]: params,
   })
   return JSON.parse(await verifyEnvelope(envelope, policies, JSON.stringify(held)))
+}
+
+export function hardwareVerify(
+  platform: HardwareRequest["platform"],
+  evidence: unknown,
+  requirements: Record<string, unknown>,
+  collateral: CallerCollateral,
+): Promise<HardwareResult> {
+  return verifyHardware({
+    platform,
+    evidence,
+    requirements,
+    collateral: recordsOf(collateral),
+  } as HardwareRequest)
+}
+
+function recordsOf(c: CallerCollateral): Record<string, unknown> {
+  const tdx = c.tdxCollateral
+  if (tdx === undefined) {
+    return { ...c }
+  }
+  const bytes = (v: string | Uint8Array) => (typeof v === "string" ? utf8ToBytes(v) : v)
+  return {
+    ...tdx,
+    tcbInfo: bytes(tdx.tcbInfo),
+    qeIdentity: bytes(tdx.qeIdentity),
+    pckCrl: bytes(tdx.pckCrl),
+    rootCaCrl: bytes(tdx.rootCaCrl),
+  }
 }
 
 /** The recorded collateral of the fixtures on `platform`, current at {@link OCT_2026}. */
