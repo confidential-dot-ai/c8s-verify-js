@@ -6,7 +6,7 @@ import assert from "node:assert/strict"
 import type { HardwareRequest } from "@confidential.ai/attestation-js"
 import type { Evidence } from "../src/evidence-types.js"
 import type { EvidenceResult, VerifyEvidenceOptions } from "../src/verify.js"
-import type { VerifyHardware } from "../src/hardware.js"
+import type { HardwareResult, VerifyHardware } from "../src/hardware.js"
 import { C8sVerifyError } from "../src/errors.js"
 import { hexToBytes } from "../src/base64.js"
 import { snpCrl, tdxCollateral } from "./collateral.js"
@@ -48,6 +48,11 @@ function capturing(): { verify: VerifyHardware; request: () => HardwareRequest }
     verify: verify,
     request: () => seen!,
   }
+}
+
+/** A verifier that answers every request with `result`. */
+function answering(result: unknown): VerifyHardware {
+  return (() => Promise.resolve(result)) as VerifyHardware
 }
 
 export async function checkRequirements(verifyEvidenceWith: CheckEvidence) {
@@ -374,6 +379,175 @@ export async function checkRejections(verifyEvidenceWith: CheckEvidence) {
         return true
       },
       c.name,
+    )
+  }
+}
+
+/** A passing TDX result for the IMAGE pin, with `overrides`. */
+function tdxResult(overrides: Record<string, unknown> = {}): HardwareResult {
+  return {
+    platform: "tdx",
+    checks: ["crl_ok", "tcb_status_accepted", "mrtd_match", "rtmr_match[1]", "rtmr_match[2]"],
+    firmware: {
+      fmspc: "00a06d080000",
+      status: "UpToDate",
+      moduleStatus: "UpToDate",
+      qeStatus: "UpToDate",
+      advisoryIds: [],
+    },
+    tcbSvn: "00",
+    collateral: [
+      {
+        name: "tcb-info x",
+        nextUpdateUnixSeconds: Math.floor(Date.now() / 1000) + 60,
+        current: true,
+        stale: false,
+      },
+    ],
+    claims: {
+      launchDigest: IMAGE.mrtd,
+      reportData: "00".repeat(64),
+      initData: "00".repeat(48),
+      signedData: "",
+      platformData: {
+        rtmr_1: IMAGE.rtmr1,
+        rtmr_2: IMAGE.rtmr2,
+      },
+    },
+    ...overrides,
+  }
+}
+
+const imagePolicy = {
+  ...TDX,
+  platform: "tdx",
+  tdxImage: IMAGE,
+}
+
+export async function checkCollateral(verifyEvidenceWith: CheckEvidence) {
+  const cases = [
+    {
+      name: "current",
+      collateral: tdxResult().collateral,
+      want: undefined,
+    },
+    {
+      name: "expired but marked current",
+      collateral: [
+        {
+          name: "tcb-info x",
+          current: true,
+          stale: false,
+          nextUpdateUnixSeconds: 0,
+        },
+      ],
+      want: "collateral tcb-info x not current",
+    },
+    {
+      name: "absent",
+      collateral: undefined,
+      want: "collateral none listed",
+    },
+    {
+      name: "empty",
+      collateral: [],
+      want: "collateral none listed",
+    },
+    {
+      name: "stale",
+      collateral: [
+        {
+          name: "tcb-info x",
+          current: false,
+          stale: true,
+        },
+      ],
+      want: "collateral tcb-info x not current",
+    },
+    {
+      name: "current but stale",
+      collateral: [
+        {
+          name: "tcb-info x",
+          current: true,
+          stale: true,
+        },
+      ],
+      want: "collateral tcb-info x not current",
+    },
+    {
+      name: "no current field",
+      collateral: [
+        {
+          name: "qe-identity",
+        },
+      ],
+      want: "collateral qe-identity not current",
+    },
+  ]
+  for (const c of cases) {
+    const run = verifyEvidenceWith(
+      answering(
+        tdxResult({
+          collateral: c.collateral,
+        }),
+      ),
+      {},
+      imagePolicy,
+    )
+    if (c.want === undefined) {
+      assert.equal((await run).ok, true, c.name)
+      continue
+    }
+    await assert.rejects(
+      run,
+      (e: unknown) =>
+        e instanceof C8sVerifyError &&
+        e.code === "collateral_denied" &&
+        (e.details.failures as string[]).includes(c.want),
+      c.name,
+    )
+  }
+}
+
+function boundResult(rtmr3: unknown, extra: Record<string, unknown> = {}): HardwareResult {
+  const base = tdxResult()
+  return tdxResult({
+    checks: [...base.checks, "rtmr3_binding_match"],
+    claims: {
+      ...base.claims,
+      platformData: {
+        ...base.claims.platformData,
+        rtmr_3: rtmr3,
+      },
+    },
+    ...extra,
+  })
+}
+
+// An RTMR[3] binding the verifier held must come with the register it held.
+export async function checkRegister(verifyEvidenceWith: CheckEvidence) {
+  const run = (rtmr3: unknown) =>
+    verifyEvidenceWith(
+      answering(boundResult(rtmr3)),
+      {},
+      {
+        ...imagePolicy,
+        rtmr3Binding: {
+          anchorDigest: HEX48("05"),
+        },
+      },
+    )
+  assert.deepEqual((await run(HEX48("0a"))).rtmrsPinned, [
+    `1:${IMAGE.rtmr1}`,
+    `2:${IMAGE.rtmr2}`,
+    `3:${HEX48("0a")}`,
+  ])
+  for (const rtmr3 of [undefined, "zz", HEX48("0A")]) {
+    await assert.rejects(
+      run(rtmr3),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "rtmr3_denied",
+      String(rtmr3),
     )
   }
 }

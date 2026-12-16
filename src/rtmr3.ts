@@ -169,8 +169,8 @@ export function judgePolicyHistory(
   }
   if (!fresh) {
     notProven.push(
-      "the node's current policy history: the history is pinned up to the evidence's " +
-        "quote, which no nonce of this check binds, so a policy enforced since is not shown",
+      "the node's current policy history: the history is pinned up to the TD quote, " +
+        "which no nonce of this check binds, so a policy enforced since is not shown",
     )
   }
   return notProven

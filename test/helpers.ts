@@ -14,6 +14,12 @@ import {
   hexToBytes,
 } from "../src/base64.js"
 import { DEMO_ROUTE_DIGEST } from "../demo/config.js"
+import {
+  verifyHardware,
+  type HardwareRequest,
+  type HardwareResult,
+  type VerifyHardware,
+} from "@confidential.ai/attestation-js"
 import type { AttestationBundle, Verifiers } from "../src/verify.js"
 import { collateralNeeded, verifyEnvelope } from "../src/wasm-loader.js"
 import type { Evidence } from "../src/hcl.js"
@@ -248,4 +254,52 @@ export function quoting(q: Quoted): Verifiers {
       return JSON.stringify(out)
     },
   }
+}
+
+/**
+ * The hardware verifier over a real TDX quote that reports RTMR[3] as
+ * `q.rtmr3` and the freshness and init-data checks as `q` says, for a node
+ * that measures policies or binds a live nonce, binding the challenge as the
+ * verifier would. It resolves even when a check it stands in for broke,
+ * leaving that check unlisted, as a faulty verifier build would.
+ */
+export function quotingHardware(q: Quoted): VerifyHardware {
+  const verify = async (request: HardwareRequest): Promise<HardwareResult> => {
+    const { challenge, initDataHash, rtmr3, ...requirements } = request.requirements as Record<
+      string,
+      unknown
+    >
+    const result = await verifyHardware({ ...request, requirements })
+    const pin = rtmr3 as string | undefined
+    const got = q.rtmr3(pin)
+    const initDataMatch = "initDataMatch" in q ? q.initDataMatch : true
+    const checks: string[] = [...result.checks]
+    if (pin !== undefined && pin === got) {
+      checks.push("rtmr_match[3]")
+    }
+    if (challenge !== undefined) {
+      checks.push("report_data_match")
+    }
+    if (initDataHash !== undefined && initDataMatch === true) {
+      checks.push("init_data_match")
+    }
+    const platformData = {
+      ...result.claims.platformData,
+      rtmr_3: got,
+    }
+    const azure = request.platform === "az-snp" || request.platform === "az-tdx"
+    const binding =
+      challenge === undefined
+        ? {}
+        : {
+            challengeBinding: azure ? "tpm_nonce" : "report_data",
+          }
+    return {
+      ...result,
+      ...binding,
+      checks,
+      claims: { ...result.claims, platformData },
+    } as HardwareResult
+  }
+  return verify as VerifyHardware
 }

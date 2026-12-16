@@ -8,6 +8,13 @@
       {
         "imports": {
           "mlkem-wasm": "/node_modules/mlkem-wasm/dist/mlkem.js",
+          "@confidential.ai/attestation-js": "/node_modules/@confidential.ai/attestation-js/dist/index.js",
+          "@peculiar/asn1-schema": "/node_modules/@peculiar/asn1-schema/build/index.js",
+          "@peculiar/asn1-x509": "/node_modules/@peculiar/asn1-x509/build/index.js",
+          "@peculiar/utils": "/node_modules/@peculiar/utils/build/index.js",
+          "@peculiar/utils/bytes": "/node_modules/@peculiar/utils/build/bytes.js",
+          "@peculiar/utils/encoding": "/node_modules/@peculiar/utils/build/encoding.js",
+          "asn1js": "/node_modules/asn1js/build/index.js",
           "@noble/hashes/sha2.js": "/node_modules/@noble/hashes/sha2.js",
           "@noble/hashes/sha3.js": "/node_modules/@noble/hashes/sha3.js",
           "zod/mini": "/node_modules/zod/mini/index.js"
@@ -59,7 +66,7 @@
       <h1>c8s-verify</h1>
       <p class="lede">
         Verify that this endpoint is a genuine TEE-attested C8s Load Balancer —
-        real AMD SEV-SNP evidence checked in your browser via WebAssembly — then
+        real AMD SEV-SNP evidence checked in your browser — then
         open a post-quantum (X25519 + ML-KEM-768) over-encrypted channel to its enclave.
       </p>
       <div class="controls">

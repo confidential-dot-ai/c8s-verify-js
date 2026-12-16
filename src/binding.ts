@@ -1,23 +1,24 @@
 // Runtime-measurement binding pins, attestation-go's runtimemeasure
-// convention as attestation-rs implements it: a guest launched with an anchor
-// commits its seed to RTMR[3] (TDX) or its SHA-256 to HOSTDATA (SNP), and a
-// TDX guest then extends RTMR[3] once per workload digest it measures.
+// convention: a guest launched with an anchor commits its seed to RTMR[3]
+// (TDX) or its SHA-256 to HOSTDATA (SNP), and a TDX guest then extends
+// RTMR[3] once per workload digest it measures.
 
 import {
-  canonical_digest,
-  host_data,
-  launch_file_digest,
-  match_binding_prefix,
-  match_launch_file_digest_prefix,
-  parse_journal,
-  rtmr3_expected,
-} from "./wasm/attestation_wasm.js"
+  canonicalDigest as packageCanonicalDigest,
+  hostData as packageHostData,
+  launchFileDigest as packageLaunchFileDigest,
+  parseJournal as packageParseJournal,
+  rtmr3Expected as packageRtmr3Expected,
+  type LaunchPin,
+  type Platform,
+} from "@confidential.ai/attestation-js"
+import { match_binding_prefix, match_launch_file_digest_prefix } from "./wasm/attestation_wasm.js"
 import { initVerifier } from "./wasm-loader.js"
 import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes, utf8ToBytes } from "./base64.js"
 import { fail } from "./errors.js"
 import { CANONICAL_SHA256_DIGEST } from "./formats.js"
 
-/** The most digests a pin or a journal may list, as attestation-rs allows. */
+/** The most digests a pin or a journal may list. */
 export const MAX_EXTENDS = 4096
 
 /**
@@ -53,11 +54,13 @@ function anchorBytes(anchor: string | Uint8Array): Uint8Array {
   return typeof anchor === "string" ? utf8ToBytes(anchor) : anchor
 }
 
+/** A validated copy of `list`, a list of canonical digests. */
 function digests(name: string, list: unknown): string[] {
   if (!Array.isArray(list) || list.length > MAX_EXTENDS) {
     fail("invalid_request", `${name} must be an array of at most ${MAX_EXTENDS} digests`)
   }
-  for (const d of list) {
+  const copy = [...(list as unknown[])]
+  for (const d of copy) {
     if (typeof d !== "string" || !CANONICAL_SHA256_DIGEST.test(d)) {
       fail(
         "invalid_request",
@@ -65,7 +68,45 @@ function digests(name: string, list: unknown): string[] {
       )
     }
   }
-  return list as string[]
+  return copy as string[]
+}
+
+/** A non-empty anchor, copied. */
+function anchorCopy(name: string, anchor: unknown): string | Uint8Array {
+  if (typeof anchor === "string" && anchor.length > 0) {
+    return anchor
+  }
+  if (anchor instanceof Uint8Array && anchor.length > 0) {
+    return new Uint8Array(anchor)
+  }
+  fail("invalid_request", `${name}.anchor must be a non-empty string or byte array`)
+}
+
+/**
+ * Validate the anchor half of a pin for a family whose anchor digest has
+ * `digestBytes` bytes, before any evidence is read.
+ */
+export function resolveLaunchPin(name: string, pin: BindingPin, digestBytes: 32 | 48): LaunchPin {
+  if (pin === null || typeof pin !== "object") {
+    fail("invalid_request", `${name} must be an object`)
+  }
+  const { anchor, anchorDigest } = pin
+  if ((anchor === undefined) === (anchorDigest === undefined)) {
+    fail("invalid_request", `${name}: set exactly one of anchor and anchorDigest`)
+  }
+  if (anchor !== undefined) {
+    return {
+      anchor: anchorCopy(name, anchor),
+    }
+  }
+  const hex = new RegExp(`^[0-9a-f]{${digestBytes * 2}}$`)
+  if (typeof anchorDigest !== "string" || !hex.test(anchorDigest)) {
+    fail(
+      "invalid_request",
+      `${name}.anchorDigest must be ${digestBytes * 2} lowercase hex characters`,
+    )
+  }
+  return { anchorDigest }
 }
 
 /**
@@ -154,18 +195,20 @@ export async function matchJournal(
   }
 }
 
-async function call<T>(f: () => T): Promise<T> {
-  await initVerifier()
+/** A binding helper's result, its failures typed `invalid_request`. */
+async function helper<T>(run: () => Promise<T>): Promise<T> {
   try {
-    return f()
+    return await run()
   } catch (e) {
-    helperFailure(e)
+    fail("invalid_request", String((e as { message?: unknown })?.message ?? e), {
+      cause: e,
+    })
   }
 }
 
 /** The `sha256:<hex>` form of an image digest or a `name@sha256:<hex>` reference. */
 export function canonicalDigest(reference: string): Promise<string> {
-  return call(() => canonical_digest(reference))
+  return helper(() => packageCanonicalDigest(reference))
 }
 
 /**
@@ -173,12 +216,12 @@ export function canonicalDigest(reference: string): Promise<string> {
  * `extended` in order.
  */
 export function rtmr3Expected(anchor: string | Uint8Array, extended: string[]): Promise<string> {
-  return call(() => rtmr3_expected(bytesToBase64(anchorBytes(anchor)), JSON.stringify(extended)))
+  return helper(() => packageRtmr3Expected(anchor, extended))
 }
 
 /** The SEV-SNP HOSTDATA (hex) a launcher commits for `anchor`. */
 export function hostData(anchor: string | Uint8Array): Promise<string> {
-  return call(() => host_data(bytesToBase64(anchorBytes(anchor))))
+  return helper(() => packageHostData(anchor))
 }
 
 /**
@@ -186,7 +229,7 @@ export function hostData(anchor: string | Uint8Array): Promise<string> {
  * `platform`: SHA-384 on TDX platforms, SHA-256 on SNP ones.
  */
 export function launchFileDigest(platform: string, anchor: string | Uint8Array): Promise<string> {
-  return call(() => launch_file_digest(platform, bytesToBase64(anchorBytes(anchor))))
+  return helper(() => packageLaunchFileDigest(platform as Platform, anchor))
 }
 
 /**
@@ -194,5 +237,5 @@ export function launchFileDigest(platform: string, anchor: string | Uint8Array):
  * (first occurrence only), and the malformed lines it skipped.
  */
 export function parseJournal(journal: string): Promise<{ digests: string[]; skipped: string[] }> {
-  return call(() => JSON.parse(parse_journal(journal)) as { digests: string[]; skipped: string[] })
+  return helper(() => packageParseJournal(journal))
 }

@@ -2,8 +2,8 @@
 # Generate deterministic demo fixtures with openssl so the demo runs fully offline:
 #   - a self-signed mesh CA (EC P-384 / ecdsa-with-SHA384), mirroring the c8s mesh CA
 #   - a router leaf cert (EC P-256) signed by that CA, bundled with attestation
-# Also copies a real recorded SNP evidence fixture from attestation-rs so the WASM
-# verifier has genuine hardware-signed evidence to verify.
+# Also copies a real recorded SNP evidence fixture from attestation-rs so the
+# hardware verifier has genuine hardware-signed evidence to verify.
 #
 # Re-run only when you want to rotate the demo CA; the outputs are committed.
 set -euo pipefail
