@@ -76,7 +76,13 @@ export { C8sVerifyError } from "./errors.js"
 export type { C8sErrorCode } from "./errors.js"
 export { BINDING_ATTEST_LB, BINDING_ATTEST_PQ, TRANSCRIPT_DOMAIN_TAG } from "./identity.js"
 export type { MeshIdentityProof } from "./identity.js"
-export { requireVerified, verifyAttestation, verifyAttestLB, verifyEvidence } from "./verify.js"
+export {
+  requireVerified,
+  routerDigest,
+  verifyAttestation,
+  verifyAttestLB,
+  verifyEvidence,
+} from "./verify.js"
 export {
   verifySnpEvidence,
   verifyAzureSnpEvidence,
