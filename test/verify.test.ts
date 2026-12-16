@@ -1105,6 +1105,42 @@ test("TDX deployment-class verdict passes with the full image tuple pinned", asy
   assert.ok(!r.warnings.some((w) => w.includes("not platform-complete")));
 });
 
+test("SNP rejects a TDX image before checking for conflicting measurements", async () => {
+  const { snpEvidence } = await loadFixtures();
+  const nonce = generateNonce();
+  const { bundle, meshCaPem } = await buildBundle(nonce, {
+    platform: "snp",
+    evidence: snpEvidence,
+  });
+  const pins = { platform: "snp", measurements: DEMO_MEASUREMENTS, tdxImage: TDX_IMAGE };
+  const wrongPlatform = (e: unknown) =>
+    e instanceof C8sVerifyError &&
+    e.code === "invalid_request" &&
+    e.message.startsWith("tdxImage requires a TDX platform");
+  await assert.rejects(() => verifyEvidence(snpEvidence, pins), wrongPlatform);
+  await assert.rejects(
+    () => verifyAttestation(bundle, nonce, { ...pins, meshCaPem }),
+    wrongPlatform,
+  );
+});
+
+test("bare TDX evidence checks nonce binding before image settings", async () => {
+  const evidence = await tdxEvidence();
+  const pins = { platform: "tdx", nonceBound: true };
+  const missingReportData = (e: unknown) =>
+    e instanceof C8sVerifyError &&
+    e.code === "invalid_request" &&
+    e.message.startsWith("nonceBound requires expectedReportData");
+  await assert.rejects(
+    () => verifyEvidence(evidence, { ...pins, tdxImage: { ...TDX_IMAGE, rtmr1: "bad" } }),
+    missingReportData,
+  );
+  await assert.rejects(
+    () => verifyEvidence(evidence, { ...pins, tdxImage: TDX_IMAGE, measurements: [TDX_MRTD] }),
+    missingReportData,
+  );
+});
+
 // The tuple pins MRTD exactly. A launch-digest list next to it would admit a
 // firmware the tuple's RTMR[1]/RTMR[2] were never measured under, so the two
 // are mutually exclusive, as in the c8s and TEErminator verifiers.
@@ -1423,6 +1459,17 @@ function tdxPolicy(meshCaPem: string, expectedRtmr3?: string): VerifyPolicy {
     expectedRtmr3,
   };
 }
+
+test("the bundle verdict lists the image registers before the deployment register", async () => {
+  const nonce = generateNonce();
+  const { bundle, meshCaPem } = await measuredTdxBundle(nonce, MEASURED);
+  const result = await verifyAttestation(bundle, nonce, tdxPolicy(meshCaPem, TDX_RTMR3));
+  assert.deepEqual(result.rtmrsPinned, [
+    `1:${TDX_IMAGE.rtmr1}`,
+    `2:${TDX_IMAGE.rtmr2}`,
+    `3:${TDX_RTMR3}`,
+  ]);
+});
 
 test("verifyAttestation accepts measured_policies when RTMR[3] equals the pin", async () => {
   const nonce = generateNonce();
