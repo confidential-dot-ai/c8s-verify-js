@@ -6,11 +6,9 @@ import { sha256, sha384 } from "@noble/hashes/sha2.js"
 import { readTLV, TAG } from "./asn1.js"
 import { bytesToHex, bytesToUtf8, utf8ToBytes } from "./base64.js"
 import { fail } from "./errors.js"
+import { CALLER_REGISTER_HEX, CANONICAL_SHA256_DIGEST } from "./formats.js"
 import { decodePEM } from "./pem.js"
 import type { Certificate } from "./x509.js"
-
-const REGISTER_HEX = /^[0-9a-fA-F]{96}$/
-const POLICY_DIGEST = /^sha256:[0-9a-f]{64}$/
 
 /** TDX runtime registers pinned by index, each 96 hex characters. */
 export interface RtmrPins {
@@ -111,7 +109,7 @@ export function resolveRegisterPins(o: RegisterPinInputs): RegisterPins {
           `rtmrs pins RTMR[${key}]: only 1, 2 and 3 are pinnable (RTMR[0] is firmware configuration)`,
         )
       }
-      if (typeof value !== "string" || !REGISTER_HEX.test(value)) {
+      if (typeof value !== "string" || !CALLER_REGISTER_HEX.test(value)) {
         fail("invalid_request", `rtmrs[${key}] must be 96 hex characters (48 bytes, SHA-384)`)
       }
       out[`rtmr${key}`] = value.toLowerCase()
@@ -133,7 +131,7 @@ export function resolveRegisterPins(o: RegisterPinInputs): RegisterPins {
     fail("invalid_request", `${rtmr3Inputs.join(" and ")} all pin RTMR[3]: name the register once`)
   }
   if (o.expectedRtmr3 !== undefined) {
-    if (typeof o.expectedRtmr3 !== "string" || !REGISTER_HEX.test(o.expectedRtmr3)) {
+    if (typeof o.expectedRtmr3 !== "string" || !CALLER_REGISTER_HEX.test(o.expectedRtmr3)) {
       fail("invalid_request", "expectedRtmr3 must be 96 hex characters (48 bytes, SHA-384)")
     }
     out.rtmr3 = o.expectedRtmr3.toLowerCase()
@@ -184,7 +182,7 @@ export function policyPinDigests(pins: unknown, imageRtmr3Pinned: boolean): stri
     // An allowlist document is a JSON object, so anything else in a string
     // is a digest, and a malformed one must not be hashed as a document.
     if (typeof pin === "string" && !pin.trimStart().startsWith("{")) {
-      if (!POLICY_DIGEST.test(pin)) {
+      if (!CANONICAL_SHA256_DIGEST.test(pin)) {
         fail(
           "invalid_request",
           `pinPolicies entry ${JSON.stringify(pin)} is neither sha256:<64 lowercase hex> nor a JSON allowlist document`,

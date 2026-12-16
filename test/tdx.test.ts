@@ -166,6 +166,16 @@ test('verifyEvidence platform:"tdx" verifies without a generation', async () => 
   )
 })
 
+test('verifyEvidence platform:"tdx" accepts an uppercase measurement pin', async () => {
+  const { evidence } = await tdxBundle()
+  const res = await verifyEvidence(evidence, {
+    platform: "tdx",
+    measurements: [TDX_MRTD.toUpperCase()],
+  })
+  assert.equal(res.ok, true)
+  assert.equal(res.measurement, TDX_MRTD)
+})
+
 test('verifyEvidence platform:"tdx" denies a wrong measurement pin', async () => {
   const { evidence } = await tdxBundle()
   await assert.rejects(

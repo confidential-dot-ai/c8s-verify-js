@@ -15,11 +15,10 @@ import {
 import { initVerifier } from "./wasm-loader.js"
 import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes, utf8ToBytes } from "./base64.js"
 import { fail } from "./errors.js"
+import { CANONICAL_SHA256_DIGEST } from "./formats.js"
 
 /** The most digests a pin or a journal may list, as attestation-rs allows. */
 export const MAX_EXTENDS = 4096
-
-const CANONICAL_DIGEST = /^sha256:[0-9a-f]{64}$/
 
 /**
  * What the guest was launched with: `anchor`, the launch file's exact bytes
@@ -59,7 +58,7 @@ function digests(name: string, list: unknown): string[] {
     fail("invalid_request", `${name} must be an array of at most ${MAX_EXTENDS} digests`)
   }
   for (const d of list) {
-    if (typeof d !== "string" || !CANONICAL_DIGEST.test(d)) {
+    if (typeof d !== "string" || !CANONICAL_SHA256_DIGEST.test(d)) {
       fail(
         "invalid_request",
         `${name} entry ${JSON.stringify(d)} is not a canonical sha256:<64 lowercase hex> digest`,
