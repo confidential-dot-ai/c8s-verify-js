@@ -435,12 +435,7 @@ export interface WorkloadInfo {
   allowlistDigestHex: string
 }
 
-export interface AttestationResult {
-  ok: true
-  platform: string
-  measurement: string
-  /** The SEV-SNP report's version (e.g. 5); 0 on TDX. */
-  reportVersion: number
+export interface AttestationResult extends EvidenceResult {
   /**
    * Whether report_data binds the session transcript. With
    * `requireFreshness: false` it is compared only on bare `snp`, and is
@@ -449,8 +444,6 @@ export interface AttestationResult {
   reportDataMatch: boolean | null
   /** true only when the identity transcript is hardware-bound (report_data matched). */
   identityBound: boolean
-  /** The TDX TCB status this verdict evaluated and accepted; present on TDX platforms. */
-  tdxTcb?: TdxTcbResult
   /**
    * Verified identity transcript hash used as the HKDF salt. Hardware-bound
    * only when {@link identityBound} is true.
@@ -475,7 +468,6 @@ export interface AttestationResult {
   /** The revision of the operator-signed manifest; set with `"operator-signed"`. */
   routeRevision?: number
   cert: CertInfo
-  claims: WasmClaims
   /**
    * The mesh leaf's verified matched-workload stamp. Present only when a
    * workload policy (`workloadName` and/or `allowlist`) was pinned and every
@@ -491,38 +483,8 @@ export interface AttestationResult {
    * same measured images and policy is indistinguishable by public inputs.
    */
   trustClass: "deployment-class" | "specific-cluster"
-  /**
-   * The TDX runtime measurement registers this verdict compared exactly, as
-   * "<index>:<expected hex>" (e.g. "1:<rtmr1>", "2:<rtmr2>" from the
-   * `tdxImage` tuple, "3:<rtmr3>" from `expectedRtmr3`). Present only when at
-   * least one register pin was enforced — absent means only the launch digest
-   * was pinned.
-   */
-  rtmrsPinned?: string[]
-  /**
-   * The workload digests RTMR[3] proves were measured after the
-   * `rtmr3Binding` anchor's seed, in order; present with that pin.
-   */
-  rtmr3Extends?: string[]
-  /**
-   * The measured allowlist policies that replay from the `expectedRtmr3` pin
-   * to the quoted RTMR[3], in measurement order. Present only when at least
-   * one did; absent means RTMR[3] equals the pin (or no pin was set).
-   */
-  measuredPolicies?: string[]
-  /**
-   * The policy-history judgement: `"partial"` when the evidence verified but
-   * left the node's measured policy history unproven, listed in
-   * {@link notProven} (no `pinPolicies` judged it, or the evidence cannot
-   * fully vouch for a pinned one); `"verified"` otherwise. It covers nothing
-   * else: gaps such as unenforced freshness stay in {@link warnings}.
-   */
-  verdict: Verdict
-  /** What a partial verdict leaves unproven; present only when `verdict` is `"partial"`. */
-  notProven?: string[]
   /** The mesh leaf's pod sandbox ID; present only when `sandboxId` was pinned and matched. */
   sandboxId?: string
-  warnings: string[]
 }
 
 /** The policy-history judgement; see {@link AttestationResult.verdict}. */
@@ -2438,19 +2400,36 @@ export interface EvidenceResult {
   ok: true
   platform: string
   measurement: string
-  /** See {@link AttestationResult.reportVersion}. */
+  /** The SEV-SNP report's version (e.g. 5); 0 on TDX. */
   reportVersion: number
   reportDataMatch: boolean | null
-  /** The evaluated TDX TCB status; see {@link AttestationResult.tdxTcb}. */
+  /** The TDX TCB status this verdict evaluated and accepted; present on TDX platforms. */
   tdxTcb?: TdxTcbResult
   claims: WasmClaims
-  /** Register pins this verdict compared exactly; see {@link AttestationResult.rtmrsPinned}. */
+  /**
+   * TDX register pins enforced by this verdict, as "<index>:<hex>". Absent
+   * when no register pin was enforced. For RTMR[3], the value can be a
+   * policy replay seed or the register verified by `rtmr3Binding`.
+   */
   rtmrsPinned?: string[]
-  /** Workloads RTMR[3] proves; see {@link AttestationResult.rtmr3Extends}. */
+  /**
+   * The workload digests RTMR[3] proves were measured after the
+   * `rtmr3Binding` anchor's seed, in order; present with that pin.
+   */
   rtmr3Extends?: string[]
-  /** Replayed measured policies; see {@link AttestationResult.measuredPolicies}. */
+  /**
+   * The measured allowlist policies that replay from the `expectedRtmr3` pin
+   * to the quoted RTMR[3], in measurement order. Present only when at least
+   * one did; absent means RTMR[3] equals the pin (or no pin was set).
+   */
   measuredPolicies?: string[]
-  /** See {@link AttestationResult.verdict}. */
+  /**
+   * The policy-history judgement: `"partial"` when the evidence verified but
+   * left the node's measured policy history unproven, listed in
+   * {@link notProven} (no `pinPolicies` judged it, or the evidence cannot
+   * fully vouch for a pinned one); `"verified"` otherwise. It covers nothing
+   * else: gaps such as unenforced freshness stay in {@link warnings}.
+   */
   verdict: Verdict
   /** What a partial verdict leaves unproven; present only when `verdict` is `"partial"`. */
   notProven?: string[]
