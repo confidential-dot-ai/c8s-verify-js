@@ -13,6 +13,7 @@ import {
   type WasmVerifyResult,
 } from "../src/verify.js";
 import { C8sVerifyError } from "../src/errors.js";
+import { verifyTdxEvidence } from "../src/index.js";
 import { base64UrlToBytes, bytesToHex, utf8ToBytes } from "../src/base64.js";
 import { extendRegister, MAX_MEASURED_POLICIES } from "../src/rtmr3.js";
 import type { Evidence, TdxEvidence } from "../src/hcl.js";
@@ -271,6 +272,27 @@ const TDX_RTMR1 =
 const TDX_RTMR2 =
   "15d4452b636e411b9c85a9fdb8b9c75b8ac7abb7eafe846aed987495a8b44b3b22a9681521961b382bdfe170efc4adeb";
 const TDX_IMAGE = { mrtd: TDX_MRTD, rtmr1: TDX_RTMR1, rtmr2: TDX_RTMR2 };
+
+test("verifyTdxEvidence matches TDX image and deployment checks and missing-pin warnings", async () => {
+  const { evidence } = await tdxBundle();
+  const pinned = { tdxImage: TDX_IMAGE, expectedRtmr3: TDX_RTMR3 };
+  for (const options of [{}, pinned]) {
+    assert.deepEqual(
+      await verifyTdxEvidence(evidence, { tdxCollateral: TDX_COLLATERAL, ...options }),
+      await verifyEvidence(evidence, { platform: "tdx", ...options }),
+    );
+  }
+  await assert.rejects(
+    verifyTdxEvidence(evidence, { tdxCollateral: TDX_COLLATERAL, expectedRtmr3: "ff".repeat(48) }),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "rtmr3_denied",
+  );
+  const options = { tdxCollateral: TDX_COLLATERAL, snpCrl: new Uint8Array() };
+  await assert.rejects(
+    // @ts-expect-error TDX uses Intel collateral.
+    verifyTdxEvidence(evidence, options),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+  );
+});
 
 test('verifyEvidence platform:"tdx" accepts a matching image tuple', async () => {
   const { evidence } = await tdxBundle();

@@ -18,6 +18,7 @@ import {
 import { extendRegister } from "../src/rtmr3.js";
 import { generateNonce } from "../src/nonce.js";
 import { C8sVerifyError } from "../src/errors.js";
+import { verifySnpEvidence, type SnpEvidence } from "../src/index.js";
 import { DEMO_MEASUREMENTS } from "../demo/config.js";
 import {
   buildBundle,
@@ -544,6 +545,62 @@ test("verifyEvidence refuses a TDX collateral policy on SNP", async () => {
     verifyEvidence(snpEvidence, { platform: "snp", tdxTcbStatuses: ["UpToDate"] }),
     (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
   );
+});
+
+test("verifySnpEvidence matches SNP checks and missing-pin warnings", async () => {
+  const { snpEvidence } = await loadFixtures();
+  const evidence = snpEvidence as SnpEvidence;
+  const { snpCrl } = fixtureCollateral("snp");
+  const pinned = { snpCrl, measurements: DEMO_MEASUREMENTS, generation: "genoa" };
+  for (const options of [{ snpCrl }, pinned]) {
+    assert.deepEqual(
+      await verifySnpEvidence(evidence, options),
+      await verifyEvidence(evidence, { ...options, platform: "snp" }),
+    );
+  }
+  await assert.rejects(
+    verifySnpEvidence(evidence, { snpCrl, measurements: ["ab".repeat(48)] }),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "measurement_denied",
+  );
+});
+
+test("verifySnpEvidence rejects a platform override, misplaced checks and misspelled pins", async () => {
+  const { snpEvidence } = await loadFixtures();
+  const evidence = snpEvidence as SnpEvidence;
+  const { snpCrl } = fixtureCollateral("snp");
+  const invalid = (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request";
+  for (const platform of ["snp", "tdx", undefined]) {
+    const options = { snpCrl, platform };
+    // @ts-expect-error The function selects the platform.
+    await assert.rejects(verifySnpEvidence(evidence, options), invalid);
+  }
+  // @ts-expect-error SNP has no RTMR[3].
+  await assert.rejects(verifySnpEvidence(evidence, { snpCrl, measuredPolicies: [] }), invalid);
+  // @ts-expect-error JavaScript callers can misspell a pin.
+  await assert.rejects(verifySnpEvidence(evidence, { snpCrl, measurement: [] }), invalid);
+  // @ts-expect-error Options are required.
+  await assert.rejects(verifySnpEvidence(evidence), invalid);
+});
+
+test("verifySnpEvidence refuses options that would lose a measurement pin when copied", async () => {
+  const { snpEvidence } = await loadFixtures();
+  const { snpCrl } = fixtureCollateral("snp");
+  const measurements = ["ab".repeat(48)];
+  const inherited = Object.assign(Object.create({ measurements }), { snpCrl });
+  const hidden = Object.defineProperty({ snpCrl }, "measurements", { value: measurements });
+  const symbol = { snpCrl, [Symbol("measurements")]: measurements };
+  const getter = {
+    snpCrl,
+    get measurements() {
+      return measurements;
+    },
+  };
+  for (const options of [inherited, hidden, symbol, getter]) {
+    await assert.rejects(
+      verifySnpEvidence(snpEvidence as SnpEvidence, options),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+    );
+  }
 });
 
 test("verifyEvidence verifies bare SNP evidence", async () => {

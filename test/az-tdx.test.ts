@@ -12,6 +12,7 @@ import {
 import { generateNonce } from "../src/nonce.js";
 import { buildBundle } from "./helpers.js";
 import { C8sVerifyError } from "../src/errors.js";
+import { verifyAzureTdxEvidence, type AzureTdxEvidence } from "../src/index.js";
 import type { Evidence, AzTdxEvidence } from "../src/hcl.js";
 import { OCT_2026, pinClock, tdxCollateral, wasmVerify } from "./collateral.js";
 
@@ -133,6 +134,21 @@ test("verifyEvidence(platform:az-tdx) warns (does not fail) when no anchor is su
 // real image tuple, not a placeholder.
 const AZ_TDX_ZERO = "00".repeat(48);
 const AZ_TDX_IMAGE = { mrtd: TDX_MRTD, rtmr1: AZ_TDX_ZERO, rtmr2: AZ_TDX_ZERO };
+
+test("verifyAzureTdxEvidence matches Azure TDX status, image checks and missing-pin warnings", async () => {
+  const evidence = (await tdxEvidence()) as AzureTdxEvidence;
+  for (const options of [{}, { tdxImage: AZ_TDX_IMAGE, expectedRtmr3: AZ_TDX_ZERO }]) {
+    assert.deepEqual(
+      await verifyAzureTdxEvidence(evidence, { ...COLLATERAL, ...options }),
+      await verifyEvidence(evidence, { platform: "az-tdx", ...options }),
+    );
+  }
+  const wrongImage = { ...AZ_TDX_IMAGE, rtmr1: "ff".repeat(48) };
+  await assert.rejects(
+    verifyAzureTdxEvidence(evidence, { ...COLLATERAL, tdxImage: wrongImage }),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "rtmr_denied",
+  );
+});
 
 test("verifyEvidence(platform:az-tdx) enforces the full image tuple", async () => {
   const res = await verifyEvidence(await tdxEvidence(), {
