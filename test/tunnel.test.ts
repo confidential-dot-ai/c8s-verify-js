@@ -420,28 +420,50 @@ test("an abort while streaming surfaces as the abort", async () => {
   await assert.rejects(reader.read(), (e: unknown) => e === controller.signal.reason)
 })
 
-test("a runtime without Response.body reads the whole body under the same rules", async () => {
-  const bodyless = (bytes: Uint8Array) =>
-    ({
-      status: 200,
+/** A Response as a runtime without body streams gives it: `body` null or absent. */
+function bodyless(bytes: Uint8Array, body: "null" | "absent", status = 200): Response {
+  return {
+    status,
+    ...(body === "null" && {
       body: null,
-      arrayBuffer: () => Promise.resolve(bytes.slice().buffer),
-    }) as unknown as Response
-  const good = await harness(async (writer) =>
-    bodyless(
-      concatBytes(
-        await writer.head(head()),
-        await writer.write(utf8ToBytes("whole")),
-        await writer.finish(),
+    }),
+    arrayBuffer: () => Promise.resolve(bytes.slice().buffer),
+  } as unknown as Response
+}
+
+for (const body of ["null", "absent"] as const) {
+  test(`a runtime without Response.body (${body}) reads the whole body under the same rules`, async () => {
+    const good = await harness(async (writer) =>
+      bodyless(
+        concatBytes(
+          await writer.head(head()),
+          await writer.write(utf8ToBytes("whole")),
+          await writer.finish(),
+        ),
+        body,
       ),
-    ),
-  )
-  assert.equal(await (await good.tunnel.fetch("/")).text(), "whole")
-  const cut = await harness(async (writer) =>
-    bodyless(concatBytes(await writer.head(head()), await writer.write(utf8ToBytes("cut")))),
-  )
-  await assert.rejects((await cut.tunnel.fetch("/")).text(), channelError)
-})
+    )
+    assert.equal(await (await good.tunnel.fetch("/")).text(), "whole")
+    const cut = await harness(async (writer) =>
+      bodyless(
+        concatBytes(await writer.head(head()), await writer.write(utf8ToBytes("cut"))),
+        body,
+      ),
+    )
+    await assert.rejects((await cut.tunnel.fetch("/")).text(), channelError)
+  })
+
+  test(`a runtime without Response.body (${body}) ends the session on 401 channel_error`, async () => {
+    const h = await harness(() =>
+      Promise.resolve(bodyless(utf8ToBytes(envelope("channel_error")), body, 401)),
+    )
+    await assert.rejects(
+      h.tunnel.fetch("/"),
+      (e: unknown) => channelError(e) && (e as C8sVerifyError).details.code === "channel_error",
+    )
+    assert.equal(h.tunnel.ended, "channel_error")
+  })
+}
 
 test("concurrent requests each get their own response", async () => {
   const h = await harness(async (writer, opened) => {
@@ -654,6 +676,58 @@ test("a response that arrives past the deadline is not opened", async () => {
   )
   await assert.rejects(h.tunnel.fetch("/"), channelError)
   assert.equal(h.tunnel.ended, "expired")
+})
+
+test("an abort between reads errors the body and cancels the outer response", async () => {
+  const controller = new AbortController()
+  let cancelled: unknown
+  const h = await harness(async (writer) => {
+    const head0 = await writer.head(head())
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          c.enqueue(head0)
+        },
+        cancel(reason) {
+          cancelled = reason
+        },
+      }),
+    )
+  })
+  const reader = (
+    await h.tunnel.fetch("/", {
+      signal: controller.signal,
+    })
+  ).body.getReader()
+  controller.abort()
+  await assert.rejects(reader.closed, (e: unknown) => e === controller.signal.reason)
+  assert.equal(cancelled, controller.signal.reason)
+})
+
+test("an abort while an outer error body is read surfaces as the abort", async () => {
+  const controller = new AbortController()
+  const h = await harness(() =>
+    Promise.resolve(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          // The body stalls until the caller gives up while reading it.
+          pull(c) {
+            controller.abort()
+            c.error(controller.signal.reason)
+          },
+        }),
+        {
+          status: 502,
+        },
+      ),
+    ),
+  )
+  await assert.rejects(
+    h.tunnel.fetch("/", {
+      signal: controller.signal,
+    }),
+    (e: unknown) => e === controller.signal.reason,
+  )
 })
 
 test("an abort stops a body already received in full", async () => {

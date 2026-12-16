@@ -164,7 +164,8 @@ export class ByteReader {
   /** Read the body of `res` chunk by chunk, or whole when the runtime gives no stream. */
   static of(res: Response): ByteReader {
     const body = res.body
-    if (body === null) {
+    // Runtimes without body streams leave `body` undefined, not null.
+    if (body == null) {
       let read = false
       return new ByteReader(
         async () => {
@@ -360,8 +361,28 @@ function frameStream(
   frames: FrameReader,
   signal?: AbortSignal,
 ): ReadableStream<Uint8Array> {
+  let settled = false
+  let body: ReadableStreamDefaultController<Uint8Array> | undefined
+  const settle = () => {
+    settled = true
+    frames.drop()
+    signal?.removeEventListener("abort", onAbort)
+  }
+  // An abort between reads errors the body at once, not at the next pull.
+  const onAbort = () => {
+    if (settled) {
+      return
+    }
+    settle()
+    body?.error(signal?.reason)
+    void src.cancel(signal?.reason)
+  }
   return new ReadableStream<Uint8Array>(
     {
+      start(controller) {
+        body = controller
+        signal?.addEventListener("abort", onAbort)
+      },
       async pull(controller) {
         try {
           // The outer body may already be buffered: an abort still stops it.
@@ -373,6 +394,7 @@ function frameStream(
               controller.enqueue(plaintext)
             }
             if (final) {
+              settle()
               controller.close()
               return
             }
@@ -381,14 +403,17 @@ function frameStream(
             }
           }
         } catch (e) {
-          frames.drop()
+          if (settled) {
+            return
+          }
+          settle()
           const err = readFailure(e, signal)
           controller.error(err)
           await src.cancel(err)
         }
       },
       async cancel(reason) {
-        frames.drop()
+        settle()
         await src.cancel(reason)
       },
     },
@@ -592,7 +617,10 @@ export class Tunnel {
       signal: init.signal,
     })
     if (res.status !== 200) {
-      throw await this.outerError(res)
+      const err = await this.outerError(res)
+      // readPrefix swallows the abort: it surfaces as itself, as on a 200.
+      init.signal?.throwIfAborted()
+      throw err
     }
     const opened = await openResponse(ByteReader.of(res), {
       sessionId: this.sessionIdBytes,
@@ -643,7 +671,7 @@ export class Tunnel {
 /** Read at most `max` bytes of a body and release the rest. Never throws. */
 async function readPrefix(res: Response, max: number): Promise<Uint8Array> {
   try {
-    if (res.body === null) {
+    if (res.body == null) {
       return new Uint8Array(await res.arrayBuffer()).slice(0, max)
     }
     const reader = res.body.getReader()
