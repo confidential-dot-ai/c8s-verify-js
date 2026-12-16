@@ -33,29 +33,24 @@ function verifyEvidence(evidence: Evidence, opts: VerifyEvidenceOptions) {
   })
 }
 
-// A recorded Azure SEV-SNP (az-snp) attestation: an HCL report wrapping the raw
-// SNP report, plus a TPM quote and the VCEK. Verified as bare SNP evidence,
-// which unwraps the raw SNP report from the HCL report.
-test("verifies a recorded az-snp attestation's SNP report", async () => {
-  const att = JSON.parse(await readFile(join(FIX, "az-snp-attestation.json"), "utf8"))
-  const res = await verifyEvidence(att.evidence, {
-    platform: "snp",
-    generation: "milan",
+// Recorded Azure SEV-SNP (az-snp) attestations: an HCL report wrapping the raw
+// SNP report, plus a TPM quote and the VCEK, from two distinct Milan hosts.
+// Bare SNP takes no Azure wrapper, so the vTPM quote cannot be skipped by
+// asking for snp, explicitly or by default.
+for (const fixture of ["az-snp-attestation.json", "az-snp-milan-2.json"]) {
+  test(`${fixture} does not verify as bare snp`, async () => {
+    const att = JSON.parse(await readFile(join(FIX, fixture), "utf8"))
+    const failed = (e: unknown) => e instanceof C8sVerifyError && e.code === "verification_failed"
+    await assert.rejects(
+      verifyEvidence(att.evidence, {
+        platform: "snp",
+      }),
+      failed,
+      "explicit snp",
+    )
+    await assert.rejects(verifyEvidence(att.evidence, {}), failed, "default snp")
   })
-  assert.equal(res.platform, "snp")
-})
-
-// A second, independently-recorded Milan az-snp attestation (distinct host:
-// different chip_id, launch_digest, and vmUniqueId). Guards the HCL unwrap
-// against overfitting to a single recorded report.
-test("verifies a second recorded az-snp (Milan) attestation's SNP report", async () => {
-  const att = JSON.parse(await readFile(join(FIX, "az-snp-milan-2.json"), "utf8"))
-  const res = await verifyEvidence(att.evidence, {
-    platform: "snp",
-    generation: "milan",
-  })
-  assert.equal(res.platform, "snp")
-})
+}
 
 for (const fixture of ["az-snp-attestation.json", "az-snp-milan-2.json"]) {
   test(`${fixture} verifies as az-snp`, async () => {
@@ -297,6 +292,11 @@ test("verifyEvidence(platform:az-snp) passes with a matching freshness anchor", 
   assert.equal(res.reportDataMatch, true)
 })
 
+const isParavisorUnpinned = (e: unknown) =>
+  e instanceof C8sVerifyError &&
+  e.code === "measurement_incomplete" &&
+  (e.details.failures as string[]).includes("tpm_measurement_required")
+
 test("verifyEvidence(platform:az-snp) needs no generation (auto-detected from CPUID)", async () => {
   // generation is omitted entirely — bare snp would reject this, az-snp must not.
   const res = await verifyEvidence(await cocoEvidence(), {
@@ -375,6 +375,13 @@ test("verifyEvidence(platform:az-snp) verifies a captured LB freshness anchor", 
     ),
   )
 
+  await assert.rejects(
+    verifyEvidence(bundle.evidence, {
+      platform: "az-snp",
+      expectedReportData: expected,
+    }),
+    isParavisorUnpinned,
+  )
   const res = await verifyEvidence(bundle.evidence, {
     platform: "az-snp",
     measurements: [LB_MEASUREMENT],

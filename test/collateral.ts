@@ -1,6 +1,6 @@
 // Recorded vendor collateral for the fixtures, from the attestation-rs
-// submodule, and the clock pins it is current at. The WASM verifier reads the
-// JS clock, so each test pins Date to a time its collateral covers.
+// submodule, and the clock pins it is current at. The hardware verifier reads
+// the JS clock, so each test pins Date to a time its collateral covers.
 
 import { readdirSync, readFileSync } from "node:fs"
 import { fileURLToPath } from "node:url"
@@ -8,20 +8,13 @@ import { dirname, join } from "node:path"
 import { mock, type TestContext } from "node:test"
 
 import {
-  heldCollateral,
-  type CallerCollateral,
-  type HeldResponse,
-  type TdxCollateral,
-} from "../src/collateral.js"
-import {
   verifyHardware,
   type HardwareRequest,
   type HardwareResult,
 } from "@confidential.ai/attestation-js"
+import type { CallerCollateral, TdxCollateral } from "../src/collateral.js"
 import { base64ToBytes, utf8ToBytes } from "../src/base64.js"
-import type { WasmVerifyResult } from "../src/verify.js"
 import type { TdxTcbStatus } from "../src/tdx-tcb.js"
-import { collateralNeeded, verifyEnvelope } from "../src/wasm-loader.js"
 
 const DATA = join(
   dirname(fileURLToPath(import.meta.url)),
@@ -93,6 +86,13 @@ export function tdxCollateral(fmspc: string): TdxCollateral {
   }
 }
 
+/** A recorded vendor response: its URL, base64 body and issuer chain. */
+interface RecordedResponse {
+  url: string
+  body: string
+  issuer_chain?: string
+}
+
 /**
  * Intel PCS collateral from a directory of recorded vendor responses, each a
  * `{ url, body, issuer_chain }` JSON file.
@@ -100,7 +100,7 @@ export function tdxCollateral(fmspc: string): TdxCollateral {
 export function recordedTdxCollateral(dir: string): TdxCollateral {
   const pieces = readdirSync(dir)
     .filter((f) => f.endsWith(".json"))
-    .map((f) => JSON.parse(readFileSync(join(dir, f), "utf8")) as HeldResponse)
+    .map((f) => JSON.parse(readFileSync(join(dir, f), "utf8")) as RecordedResponse)
   const piece = (url: RegExp) => pieces.find((p) => url.test(p.url))!
   const [tcb, qe, pck] = [/fmspc=/, /\/qe\/identity$/, /pckcrl\?ca=/].map(piece)
   return {
@@ -115,24 +115,9 @@ export function recordedTdxCollateral(dir: string): TdxCollateral {
 }
 
 /**
- * Run the WASM verifier directly on `platform` evidence under `params`, with
- * the caller collateral it names.
+ * Run the hardware verifier directly on `platform` evidence under
+ * `requirements`, with the caller collateral as its records.
  */
-export async function wasmVerify(
-  platform: string,
-  evidence: unknown,
-  params: Record<string, unknown>,
-  collateral: CallerCollateral,
-): Promise<WasmVerifyResult> {
-  const envelope = JSON.stringify({ platform, evidence })
-  const needed = JSON.parse(await collateralNeeded(envelope)) as string[]
-  const held = heldCollateral(needed, collateral)
-  const policies = JSON.stringify({
-    [platform]: params,
-  })
-  return JSON.parse(await verifyEnvelope(envelope, policies, JSON.stringify(held)))
-}
-
 export function hardwareVerify(
   platform: HardwareRequest["platform"],
   evidence: unknown,

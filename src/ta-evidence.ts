@@ -5,7 +5,8 @@ import { sha256, sha384 } from "@noble/hashes/sha2.js"
 import { readTLV } from "./asn1.js"
 import { bytesToHex, concatBytes, constantTimeEqual, hexToBytes, utf8ToBytes } from "./base64.js"
 import { C8sVerifyError } from "./errors.js"
-import type { Evidence } from "./hcl.js"
+import type { Evidence } from "./evidence-types.js"
+import type { VerifyHardware } from "./hardware.js"
 import { decodeOnePEM } from "./pem.js"
 import { launchSeed } from "./pins.js"
 import type { CollateralPolicy, ImagePin, State, TAImage } from "./published.js"
@@ -19,7 +20,7 @@ import {
   stringValue as str,
 } from "./published-wire.js"
 import { parseStrictJson } from "./strict-json.js"
-import { verifyEvidenceWith, type Verifiers } from "./verify.js"
+import { verifyEvidenceWith } from "./verify.js"
 import { assertsCA, parseCertificate } from "./x509.js"
 
 /** The oldest evidence accepted, and how far ahead of this clock, in seconds. */
@@ -159,7 +160,7 @@ export function checkEvidence(
  * file.
  */
 export async function verifyTAEvidence(
-  verifiers: Verifiers,
+  verify: VerifyHardware,
   state: State,
   taImages: ImagePin[],
   e: CAEvidence,
@@ -181,7 +182,7 @@ export async function verifyTAEvidence(
   let last: unknown
   for (const image of accepted) {
     try {
-      await verifyEvidenceWith(verifiers, e.evidence, {
+      await verifyEvidenceWith(verify, e.evidence, {
         tdxCollateral: collateral.tdxCollateral,
         tdxTcbStatuses: collateral.tdxTcbStatuses,
         platform: e.platform,

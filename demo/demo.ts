@@ -1,12 +1,11 @@
 // Browser demo: drives the c8s-verify library step by step against the mock LB,
 // visualising each verification stage. Imports the library straight from the
-// compiled output (no bundler) using the import map in index.html for the
-// mlkem-wasm dependency. Built by `npm run build:demo`; sibling imports
+// compiled output (no bundler) using the import map in index.html for its
+// dependencies. Built by `npm run build:demo`; sibling imports
 // (`../src/*.js`) resolve to `dist-demo/src` once compiled.
 
 import { generateNonce } from "../src/nonce.js"
 import { verifyAttestation, type AttestationResult } from "../src/verify.js"
-import { initVerifier } from "../src/wasm-loader.js"
 import { deriveChannel, generateXWingKeyPair, xwingDecapsulate } from "../src/keyagreement.js"
 import { cborEncode, cborDecode } from "../src/cbor.js"
 import {
@@ -32,7 +31,7 @@ type StepState = "run" | "ok" | "bad" | "warn" | "pending"
 const STEPS: [string, string][] = [
   ["nonce", "Generate a nonce and an X-Wing keypair"],
   ["fetch", "POST the key exchange, get the bundle"],
-  ["wasm", "Verify SEV-SNP hardware evidence (WASM)"],
+  ["hardware", "Verify SEV-SNP hardware evidence"],
   ["measure", "Check launch measurement against allowlist"],
   ["binding", "Bind the full key exchange + nonce (freshness)"],
   ["cert", "Verify the router certificate chains to the mesh CA"],
@@ -91,8 +90,6 @@ async function run(): Promise<void> {
   runBtn.disabled = true
   const tamper = tamperEl.checked
   try {
-    await initVerifier()
-
     // 1. nonce + client key exchange
     set("nonce", "run")
     const nonce = generateNonce()
@@ -134,9 +131,9 @@ async function run(): Promise<void> {
     const pinnedCa = await fetchPinnedMeshCa()
     const snpCrl = await fetchSnpCrl()
 
-    // 3–6: verifyAttestation runs WASM verify + measurement + binding + cert chain.
+    // 3–6: verifyAttestation runs hardware verification + measurement + binding + cert chain.
     // We surface the sub-results by inspecting the returned object / thrown error.
-    set("wasm", "run")
+    set("hardware", "run")
     let result!: AttestationResult
     try {
       result = await verifyAttestation(
@@ -168,12 +165,12 @@ async function run(): Promise<void> {
         code === "tcb_denied" ||
         code.startsWith("collateral_")
       ) {
-        set("wasm", "bad", `✗ ${err.message}${broken}`)
+        set("hardware", "bad", `✗ ${err.message}${broken}`)
       } else if (code === "measurement_denied") {
-        set("wasm", "ok", "signature OK")
+        set("hardware", "ok", "signature OK")
         set("measure", "bad", `✗ ${err.message}${broken}`)
       } else if (code === "report_data_mismatch" || code === "route_denied") {
-        set("wasm", "ok")
+        set("hardware", "ok")
         set("measure", "ok")
         set("binding", "bad", `✗ ${err.message}${broken}`)
       } else if (
@@ -182,8 +179,7 @@ async function run(): Promise<void> {
       ) {
         set("fetch", "bad", `✗ ${err.message}`)
       } else if (code === "identity_binding" || code.includes("cert")) {
-        set("wasm", "ok")
-        set("measure", "ok")
+        set("hardware", "pending")
         set("cert", "bad", `✗ ${err.message}`)
       } else {
         set("fetch", "bad", `✗ ${code}: ${err.message}`)
@@ -192,7 +188,7 @@ async function run(): Promise<void> {
     }
 
     set(
-      "wasm",
+      "hardware",
       "ok",
       `genuine, VEK chain not revoked · report v${result.reportVersion} · platform=${result.platform}`,
     )

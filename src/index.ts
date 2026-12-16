@@ -19,7 +19,6 @@ import {
   validatePins,
   validatePlatform,
   validateRouteDigests,
-  verifiersOf,
   verifyAttestationWith,
   verifyAttestLBWith,
   type AttestationBundle,
@@ -28,6 +27,7 @@ import {
   type SnpMinTcb,
   type VerifyPolicy,
 } from "./verify.js"
+import { verifierOf } from "./hardware.js"
 import {
   deriveChannel,
   generateXWingKeyPair,
@@ -127,7 +127,6 @@ export { verifyPublishedRoutes } from "./routes.js"
 export type { PublishedRoutes, RouteFloor } from "./routes.js"
 export { decodePEM, decodeOnePEM, encodePEM } from "./pem.js"
 export { generateNonce } from "./nonce.js"
-export { initVerifier, collateralNeeded, evaluateEnvelope, verifyEnvelope } from "./wasm-loader.js"
 export type {
   Evidence,
   SnpEvidence,
@@ -663,7 +662,7 @@ export class C8sClient {
     const { attestation, routes } = await this.attest(
       (nonce) => this.fetchAttestation(nonce, keyPair),
       (bundle, nonce, policy) =>
-        verifyAttestationWith(verifiersOf(this), bundle, nonce, policy, keyPair.ek),
+        verifyAttestationWith(verifierOf(this), bundle, nonce, policy, keyPair.ek),
     )
     const sharedSecret = await xwingDecapsulate(keyPair, attestation.keyExchange.xwingCt)
     const channel = await deriveChannel(
@@ -700,7 +699,7 @@ export class C8sClient {
     const { attestation } = await this.attest(
       (nonce) => this.fetchAttestLB(nonce),
       (bundle, nonce, policy) =>
-        verifyAttestLBWith(verifiersOf(this), bundle, nonce, policy, {
+        verifyAttestLBWith(verifierOf(this), bundle, nonce, policy, {
           observedServingLeafSha256,
           live: true,
         }),
@@ -766,7 +765,7 @@ export class C8sClient {
             ...this.policy,
             platform: this.policy.platform ?? "tdx",
             ...(await publishedPolicy(
-              verifiersOf(this),
+              verifierOf(this),
               this.fetch,
               this._url(this.prefix),
               taImages,

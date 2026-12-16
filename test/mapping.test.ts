@@ -1,21 +1,15 @@
 // How the JS options reach the hardware verifier's typed request, and how
 // its answers come back as c8s-verify error codes.
 
+import { test } from "node:test"
 import assert from "node:assert/strict"
 
 import type { HardwareRequest } from "@confidential.ai/attestation-js"
-import type { Evidence } from "../src/evidence-types.js"
-import type { EvidenceResult, VerifyEvidenceOptions } from "../src/verify.js"
-import type { HardwareResult, VerifyHardware } from "../src/hardware.js"
+import { verifyEvidenceWith, type VerifyEvidenceOptions } from "../src/verify.js"
+import { type HardwareResult, type VerifyHardware } from "../src/hardware.js"
 import { C8sVerifyError } from "../src/errors.js"
 import { hexToBytes } from "../src/base64.js"
 import { snpCrl, tdxCollateral } from "./collateral.js"
-
-type CheckEvidence = (
-  verify: VerifyHardware,
-  evidence: Evidence,
-  opts: VerifyEvidenceOptions,
-) => Promise<EvidenceResult>
 
 const HEX48 = (b: string) => b.repeat(48)
 const HEX32 = (b: string) => b.repeat(32)
@@ -55,7 +49,7 @@ function answering(result: unknown): VerifyHardware {
   return (() => Promise.resolve(result)) as VerifyHardware
 }
 
-export async function checkRequirements(verifyEvidenceWith: CheckEvidence) {
+test("each option reaches the verifier as its platform's requirement", async () => {
   const cases: {
     name: string
     options: VerifyEvidenceOptions
@@ -210,9 +204,9 @@ export async function checkRequirements(verifyEvidenceWith: CheckEvidence) {
     assert.equal(request().evidence, evidence, c.name)
     assert.deepEqual(request().requirements, c.want, c.name)
   }
-}
+})
 
-export async function checkRejections(verifyEvidenceWith: CheckEvidence) {
+test("each verifier answer maps to its c8s-verify error code", async () => {
   const rejected = (failures: string[], extra: Record<string, unknown> = {}) =>
     Object.assign(new Error("policy rejected"), {
       kind: "policy_rejected",
@@ -381,7 +375,7 @@ export async function checkRejections(verifyEvidenceWith: CheckEvidence) {
       c.name,
     )
   }
-}
+})
 
 /** A passing TDX result for the IMAGE pin, with `overrides`. */
 function tdxResult(overrides: Record<string, unknown> = {}): HardwareResult {
@@ -424,7 +418,7 @@ const imagePolicy = {
   tdxImage: IMAGE,
 }
 
-export async function checkCollateral(verifyEvidenceWith: CheckEvidence) {
+test("a passing result without current collateral fails closed", async () => {
   const cases = [
     {
       name: "current",
@@ -508,7 +502,7 @@ export async function checkCollateral(verifyEvidenceWith: CheckEvidence) {
       c.name,
     )
   }
-}
+})
 
 function boundResult(rtmr3: unknown, extra: Record<string, unknown> = {}): HardwareResult {
   const base = tdxResult()
@@ -526,7 +520,7 @@ function boundResult(rtmr3: unknown, extra: Record<string, unknown> = {}): Hardw
 }
 
 // An RTMR[3] binding the verifier held must come with the register it held.
-export async function checkRegister(verifyEvidenceWith: CheckEvidence) {
+test("a held RTMR[3] binding without a well-formed RTMR[3] fails closed", async () => {
   const run = (rtmr3: unknown) =>
     verifyEvidenceWith(
       answering(boundResult(rtmr3)),
@@ -550,4 +544,4 @@ export async function checkRegister(verifyEvidenceWith: CheckEvidence) {
       String(rtmr3),
     )
   }
-}
+})

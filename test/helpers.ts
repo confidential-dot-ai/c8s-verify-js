@@ -6,13 +6,7 @@ import { fileURLToPath } from "node:url"
 import { dirname, join } from "node:path"
 
 import { generateXWingKeyPair, xwingEncapsulate, type XWingKeyPair } from "../src/keyagreement.js"
-import {
-  bytesToBase64Url,
-  base64ToBytes,
-  bytesToBase64,
-  bytesToHex,
-  hexToBytes,
-} from "../src/base64.js"
+import { bytesToBase64Url, base64ToBytes, bytesToBase64, hexToBytes } from "../src/base64.js"
 import { DEMO_ROUTE_DIGEST } from "../demo/config.js"
 import {
   verifyHardware,
@@ -20,9 +14,8 @@ import {
   type HardwareResult,
   type VerifyHardware,
 } from "@confidential.ai/attestation-js"
-import type { AttestationBundle, Verifiers } from "../src/verify.js"
-import { collateralNeeded, verifyEnvelope } from "../src/wasm-loader.js"
-import type { Evidence } from "../src/hcl.js"
+import type { AttestationBundle } from "../src/verify.js"
+import type { Evidence } from "../src/evidence-types.js"
 import { decodePEM } from "../src/pem.js"
 import { mintIdentityProof, mintLBIdentityProof } from "./mint-identity.js"
 
@@ -221,49 +214,13 @@ export interface Quoted {
 }
 
 /**
- * The WASM verifier over a real TDX quote that reports RTMR[3] as
- * `q.rtmr3` and the freshness and init-data checks as `q` says, for a node
- * that measures policies or binds a live nonce. It returns its verdict even
- * when a check it reports broke, as a faulty verifier build would.
- */
-export function quoting(q: Quoted): Verifiers {
-  return {
-    collateralNeeded,
-    async verify(envelope, policiesJson, collateral) {
-      const policies = JSON.parse(policiesJson) as Record<string, Record<string, unknown>>
-      const [platform] = Object.keys(policies)
-      const { report_data, init_data, rtmr3, ...params } = policies[platform]
-      const out = JSON.parse(
-        await verifyEnvelope(
-          envelope,
-          JSON.stringify({
-            [platform]: params,
-          }),
-          collateral,
-        ),
-      )
-      const pin =
-        rtmr3 === undefined ? undefined : bytesToHex(base64ToBytes((rtmr3 as string[])[0]))
-      const got = q.rtmr3(pin)
-      out.claims.platform_data.rtmr_3 = got
-      out.rtmr_match[3] = pin === undefined ? null : pin === got
-      out.report_data_match = report_data === undefined ? null : true
-      if (init_data !== undefined) {
-        out.init_data_match = "initDataMatch" in q ? q.initDataMatch : true
-      }
-      return JSON.stringify(out)
-    },
-  }
-}
-
-/**
  * The hardware verifier over a real TDX quote that reports RTMR[3] as
  * `q.rtmr3` and the freshness and init-data checks as `q` says, for a node
  * that measures policies or binds a live nonce, binding the challenge as the
  * verifier would. It resolves even when a check it stands in for broke,
  * leaving that check unlisted, as a faulty verifier build would.
  */
-export function quotingHardware(q: Quoted): VerifyHardware {
+export function quoting(q: Quoted): VerifyHardware {
   const verify = async (request: HardwareRequest): Promise<HardwareResult> => {
     const { challenge, initDataHash, rtmr3, ...requirements } = request.requirements as Record<
       string,

@@ -3,7 +3,7 @@
 // can run the full flow offline.
 //
 // TEST/DEMO ONLY. It mirrors c8s's own test/mock-ta: it serves REAL recorded
-// SNP hardware evidence (verified for real by the WASM verifier) but does not run
+// SNP hardware evidence (verified for real by the hardware verifier) but does not run
 // inside a TEE, so it cannot bind a live key exchange into a fresh hardware report.
 // Everything else — the X-Wing key exchange, the mesh identity proof, and the
 // AES-256-GCM over-encryption channel — is real. Because the recorded report_data
@@ -142,7 +142,6 @@ const MIME: Record<string, string> = {
   ".js": "text/javascript; charset=utf-8",
   ".mjs": "text/javascript; charset=utf-8",
   ".json": "application/json; charset=utf-8",
-  ".wasm": "application/wasm",
   ".css": "text/css; charset=utf-8",
   ".map": "application/json",
 }
@@ -359,7 +358,7 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
       return res.end(crl)
     }
 
-    // Static demo assets (index.html, /dist/*, /wasm/*, /node_modules/*).
+    // Static demo assets (index.html, /dist/*, /node_modules/*).
     if (req.method === "GET") {
       return serveStatic(res, p)
     }

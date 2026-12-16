@@ -11,10 +11,8 @@ import {
   rtmr3Expected as packageRtmr3Expected,
   type LaunchPin,
   type Platform,
+  type Rtmr3Binding as BindingRequirement,
 } from "@confidential.ai/attestation-js"
-import { match_binding_prefix, match_launch_file_digest_prefix } from "./wasm/attestation_wasm.js"
-import { initVerifier } from "./wasm-loader.js"
-import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes, utf8ToBytes } from "./base64.js"
 import { fail } from "./errors.js"
 import { CANONICAL_SHA256_DIGEST } from "./formats.js"
 
@@ -42,16 +40,6 @@ export interface Rtmr3Binding extends BindingPin {
   extends?: string[]
   /** The guest's journal of canonical digests. Excludes `extends`. */
   journal?: string[]
-}
-
-/** A validated pin: the params the verifier takes, and the journal to match after. */
-export interface ResolvedBinding {
-  params: { anchor?: string; anchor_digest?: string; extends?: string[] }
-  journal?: string[]
-}
-
-function anchorBytes(anchor: string | Uint8Array): Uint8Array {
-  return typeof anchor === "string" ? utf8ToBytes(anchor) : anchor
 }
 
 /** A validated copy of `list`, a list of canonical digests. */
@@ -109,90 +97,25 @@ export function resolveLaunchPin(name: string, pin: BindingPin, digestBytes: 32 
   return { anchorDigest }
 }
 
-/**
- * Validate a binding pin for a family whose anchor digest has `digestBytes`
- * bytes, before any evidence is read.
- */
-export function resolveBinding(
-  name: string,
-  pin: Rtmr3Binding,
-  digestBytes: 32 | 48,
-): ResolvedBinding {
-  if (pin === null || typeof pin !== "object") {
-    fail("invalid_request", `${name} must be an object`)
-  }
-  const { anchor, anchorDigest } = pin
-  if ((anchor === undefined) === (anchorDigest === undefined)) {
-    fail("invalid_request", `${name}: set exactly one of anchor and anchorDigest`)
-  }
-  const params: ResolvedBinding["params"] = {}
-  if (anchor !== undefined) {
-    if (!((typeof anchor === "string" || anchor instanceof Uint8Array) && anchor.length > 0)) {
-      fail("invalid_request", `${name}.anchor must be a non-empty string or byte array`)
-    }
-    params.anchor = bytesToBase64(anchorBytes(anchor))
-  } else {
-    const hex = new RegExp(`^[0-9a-f]{${digestBytes * 2}}$`)
-    if (typeof anchorDigest !== "string" || !hex.test(anchorDigest)) {
-      fail(
-        "invalid_request",
-        `${name}.anchorDigest must be ${digestBytes * 2} lowercase hex characters`,
-      )
-    }
-    params.anchor_digest = bytesToBase64(hexToBytes(anchorDigest))
-  }
+/** Validate an RTMR[3] binding pin before any evidence is read. */
+export function resolveBinding(name: string, pin: Rtmr3Binding): BindingRequirement {
+  const launch = resolveLaunchPin(name, pin, 48)
   if (pin.journal !== undefined) {
     if (pin.extends !== undefined) {
       fail("invalid_request", `${name}: set extends or journal, not both`)
     }
     return {
-      params,
+      ...launch,
       journal: digests(`${name}.journal`, pin.journal),
     }
   }
   if (pin.extends !== undefined) {
-    params.extends = digests(`${name}.extends`, pin.extends)
+    return {
+      ...launch,
+      extends: digests(`${name}.extends`, pin.extends),
+    }
   }
-  return { params }
-}
-
-/** A failure of a binding helper, typed; `details` go on a mismatch. */
-function helperFailure(e: unknown, details?: Record<string, unknown>): never {
-  const message = String((e as { message?: unknown })?.message ?? e)
-  if ((e as { kind?: unknown })?.kind === "binding_mismatch") {
-    fail("rtmr3_denied", `RTMR[3] is not the pinned binding: ${message}`, {
-      details,
-      cause: e,
-    })
-  }
-  fail("invalid_request", message, {
-    cause: e,
-  })
-}
-
-/**
- * How many entries of `pin.journal` the verified verdict `verdictJson` proves
- * were measured after the anchor's seed. Fails with `rtmr3_denied`, carrying
- * `details`, when no prefix does.
- */
-export async function matchJournal(
-  verdictJson: string,
-  pin: ResolvedBinding,
-  details: Record<string, unknown>,
-): Promise<number> {
-  await initVerifier()
-  const claimed = JSON.stringify(pin.journal ?? [])
-  try {
-    return pin.params.anchor !== undefined
-      ? match_binding_prefix(verdictJson, pin.params.anchor, claimed)
-      : match_launch_file_digest_prefix(
-          verdictJson,
-          bytesToHex(base64ToBytes(pin.params.anchor_digest!)),
-          claimed,
-        )
-  } catch (e) {
-    helperFailure(e, details)
-  }
+  return launch
 }
 
 /** A binding helper's result, its failures typed `invalid_request`. */

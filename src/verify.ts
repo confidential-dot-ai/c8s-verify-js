@@ -2,25 +2,27 @@
 // chain check, and turns their outputs into a pass/fail decision against a
 // caller-supplied policy (expected measurements, platform, freshness binding).
 
-import type {
-  HardwareResult,
-  FirmwareAssessment,
-  Rtmr3Binding as BindingRequirement,
+import {
+  verifyHardware,
+  type FirmwareAssessment,
+  type LaunchPin,
+  type Rtmr3Binding as BindingRequirement,
 } from "@confidential.ai/attestation-js"
+import { sha256, sha384 } from "@noble/hashes/sha2.js"
 import * as z from "zod/mini"
-import { collateralNeeded, verifyEnvelope } from "./wasm-loader.js"
 import { verifyCertChain, type Certificate, type ChainResult } from "./x509.js"
 import { decodePEM } from "./pem.js"
-import {
-  bytesToBase64,
-  bytesToHex,
-  base64UrlToBytes,
-  constantTimeEqual,
-  hexToBytes,
-} from "./base64.js"
-import { C8sVerifyError, fail } from "./errors.js"
+import { bytesToHex, base64UrlToBytes, constantTimeEqual, hexToBytes } from "./base64.js"
+import { fail } from "./errors.js"
+import type { Evidence } from "./evidence-types.js"
 import { CALLER_REGISTER_HEX, CANONICAL_REGISTER_HEX } from "./formats.js"
-import { snpReportVersion, toWasmEvidence, type Evidence } from "./hcl.js"
+import {
+  hardwareClaims,
+  verifyHardwareWith,
+  type HardwareClaims,
+  type HardwareResult,
+  type VerifyHardware,
+} from "./hardware.js"
 import {
   BINDING_ATTEST_LB,
   BINDING_ATTEST_PQ,
@@ -45,21 +47,9 @@ import {
   validateTdxTcbPolicy,
   type TdxTcbResult,
   type TdxTcbStatus,
-  type WasmTcbStatus,
 } from "./tdx-tcb.js"
-import {
-  heldCollateral,
-  validateCollateral,
-  type CallerCollateral,
-  type TdxCollateral,
-} from "./collateral.js"
-import {
-  matchJournal,
-  resolveBinding,
-  type BindingPin,
-  type ResolvedBinding,
-  type Rtmr3Binding,
-} from "./binding.js"
+import { validateCollateral, type CallerCollateral, type TdxCollateral } from "./collateral.js"
+import { resolveBinding, resolveLaunchPin, type BindingPin, type Rtmr3Binding } from "./binding.js"
 import {
   judgePolicyHistory,
   replayMeasuredPolicies,
@@ -75,31 +65,6 @@ import {
   type RegisterPins,
   type RtmrPins,
 } from "./pins.js"
-
-/** The WASM hardware verifier; a parameter so tests can stand in for a quote. */
-export interface Verifiers {
-  collateralNeeded: typeof collateralNeeded
-  verify: typeof verifyEnvelope
-}
-
-const WASM: Verifiers = {
-  collateralNeeded,
-  verify: verifyEnvelope,
-}
-
-// Kept out of the public API so a C8sClient cannot be made to skip the quote.
-const clientVerifiers = new WeakMap<object, Verifiers>()
-
-/** Make `client` verify with `verifiers` instead of the WASM build. Tests only. */
-export function injectVerifiers<T extends object>(client: T, verifiers: Verifiers): T {
-  clientVerifiers.set(client, verifiers)
-  return client
-}
-
-/** The hardware verifiers `client` uses: injected ones, else the WASM build. */
-export function verifiersOf(client: object): Verifiers {
-  return clientVerifiers.get(client) ?? WASM
-}
 
 /**
  * Minimum SEV-SNP TCB floor: security patch levels (SPLs) the reported TCB
@@ -241,8 +206,9 @@ export interface VerifyPolicy {
    * must be one of these, or the verdict fails
    * (`policy_history_not_pinned`); an empty history fails too
    * (`policy_history_absent`). An unstamped leaf, a stamp without
-   * `meshCaPem`, or evidence not bound to this check's nonce leave the
-   * verdict partial.
+   * `meshCaPem`, or a hardware report not bound to this check's nonce leave
+   * the verdict partial. An Azure vTPM nonce binds only its quote, so az-tdx
+   * histories stay partial.
    */
   pinPolicies?: (string | Uint8Array)[]
   /**
@@ -298,7 +264,7 @@ export interface VerifyPolicy {
   /**
    * DER-encoded AMD KDS VCEK CRL for the deployment's processor generation
    * (`https://kdsintf.amd.com/vcek/v1/<product>/crl`), fetched or stapled by
-   * the caller — the WASM verifier cannot reach AMD KDS itself. SNP
+   * the caller — the verifier does not contact AMD KDS. SNP
    * platforms only, and required there: every verdict checks the VEK's chain
    * against it, and without it verification fails with
    * `collateral_required`. The bytes need no transport trust: the verifier
@@ -372,56 +338,6 @@ export interface AttestationBundle {
   measured_policies?: string[]
 }
 
-/** Claims block inside the WASM verifier's JSON result. */
-export interface WasmClaims {
-  launch_digest: string
-  report_data?: string
-  [key: string]: unknown
-}
-
-/**
- * The WASM verifier's verdict JSON. A check field is `true` when the rule
- * held, `false` when it broke, and `null` when no param asked for it.
- */
-export interface WasmVerifyResult {
-  platform: string
-  passed: boolean
-  report_data_match: boolean | null
-  /** MRCONFIGID (bare TDX) or PCR[8] (az-tdx) against the init-data digest. */
-  init_data_match?: boolean | null
-  /** HOST_DATA (bare SNP) or PCR[8] (az-snp) against the init-data digest. */
-  host_data_match?: boolean | null
-  /** SNP launch digest against the accepted ones. */
-  launch_digest_match?: boolean | null
-  /** TDX MRTD against the accepted ones. */
-  mrtd_match?: boolean | null
-  /** RTMR[0..3] against their pins. */
-  rtmr_match?: (boolean | null)[]
-  /** No CRL revokes the endorsement chain (SNP: the VEK's ASK/ASVK; TDX: the PCK chain). */
-  crl_ok?: boolean | null
-  min_tcb_met?: boolean | null
-  tcb_status?: WasmTcbStatus | null
-  tcb_status_accepted?: boolean | null
-  /** Every piece of collateral the verdict used, e.g. `amd-crl genoa`. */
-  collateral?: WasmCollateralUsed[]
-  claims: WasmClaims
-}
-
-/** A piece of vendor collateral a verdict used. */
-export interface WasmCollateralUsed {
-  /** For example `amd-crl genoa`, `amd-crl genoa vlek`, `tcb-info 70a06d070000`. */
-  name: string
-  from?: string
-  version?: number | null
-  /** Unix seconds. */
-  next_update?: number | null
-  /** Inside its thisUpdate..nextUpdate window at the verifier's clock. */
-  current: boolean
-  /** Past nextUpdate but inside attestation-rs's 7-day grace, which this library refuses. */
-  stale?: boolean
-  floor?: number
-}
-
 export interface CertInfo {
   subjectCN: string | null
   issuerCN: string | null
@@ -444,7 +360,10 @@ export interface AttestationResult extends EvidenceResult {
   /**
    * Whether report_data binds the session transcript. With
    * `requireFreshness: false` it is compared only on bare `snp`, and is
-   * `null` elsewhere.
+   * `null` elsewhere. `true` proves equality with the expected bytes, and
+   * freshness only when they commit a fresh, unpredictable challenge. On
+   * az-snp and az-tdx the vTPM quote carries the binding: `true` proves only
+   * that quote fresh, not the hardware report behind it.
    */
   reportDataMatch: boolean | null
   /** true only when the identity transcript is hardware-bound (report_data matched). */
@@ -522,11 +441,6 @@ function verdictOf(notProven: string[]): { verdict: Verdict; notProven?: string[
         verdict: "partial",
         notProven,
       }
-}
-
-/** Best-effort error message for embedding in a typed failure. */
-function errMessage(e: unknown): string {
-  return String((e as { message?: unknown })?.message ?? e)
 }
 
 /**
@@ -681,346 +595,16 @@ export function copyList<T>(list: T): T {
   return Array.isArray(list) ? (Array.from(list) as T) : list
 }
 
-/** What the hardware verifier is asked to enforce. */
-interface HardwareRequest extends CheckedCollateral {
-  platform: string
-  evidence: Evidence
-  /** The freshness anchor to enforce, when enforced. */
-  reportData?: Uint8Array
-  initData?: Uint8Array
-  /** Accepted launch digests (hex); empty accepts any. */
-  measurements: string[]
-  /** RTMR pins (hex) compared exactly. */
-  rtmrs: RtmrPins
-  /** The SEV-SNP generation, declared or pinned, the VEK chain must be AMD's for. */
-  generation?: string
-  rtmr3Pin?: ResolvedBinding
-  hostDataPin?: ResolvedBinding
-}
-
-/** The attestation-rs params for `req`, keyed by its platform. */
-function policiesFor(req: HardwareRequest): string {
-  const b64 = (hex: string) => bytesToBase64(hexToBytes(hex.toLowerCase()))
-  const params: Record<string, unknown> = {}
-  if (req.reportData !== undefined) {
-    params.report_data = bytesToBase64(req.reportData)
-  }
-  const digests = req.measurements.length > 0 ? req.measurements.map(b64) : undefined
-  if (isSnpPlatform(req.platform)) {
-    if (req.initData !== undefined) {
-      params.host_data = bytesToBase64(req.initData)
-    }
-    if (digests !== undefined) {
-      params.launch_digest = digests
-    }
-    if (req.minTcb !== undefined) {
-      const { bootloader, tee, snp, microcode, fmc } = req.minTcb
-      params.min_tcb = { bootloader, tee, snp, microcode, ...(fmc !== undefined ? { fmc } : {}) }
-    }
-    if (req.hostDataPin !== undefined) {
-      params.host_data_binding = req.hostDataPin.params
-    }
-  } else {
-    if (req.initData !== undefined) {
-      params.init_data = bytesToBase64(req.initData)
-    }
-    if (digests !== undefined) {
-      params.mrtd = digests
-    }
-    for (const i of [1, 2, 3] as const) {
-      const pin = req.rtmrs[i]
-      if (pin !== undefined) {
-        params[`rtmr${i}`] = [b64(pin)]
-      }
-    }
-    params.accepted_tcb_statuses = req.tcbStatuses
-    // A journal may run ahead of the quote: its prefix is matched after.
-    if (req.rtmr3Pin !== undefined && req.rtmr3Pin.journal === undefined) {
-      params.rtmr3_binding = req.rtmr3Pin.params
-    }
-  }
-  return JSON.stringify({
-    [req.platform]: params,
-  })
-}
-
-/**
- * Verify the evidence in WASM with every pin in `req` pushed into the
- * verifier, then check the verdict holds each of them: a field the verifier
- * left unchecked fails closed, so a build that ignored a param can never
- * read as a pin that held.
- */
-async function verifyHardware(
-  verifiers: Verifiers,
-  req: HardwareRequest,
-): Promise<WasmVerifyResult> {
-  const evidence = req.platform === "snp" ? toWasmEvidence(req.evidence) : req.evidence
-  const envelope = JSON.stringify({
-    platform: req.platform,
-    evidence,
-  })
-  const policies = policiesFor(req)
-  let result: WasmVerifyResult
-  try {
-    const needed = JSON.parse(await verifiers.collateralNeeded(envelope)) as string[]
-    const held = heldCollateral(needed, req)
-    result = JSON.parse(
-      await verifiers.verify(envelope, policies, JSON.stringify(held)),
-    ) as WasmVerifyResult
-  } catch (e) {
-    if (e instanceof C8sVerifyError) {
-      throw e
-    }
-    verifierFailure(e, req)
-  }
-  if (result.platform !== req.platform) {
-    fail("verification_failed", `unexpected platform ${result.platform}, want ${req.platform}`)
-  }
-  const unchecked = requested(req).filter((field) => checkOf(result, field) !== true)
-  if (result.passed !== true || unchecked.length > 0) {
-    rejectWith(unchecked.length > 0 ? unchecked : ["passed"], result, req)
-  }
-  const outdated = outdatedCollateral(result)
-  if (outdated.length > 0) {
-    rejectWith(outdated, result, req)
-  }
-  if (req.generation !== undefined) {
-    // VCEK and VLEK chains of one generation share its ARK.
-    const crl = `amd-crl ${req.generation.toLowerCase()}`
-    if (!result.collateral?.some((c) => c.name === crl || c.name === `${crl} vlek`)) {
-      fail(
-        "verification_failed",
-        `the verifier did not check the VEK against AMD's ${req.generation} chain, the declared or pinned generation`,
-        {
-          details: {
-            generation: req.generation,
-            collateral: result.collateral?.map((c) => c.name),
-          },
-        },
-      )
-    }
-  }
-  return result
-}
-
-/**
- * The collateral the verdict used outside its validity window. attestation-rs
- * passes a piece up to 7 days past its nextUpdate; this library does not. A
- * verdict that lists no collateral fails too: every route needs some.
- */
-function outdatedCollateral(result: WasmVerifyResult): string[] {
-  const used: unknown = result.collateral
-  if (!Array.isArray(used) || used.length === 0) {
-    return ["collateral none listed"]
-  }
-  return (used as Partial<WasmCollateralUsed>[])
-    .filter((c) => c?.current !== true)
-    .map((c) => `collateral ${String(c?.name)} not current`)
-}
-
-/** The verified report's version: the SNP report's, 0 on TDX. */
-function reportVersionOf(platform: string, evidence: Evidence): number {
-  return isSnpPlatform(platform) ? snpReportVersion(evidence) : 0
-}
-
-/** The verdict fields that must be `true` for `req`. */
-function requested(req: HardwareRequest): string[] {
-  const snp = isSnpPlatform(req.platform)
-  const fields = ["crl_ok"]
-  if (req.reportData !== undefined) {
-    fields.push("report_data_match")
-  }
-  if (req.initData !== undefined) {
-    fields.push(snp ? "host_data_match" : "init_data_match")
-  }
-  if (req.measurements.length > 0) {
-    fields.push(snp ? "launch_digest_match" : "mrtd_match")
-  }
-  if (req.minTcb !== undefined) {
-    fields.push("min_tcb_met")
-  }
-  if (req.hostDataPin !== undefined) {
-    fields.push("host_data_binding_match")
-  }
-  if (req.rtmr3Pin !== undefined && req.rtmr3Pin.journal === undefined) {
-    fields.push("rtmr3_binding_match")
-  }
-  if (!snp) {
-    fields.push("tcb_status_accepted")
-    for (const i of [1, 2, 3] as const) {
-      if (req.rtmrs[i] !== undefined) {
-        fields.push(`rtmr_match[${i}]`)
-      }
-    }
-  }
-  return fields
-}
-
-function checkOf(result: WasmVerifyResult, field: string): unknown {
-  const rtmr = /^rtmr_match\[(\d)\]$/.exec(field)
-  if (rtmr) {
-    return result.rtmr_match?.[Number(rtmr[1])]
-  }
-  return (result as unknown as Record<string, unknown>)[field]
-}
-
-/** Map a verifier throw to its typed failure. */
-function verifierFailure(e: unknown, req: HardwareRequest): never {
-  const kind = (e as { kind?: unknown })?.kind
-  if (kind === "policy_rejected") {
-    const { failures, result } = e as { failures?: unknown; result?: unknown }
-    rejectWith(
-      Array.isArray(failures) ? failures.map(String) : [],
-      result as WasmVerifyResult | undefined,
-      req,
-      e,
-    )
-  }
-  if (kind === "collateral_unavailable") {
-    fail("collateral_required", `the verifier lacks collateral: ${errMessage(e)}`, {
-      cause: e,
-    })
-  }
-  if (kind === "bad_request") {
-    fail("invalid_request", `the verifier refused the policy: ${errMessage(e)}`, {
-      cause: e,
-    })
-  }
-  if (kind === "platform_not_allowed") {
-    fail("verification_failed", `the evidence is not ${req.platform}: ${errMessage(e)}`, {
-      cause: e,
-    })
-  }
-  fail("verification_failed", `hardware attestation failed: ${errMessage(e)}`, {
-    cause: e,
-  })
-}
-
-/**
- * Fail with the code of the most significant broken rule. `details.failures`
- * lists every rule the verifier names, `details.result` is its verdict.
- */
-function rejectWith(
-  failures: string[],
-  result: WasmVerifyResult | undefined,
-  req: HardwareRequest,
-  cause?: unknown,
-): never {
-  const has = (...names: string[]) => failures.some((f) => names.includes(f))
-  const base = { failures, ...(result !== undefined ? { result } : {}) }
-  const opts = (details: Record<string, unknown> = {}) => ({
-    details: { ...details, ...base },
-    cause,
-  })
-  const listed = failures.join(", ")
-  if (has("crl_ok") || failures.some((f) => f.startsWith("collateral "))) {
-    fail(
-      "collateral_denied",
-      `a certificate in the endorsement chain is revoked, or the revocation collateral is out of date (${listed})`,
-      opts(),
-    )
-  }
-  if (has("tcb_status_accepted")) {
-    const tcb = result?.tcb_status
-    fail(
-      "tcb_denied",
-      `TDX TCB status is ${tcb?.tcb_status}, not one of the accepted ${req.tcbStatuses?.join(", ")}: genuine silicon, but platform firmware or configuration the policy does not accept`,
-      opts({
-        status: tcb?.tcb_status,
-        fmspc: tcb?.fmspc,
-        accepted: req.tcbStatuses,
-      }),
-    )
-  }
-  if (has("min_tcb_met")) {
-    fail(
-      "tcb_denied",
-      "reported SNP TCB is below the pinned minimum: genuine silicon, but platform firmware older than the policy floor",
-      opts({
-        minTcb: req.minTcb,
-      }),
-    )
-  }
-  if (has("report_data_match")) {
-    fail(
-      "report_data_mismatch",
-      "report_data does not bind the expected session and identity transcript (stale or substituted evidence)",
-      opts({
-        expected: req.reportData && bytesToHex(req.reportData),
-        got: result?.claims.report_data,
-      }),
-    )
-  }
-  if (has("host_data_binding_match")) {
-    fail(
-      "init_data_denied",
-      "HOSTDATA is not the hostDataBinding pin's: the guest was launched with another anchor",
-      opts({
-        got: result?.claims.init_data,
-      }),
-    )
-  }
-  if (has("init_data_match", "host_data_match")) {
-    fail(
-      "init_data_denied",
-      "the evidence commits an init-data digest other than initDataHash",
-      opts({
-        expected: req.initData && bytesToHex(req.initData),
-      }),
-    )
-  }
-  if (has("launch_digest_match", "mrtd_match")) {
-    const measurement = String(result?.claims.launch_digest).toLowerCase()
-    fail(
-      "measurement_denied",
-      `launch digest ${measurement} is not in the allowlist`,
-      opts({
-        measurement,
-        allowed: req.measurements.map((m) => m.toLowerCase()),
-      }),
-    )
-  }
-  for (const i of [1, 2] as const) {
-    if (has(`rtmr_match[${i}]`)) {
-      fail(
-        "rtmr_denied",
-        `RTMR[${i}] (guest ${i === 1 ? "kernel" : "rootfs"}) is not the pinned value: the TD is not running the pinned guest image, even though its launch digest may match`,
-        opts({
-          register: `rtmr_${i}`,
-          expected: req.rtmrs[i],
-        }),
-      )
-    }
-  }
-  if (has("rtmr_match[3]", "rtmr3_binding_match")) {
-    fail(
-      "rtmr3_denied",
-      "RTMR[3] does not match the pinned value: this is a genuine TEE, but not the deployment the pin was taken from",
-      opts({
-        register: "rtmr_3",
-        ...(req.rtmrs[3] !== undefined
-          ? {
-              expected: req.rtmrs[3],
-            }
-          : {}),
-        got: result && rtmrFromClaims(result, 3),
-      }),
-    )
-  }
-  fail("verification_failed", `the verifier rejected the evidence: ${listed}`, opts())
-}
-
-/** The TDX verifier reports the registers under claims.platform_data. */
-function rtmrFromClaims(result: WasmVerifyResult, idx: number): unknown {
-  const pd = result.claims.platform_data as Record<string, unknown> | undefined
-  return pd?.[`rtmr_${idx}`]
+/** The TDX verifier reports the registers under claims.platformData. */
+function rtmrFromClaims(result: HardwareResult, idx: number): unknown {
+  return result.claims.platformData?.[`rtmr_${idx}`]
 }
 
 /**
  * The `rtmrsPinned` entry an `rtmr3Binding` pin proves: the verified RTMR[3].
  * A claim that is absent or malformed fails closed.
  */
-function boundRtmr3(result: WasmVerifyResult): string {
+function boundRtmr3(result: HardwareResult): string {
   const got = rtmrFromClaims(result, 3)
   if (typeof got !== "string" || !CANONICAL_REGISTER_HEX.test(got)) {
     fail("rtmr3_denied", "the verifier held the RTMR[3] binding but reported no RTMR[3]", {
@@ -1042,7 +626,7 @@ function boundRtmr3(result: WasmVerifyResult): string {
  * the result. Exported for direct testing of the fail-closed paths; callers
  * go through {@link verifyAttestation} / {@link verifyEvidence}.
  */
-export function enforceTdxImagePins(result: WasmVerifyResult, image: TdxImage): string[] {
+export function enforceTdxImagePins(result: HardwareResult, image: TdxImage): string[] {
   return [
     enforceRegisterPin(result, 1, "guest kernel", image.rtmr1, "rtmr_denied"),
     enforceRegisterPin(result, 2, "guest rootfs", image.rtmr2, "rtmr_denied"),
@@ -1056,7 +640,7 @@ export function enforceTdxImagePins(result: WasmVerifyResult, image: TdxImage): 
  * pin that held. Returns the `rtmrsPinned` entry ("<idx>:<hex>").
  */
 function enforceRegisterPin(
-  result: WasmVerifyResult,
+  result: HardwareResult,
   idx: number,
   meaning: string,
   want: string,
@@ -1105,7 +689,7 @@ function enforceRegisterPin(
  * {@link verifyAttestation} / {@link verifyEvidence}.
  */
 export function enforceRtmr3Pin(
-  result: WasmVerifyResult,
+  result: HardwareResult,
   pin: Uint8Array,
   measured: string[],
 ): string[] {
@@ -1140,26 +724,7 @@ export function enforceRtmr3Pin(
 }
 
 /** The workloads RTMR[3] proves under an `rtmr3Binding` pin, if one is set. */
-async function bindingExtends(
-  result: WasmVerifyResult,
-  pin: ResolvedBinding | undefined,
-): Promise<string[] | undefined> {
-  if (pin === undefined) {
-    return undefined
-  }
-  if (pin.journal === undefined) {
-    return pin.params.extends ?? []
-  }
-  const n = await matchJournal(JSON.stringify(result), pin, {
-    register: "rtmr_3",
-    got: rtmrFromClaims(result, 3),
-    failures: ["rtmr3_binding_match"],
-    result,
-  })
-  return pin.journal.slice(0, n)
-}
-
-export function hardwareBindingExtends(
+function bindingExtends(
   result: HardwareResult,
   pin: BindingRequirement | undefined,
 ): string[] | undefined {
@@ -1174,7 +739,7 @@ export function hardwareBindingExtends(
     fail("rtmr3_denied", "the verifier proved no prefix of the RTMR[3] binding's journal", {
       details: {
         register: "rtmr_3",
-        got: result.claims.platformData?.rtmr_3,
+        got: rtmrFromClaims(result, 3),
         failures: ["rtmr3_binding_match"],
       },
     })
@@ -1183,28 +748,28 @@ export function hardwareBindingExtends(
 }
 
 /** Whether the verified challenge dates the hardware report, not only an Azure vTPM quote. */
-export function bindsHardwareReport(result: HardwareResult): boolean {
+function bindsHardwareReport(result: HardwareResult): boolean {
   return result.challengeBinding === "report_data"
 }
 
 /** `true` when the verifier compared report_data to the freshness anchor, else `null`. */
-export function reportDataChecked(result: HardwareResult): true | null {
+function reportDataChecked(result: HardwareResult): true | null {
   const checks: readonly string[] = result.checks
   return checks.includes("report_data_match") ? true : null
 }
 
 /** The Intel firmware assessment of a TDX result. */
-export function firmwareOf(result: HardwareResult): FirmwareAssessment | undefined {
+function firmwareOf(result: HardwareResult): FirmwareAssessment | undefined {
   return "firmware" in result ? result.firmware : undefined
 }
 
 /** The verified report's version: the SNP report's, 0 on TDX. */
-export function hardwareReportversionof(result: HardwareResult): number {
+function reportVersionOf(result: HardwareResult): number {
   return "reportVersion" in result ? result.reportVersion : 0
 }
 
 /** Whether `prefix` is the start of `journal`, entry for entry. */
-export function isJournalPrefix(
+function isJournalPrefix(
   prefix: readonly string[] | undefined,
   journal: readonly string[],
 ): prefix is readonly string[] {
@@ -1326,8 +891,8 @@ export interface ResolvedPins {
   registers: RegisterPins
   pinDigests?: string[]
   initDataHash?: Uint8Array
-  rtmr3Binding?: ResolvedBinding
-  hostDataBinding?: ResolvedBinding
+  rtmr3Binding?: BindingRequirement
+  hostDataBinding?: LaunchPin
 }
 
 type BindingPinOptions = Pick<VerifyPolicy, "rtmr3Binding" | "hostDataBinding" | "tdxImage">
@@ -1360,7 +925,8 @@ function bindingPins(
           "running an image the host chose can extend RTMR[3] with any anchor and digests",
       )
     }
-    out.rtmr3Binding = resolveBinding("rtmr3Binding", o.rtmr3Binding, 48)
+    out.rtmr3Binding = resolveBinding("rtmr3Binding", o.rtmr3Binding)
+    refuseVacuousAnchorDigest("rtmr3Binding", out.rtmr3Binding, 48)
   }
   if (o.hostDataBinding !== undefined) {
     if (platform !== "snp") {
@@ -1372,16 +938,31 @@ function bindingPins(
     if (initDataHash !== undefined) {
       fail("invalid_request", "hostDataBinding excludes initDataHash: both pin HOSTDATA")
     }
-    const pin = resolveBinding("hostDataBinding", o.hostDataBinding, 32)
-    if (pin.journal !== undefined || pin.params.extends !== undefined) {
+    const pin: Rtmr3Binding = o.hostDataBinding
+    if (pin?.journal !== undefined || pin?.extends !== undefined) {
       fail(
         "invalid_request",
         "hostDataBinding takes no extends or journal: HOSTDATA is fixed at launch",
       )
     }
-    out.hostDataBinding = pin
+    out.hostDataBinding = resolveLaunchPin("hostDataBinding", pin, 32)
+    refuseVacuousAnchorDigest("hostDataBinding", out.hostDataBinding, 32)
   }
   return out
+}
+
+/** Refuse an anchor digest that binds no launch file: all zero, or an empty file's digest. */
+function refuseVacuousAnchorDigest(name: string, pin: LaunchPin, digestBytes: 32 | 48): void {
+  if (pin.anchorDigest === undefined) {
+    return
+  }
+  const emptyFile = bytesToHex((digestBytes === 32 ? sha256 : sha384)(new Uint8Array(0)))
+  if (/^0+$/.test(pin.anchorDigest) || pin.anchorDigest === emptyFile) {
+    fail(
+      "invalid_request",
+      `${name}.anchorDigest is all zero or the digest of an empty file: it binds no launch file`,
+    )
+  }
 }
 
 type RegisterPinOptions = Pick<
@@ -1807,7 +1388,7 @@ function exactRegisterPins(
 }
 
 function verifiedRegisterPins(
-  result: WasmVerifyResult,
+  result: HardwareResult,
   policy: Pick<VerifyPolicy, "tdxImage">,
   registers: RegisterPins,
   rtmr3Extends: readonly string[] | undefined,
@@ -1827,7 +1408,7 @@ function verifiedRegisterPins(
 }
 
 /** RTMR[1]/RTMR[2] pins set by hand, as `rtmrsPinned` entries. */
-function enforceManualRegisterPins(result: WasmVerifyResult, pins: RegisterPins): string[] {
+function enforceManualRegisterPins(result: HardwareResult, pins: RegisterPins): string[] {
   const out: string[] = []
   if (pins.rtmr1 !== undefined) {
     out.push(enforceRegisterPin(result, 1, "guest kernel", pins.rtmr1, "rtmr_denied"))
@@ -1864,8 +1445,8 @@ function enforceSandboxId(leaf: Certificate, want: string | undefined): string |
   return got
 }
 
-function verifyMeasurement(result: WasmVerifyResult, allowlist: string[]): string {
-  const measurement = String(result.claims.launch_digest).toLowerCase()
+function verifyMeasurement(result: HardwareResult, allowlist: string[]): string {
+  const measurement = String(result.claims.launchDigest).toLowerCase()
   const allowed = allowlist.map((entry) => entry.toLowerCase())
   if (!allowed.includes(measurement)) {
     fail("measurement_denied", `launch digest ${measurement} is not in the allowlist`, {
@@ -1876,7 +1457,7 @@ function verifyMeasurement(result: WasmVerifyResult, allowlist: string[]): strin
 }
 
 function verifyFreshness(
-  result: WasmVerifyResult,
+  result: HardwareResult,
   reportDataMatch: boolean | null,
   expected: Uint8Array,
   requireFreshness: boolean,
@@ -1892,7 +1473,7 @@ function verifyFreshness(
       {
         details: {
           expected: bytesToHex(expected),
-          got: result.claims.report_data,
+          got: result.claims.reportData,
         },
       },
     )
@@ -1909,8 +1490,8 @@ function verifyFreshness(
  * verifier, which would otherwise reject on a mismatch, yet a bound session
  * should still read as bound.
  */
-function reportDataBinds(result: WasmVerifyResult, expected: Uint8Array): boolean {
-  const got = result.claims.report_data
+function reportDataBinds(result: HardwareResult, expected: Uint8Array): boolean {
+  const got = result.claims.reportData
   if (typeof got !== "string" || !/^[0-9a-f]{128}$/.test(got) || expected.length > 64) {
     return false
   }
@@ -2006,12 +1587,12 @@ export function verifyAttestation(
   policy: VerifyPolicy,
   expectedXwingEk?: Uint8Array,
 ): Promise<AttestationResult> {
-  return verifyAttestationWith(WASM, bundle, nonce, policy, expectedXwingEk)
+  return verifyAttestationWith(verifyHardware, bundle, nonce, policy, expectedXwingEk)
 }
 
-/** {@link verifyAttestation} over the given hardware verifiers. */
+/** {@link verifyAttestation} with the given hardware verifier. */
 export async function verifyAttestationWith(
-  verifiers: Verifiers,
+  verify: VerifyHardware,
   bundle: AttestationBundle,
   nonce: Uint8Array,
   policy: VerifyPolicy,
@@ -2019,7 +1600,7 @@ export async function verifyAttestationWith(
 ): Promise<AttestationResult> {
   let keyExchange!: KeyExchangeEcho
   const { transcript, verdict } = await verifyBundle(
-    verifiers,
+    verify,
     bundle,
     nonce,
     policy,
@@ -2080,12 +1661,12 @@ export function verifyAttestLB(
   policy: VerifyPolicy,
   opts?: AttestLBOptions,
 ): Promise<LBAttestationResult> {
-  return verifyAttestLBWith(WASM, bundle, nonce, policy, opts)
+  return verifyAttestLBWith(verifyHardware, bundle, nonce, policy, opts)
 }
 
-/** {@link verifyAttestLB} over the given hardware verifiers. */
+/** {@link verifyAttestLB} with the given hardware verifier. */
 export async function verifyAttestLBWith(
-  verifiers: Verifiers,
+  verify: VerifyHardware,
   bundle: AttestationBundle,
   nonce: Uint8Array,
   policy: VerifyPolicy,
@@ -2093,7 +1674,7 @@ export async function verifyAttestLBWith(
 ): Promise<LBAttestationResult> {
   let servingLeafSha256!: Uint8Array
   const { verdict } = await verifyBundle(
-    verifiers,
+    verify,
     bundle,
     nonce,
     policy,
@@ -2174,7 +1755,7 @@ type BundleVerdict = Omit<AttestationResult, "keyAgreementContext" | "keyExchang
  * generation and evidence are read before the first await.
  */
 async function verifyBundle(
-  verifiers: Verifiers,
+  verify: VerifyHardware,
   bundle: AttestationBundle,
   nonce: Uint8Array,
   policy: VerifyPolicy,
@@ -2224,31 +1805,31 @@ async function verifyBundle(
       `attestation bundle declares no SNP generation: ${JSON.stringify(declared)}`,
     )
   }
-  const result = await verifyHardware(verifiers, {
+  const result = await verifyHardwareWith(verify, {
     ...collateral,
     platform: wantPlatform,
     generation: declared,
     evidence,
     reportData: requireFreshness ? identity.transcript : undefined,
     initData: pins.initDataHash,
-    measurements: accepted,
+    measurements: accepted.map((m) => m.toLowerCase()),
     rtmrs: exactRegisterPins(policy, registers, measured),
     rtmr3Pin: pins.rtmr3Binding,
     hostDataPin: pins.hostDataBinding,
   })
-  const rtmr3Extends = await bindingExtends(result, pins.rtmr3Binding)
+  const rtmr3Extends = bindingExtends(result, pins.rtmr3Binding)
   const measuredPolicies =
     rtmr3 === undefined ? [] : enforceRtmr3Pin(result, decodeRtmr3(rtmr3), measured)
   const tdxTcb =
     collateral.tcbStatuses === undefined
       ? undefined
-      : enforceTdxTcb(result.tcb_status, collateral.tcbStatuses)
+      : enforceTdxTcb(firmwareOf(result), collateral.tcbStatuses)
   const measurement = verifyMeasurement(result, accepted)
   const rtmrsPinned = verifiedRegisterPins(result, policy, registers, rtmr3Extends)
   const reportDataMatch =
     !requireFreshness && wantPlatform === "snp"
       ? reportDataBinds(result, identity.transcript)
-      : result.report_data_match
+      : reportDataChecked(result)
   verifyFreshness(result, reportDataMatch, identity.transcript, requireFreshness, warnings)
   await verifyMeshIdentityProof(
     identity.proof,
@@ -2263,8 +1844,9 @@ async function verifyBundle(
   const workload = await verifyWorkloadPolicy(identity.chain.leaf, policy)
   const sandboxId = enforceSandboxId(identity.chain.leaf, policy.sandboxId)
   // Only a live check binds the quote to this nonce: a saved bundle may
-  // predate a policy the operator pushed since.
-  const fresh = requireFreshness && live
+  // predate a policy the operator pushed since. RTMR[3] is in the hardware
+  // report, which an Azure vTPM nonce does not date.
+  const fresh = requireFreshness && live && bindsHardwareReport(result)
   const notProven =
     rtmr3 === undefined
       ? []
@@ -2310,7 +1892,7 @@ async function verifyBundle(
     ok: true,
     platform: result.platform,
     measurement,
-    reportVersion: reportVersionOf(wantPlatform, evidence),
+    reportVersion: reportVersionOf(result),
     reportDataMatch,
     identityBound: reportDataMatch === true,
     ...(tdxTcb !== undefined ? { tdxTcb } : {}),
@@ -2318,7 +1900,7 @@ async function verifyBundle(
     routeDigest: identity.routeDigest,
     routePolicy: routeDigests === undefined ? "unverified" : "pinned",
     cert: certInfo(identity.chain),
-    claims: result.claims,
+    claims: hardwareClaims(result),
     workload,
     trustClass: identity.caPinned ? "specific-cluster" : "deployment-class",
     ...(rtmrsPinned.length > 0 ? { rtmrsPinned } : {}),
@@ -2379,15 +1961,21 @@ export interface VerifyEvidenceOptions {
    */
   generation?: string
   /**
-   * accepted launch digests (hex sha-384); empty = warn only. Mutually
-   * exclusive with `tdxImage`.
+   * accepted launch digests (hex sha-384); empty = warn only, except on
+   * "az-snp"/"az-tdx", where `expectedReportData` and `initDataHash` require
+   * the paravisor's, here or in `tdxImage`. Without it a mismatch still fails
+   * as such (`report_data_mismatch`, `init_data_denied`), and a match fails
+   * with `measurement_incomplete`. Mutually exclusive with `tdxImage`.
    */
   measurements?: string[]
   /**
    * raw bytes the freshness anchor must equal (e.g. SHA-384(pubkey ‖ nonce));
-   * when provided, a mismatch fails closed. For "snp" and "tdx" this is the
-   * hardware quote's report_data; for "az-snp"/"az-tdx" it is the vTPM
-   * quote's extraData.
+   * when provided, a mismatch fails closed. A match proves freshness only
+   * when these bytes commit a fresh, unpredictable challenge for this check.
+   * For "snp" and "tdx" this is the hardware quote's report_data; for
+   * "az-snp"/"az-tdx" it is the vTPM quote's extraData, which proves only the
+   * vTPM quote fresh: not the hardware report, nor that both come from the
+   * same boot.
    */
   expectedReportData?: Uint8Array
   /**
@@ -2429,10 +2017,12 @@ export interface VerifyEvidenceOptions {
   /** Expected init-data digest; see {@link VerifyPolicy.initDataHash}. */
   initDataHash?: string
   /**
-   * Set when `expectedReportData` commits a nonce generated for this check,
-   * so the quote is no older than the check. A pinned policy history from
-   * evidence without it, such as a discovery document or a saved quote, may
-   * predate a policy pushed since, and leaves the verdict partial. Requires
+   * Set when `expectedReportData` commits a fresh, unpredictable nonce
+   * generated for this check, so the quote is no older than the check. A
+   * pinned policy history from evidence without it, such as a discovery
+   * document or a saved quote, may predate a policy pushed since, and leaves
+   * the verdict partial. On "az-tdx" the nonce dates only the vTPM quote, not
+   * the TD quote carrying RTMR[3], so the verdict stays partial. Requires
    * `expectedReportData`.
    */
   nonceBound?: boolean
@@ -2469,7 +2059,7 @@ export interface EvidenceResult {
   reportDataMatch: boolean | null
   /** The TDX TCB status this verdict evaluated and accepted; present on TDX platforms. */
   tdxTcb?: TdxTcbResult
-  claims: WasmClaims
+  claims: HardwareClaims
   /**
    * TDX register pins enforced by this verdict, as "<index>:<hex>". Absent
    * when no register pin was enforced. For RTMR[3], the value can be a
@@ -2501,12 +2091,12 @@ export interface EvidenceResult {
 }
 
 /**
- * Verify a bare SEV-SNP evidence object: the AMD hardware signature + VCEK chain
- * (in WASM, bundled roots), the launch-measurement allowlist, the platform, and
+ * Verify a hardware evidence object: the vendor signature and endorsement chain
+ * (against pinned roots), the launch-measurement allowlist, the platform, and
  * — when the caller supplies one — a `report_data` binding.
  *
- * Unlike {@link verifyAttestation}, this takes the raw `attestation-rs`
- * `SnpEvidence` directly and needs no `attest-pq` bundle, client nonce,
+ * Unlike {@link verifyAttestation}, this takes the evidence object
+ * directly and needs no `attest-pq` bundle, client nonce,
  * session key, or TA-issued certificate. Use it when you fetch evidence over your own
  * transport and compute the `report_data` binding yourself (e.g. a discovery
  * document binding `SHA-384(cert_spki ‖ challenge)`). Cluster identity
@@ -2517,12 +2107,12 @@ export function verifyEvidence(
   evidence: Evidence,
   opts: VerifyEvidenceOptions,
 ): Promise<EvidenceResult> {
-  return verifyEvidenceWith(WASM, evidence, opts)
+  return verifyEvidenceWith(verifyHardware, evidence, opts)
 }
 
-/** {@link verifyEvidence} over the given hardware verifiers. */
+/** {@link verifyEvidence} with the given hardware verifier. */
 export async function verifyEvidenceWith(
-  verifiers: Verifiers,
+  verify: VerifyHardware,
   evidence: Evidence,
   opts: VerifyEvidenceOptions,
 ): Promise<EvidenceResult> {
@@ -2545,10 +2135,12 @@ export async function verifyEvidenceWith(
   )
   const initDataHash = parseInitDataHash(opts.initDataHash)
   const bindings = bindingPins(wantPlatform, opts, registers, initDataHash)
-  if (opts.nonceBound !== undefined && typeof opts.nonceBound !== "boolean") {
+  const expected = opts.expectedReportData
+  const nonceBound = opts.nonceBound
+  if (nonceBound !== undefined && typeof nonceBound !== "boolean") {
     fail("invalid_request", "nonceBound must be a boolean when set")
   }
-  if (opts.nonceBound === true && opts.expectedReportData === undefined) {
+  if (nonceBound === true && expected === undefined) {
     fail("invalid_request", "nonceBound requires expectedReportData: no binding, no nonce")
   }
   const measured = wantRtmr3 === undefined ? [] : validateMeasuredPolicies(opts.measuredPolicies)
@@ -2558,9 +2150,8 @@ export async function verifyEvidenceWith(
   }
   const allow = acceptedMeasurements(opts.measurements, opts.tdxImage).map((m) => m.toLowerCase())
   const collateral = validateCollateralPolicy(wantPlatform, opts)
-  const expected = opts.expectedReportData
 
-  const result = await verifyHardware(verifiers, {
+  const result = await verifyHardwareWith(verify, {
     ...collateral,
     platform: wantPlatform,
     generation,
@@ -2572,16 +2163,16 @@ export async function verifyEvidenceWith(
     rtmr3Pin: bindings.rtmr3Binding,
     hostDataPin: bindings.hostDataBinding,
   })
-  const rtmr3Extends = await bindingExtends(result, bindings.rtmr3Binding)
+  const rtmr3Extends = bindingExtends(result, bindings.rtmr3Binding)
   const tdxTcb =
     collateral.tcbStatuses === undefined
       ? undefined
-      : enforceTdxTcb(result.tcb_status, collateral.tcbStatuses)
+      : enforceTdxTcb(firmwareOf(result), collateral.tcbStatuses)
   const measuredPolicies =
     wantRtmr3 === undefined ? [] : enforceRtmr3Pin(result, wantRtmr3, measured)
 
   // Measurement allowlist (case-insensitive hex), or the image tuple's MRTD.
-  const measurement = String(result.claims.launch_digest).toLowerCase()
+  const measurement = String(result.claims.launchDigest).toLowerCase()
   if (allow.length === 0) {
     warnings.push("no measurement allowlist provided — launch digest was not checked")
   } else if (!allow.includes(measurement)) {
@@ -2604,14 +2195,14 @@ export async function verifyEvidenceWith(
 
   // report_data binding — only enforced when the caller supplies an expected value.
   if (expected !== undefined) {
-    if (result.report_data_match !== true) {
+    if (reportDataChecked(result) !== true) {
       fail(
         "report_data_mismatch",
         "report_data does not match the expected binding (stale or substituted evidence)",
         {
           details: {
             expected: bytesToHex(expected),
-            got: result.claims.report_data,
+            got: result.claims.reportData,
           },
         },
       )
@@ -2630,7 +2221,7 @@ export async function verifyEvidenceWith(
           {
             kind: "none",
           },
-          opts.nonceBound === true,
+          nonceBound === true && bindsHardwareReport(result),
           warnings,
         )
 
@@ -2638,10 +2229,10 @@ export async function verifyEvidenceWith(
     ok: true,
     platform: result.platform,
     measurement,
-    reportVersion: reportVersionOf(wantPlatform, evidence),
-    reportDataMatch: result.report_data_match,
+    reportVersion: reportVersionOf(result),
+    reportDataMatch: reportDataChecked(result),
     ...(tdxTcb !== undefined ? { tdxTcb } : {}),
-    claims: result.claims,
+    claims: hardwareClaims(result),
     ...(rtmrsPinned.length > 0 ? { rtmrsPinned } : {}),
     ...(rtmr3Extends !== undefined ? { rtmr3Extends } : {}),
     ...(measuredPolicies.length > 0 ? { measuredPolicies } : {}),

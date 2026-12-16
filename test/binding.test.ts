@@ -11,11 +11,12 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 import {
-  verifyEvidence,
-  verifyEvidenceWith,
-  type Verifiers,
-  type VerifyEvidenceOptions,
-} from "../src/verify.js"
+  verifyHardware,
+  type HardwareRequest,
+  type HardwareResult,
+} from "@confidential.ai/attestation-js"
+import { verifyEvidence, verifyEvidenceWith, type VerifyEvidenceOptions } from "../src/verify.js"
+import type { VerifyHardware } from "../src/hardware.js"
 import { C8sVerifyError } from "../src/errors.js"
 import {
   canonicalDigest,
@@ -28,7 +29,6 @@ import {
 import { operatorSeed } from "../src/pins.js"
 import { extendRegister } from "../src/rtmr3.js"
 import { bytesToHex, hexToBytes } from "../src/base64.js"
-import { collateralNeeded, verifyEnvelope } from "../src/wasm-loader.js"
 import type { Evidence } from "../src/evidence-types.js"
 import {
   DEC_2026,
@@ -84,8 +84,7 @@ test("the hardware vector verifies offline at its capture time", async () => {
   assert.equal(r.reportDataMatch, true)
   assert.equal(r.tdxTcb?.status, "UpToDate")
   assert.equal(r.tdxTcb?.fmspc, "70a06d070000")
-  const pd = r.claims.platform_data as Record<string, string>
-  assert.equal(pd.rtmr_3, manifest.expected_rtmr3_hex)
+  assert.equal(r.claims.platform_data.rtmr_3, manifest.expected_rtmr3_hex)
 })
 
 test("the hardware vector's collateral expires: the clock pin is what keeps it current", async (t) => {
@@ -203,7 +202,6 @@ test("an RTMR[3] binding pin the quote does not hold fails with rtmr3_denied", a
       (e: unknown) =>
         code("rtmr3_denied", c.failure)(e) &&
         (e as C8sVerifyError).details.got === manifest.expected_rtmr3_hex &&
-        (e as C8sVerifyError).details.result !== undefined &&
         !("expected" in (e as C8sVerifyError).details),
       c.name,
     )
@@ -356,9 +354,19 @@ test("binding pins the verifier could not enforce are refused upfront", async ()
       },
     },
   ]
+  let calls = 0
+  const counting = (() => {
+    calls++
+    return Promise.reject(new Error("reached the verifier"))
+  }) as VerifyHardware
   for (const c of cases) {
-    await assert.rejects(verifyEvidence(EVIDENCE, c.opts), code("invalid_request"), c.name)
+    await assert.rejects(
+      verifyEvidenceWith(counting, EVIDENCE, c.opts),
+      code("invalid_request"),
+      c.name,
+    )
   }
+  assert.equal(calls, 0, "a refused pin never reaches the verifier")
   await assert.rejects(
     verifyEvidence(EVIDENCE, {
       ...BASE,
@@ -416,28 +424,16 @@ test("a HOSTDATA binding pin the verifier reports held verifies", async (t) => {
     (e: unknown) => code("invalid_request")(e) && (e as Error).message.includes("all zero"),
   )
   const sent: unknown[] = []
-  const holding: Verifiers = {
-    collateralNeeded,
-    async verify(envelope, policiesJson, collateral) {
-      const { snp } = JSON.parse(policiesJson) as { snp: Record<string, unknown> }
-      const { host_data_binding, ...params } = snp
-      sent.push(host_data_binding)
-      const out = JSON.parse(
-        await verifyEnvelope(
-          envelope,
-          JSON.stringify({
-            snp: params,
-          }),
-          collateral,
-        ),
-      ) as Record<string, unknown>
-      return JSON.stringify({
-        ...out,
-        host_data_binding_match: true,
-      })
-    },
+  const holding = async (request: HardwareRequest): Promise<HardwareResult> => {
+    const { hostDataBinding, ...requirements } = request.requirements as Record<string, unknown>
+    sent.push(hostDataBinding)
+    const out = await verifyHardware({ ...request, requirements })
+    return {
+      ...out,
+      checks: [...out.checks, "host_data_binding_match"],
+    } as HardwareResult
   }
-  const r = await verifyEvidenceWith(holding, genoa.evidence, {
+  const r = await verifyEvidenceWith(holding as VerifyHardware, genoa.evidence, {
     ...opts,
     hostDataBinding: {
       anchor: ANCHOR,
@@ -446,7 +442,7 @@ test("a HOSTDATA binding pin the verifier reports held verifies", async (t) => {
   assert.equal(r.ok, true)
   assert.deepEqual(sent, [
     {
-      anchor: Buffer.from(ANCHOR).toString("base64"),
+      anchor: ANCHOR,
     },
   ])
 })

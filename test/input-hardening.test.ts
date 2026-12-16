@@ -19,9 +19,9 @@ import {
 import { C8sVerifyError, type C8sErrorCode } from "../src/errors.js"
 import { base64UrlToBytes, bytesToBase64Url, bytesToHex } from "../src/base64.js"
 import { generateNonce } from "../src/nonce.js"
-import type { Evidence } from "../src/hcl.js"
+import type { Evidence } from "../src/evidence-types.js"
 import type { XWingKeyPair } from "../src/keyagreement.js"
-import { collateralNeeded, verifyEnvelope } from "../src/wasm-loader.js"
+import { verifyHardware, type HardwareRequest } from "@confidential.ai/attestation-js"
 import { DEMO_MEASUREMENTS } from "../demo/config.js"
 import { buildBundle, buildLBBundle, loadFixtures, TEST_ROUTE_DIGEST } from "./helpers.js"
 import { fixtureCollateral, OCT_2026, pinClock, snpCrl } from "./collateral.js"
@@ -331,13 +331,10 @@ test("the client enforces the minTcb it validated at construction", async () => 
 
 test("an optional fmc reaches the verifier only when set", async () => {
   const sent: unknown[] = []
-  const capture = {
-    collateralNeeded,
-    verify: (envelope: string, policies: string, held: string) => {
-      sent.push(JSON.parse(policies)["az-snp"].min_tcb)
-      return verifyEnvelope(envelope, policies, held)
-    },
-  }
+  const capture = ((request: HardwareRequest) => {
+    sent.push((request.requirements as { minTcb?: unknown }).minTcb)
+    return verifyHardware(request)
+  }) as typeof verifyHardware
   const ok = await verifyEvidenceWith(capture, await cocoEvidence(), {
     ...COCO,
     minTcb: {

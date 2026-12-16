@@ -2,7 +2,7 @@
 // Kept out of `node --test` so the unit suite has no browser dependency.
 // Launches the mock LB, drives the real demo page in Chromium, and asserts the
 // verification steps reach their expected states — proving the library runs in a
-// browser (WebCrypto X25519 + ML-KEM-768 WASM + attestation-rs WASM).
+// browser (WebCrypto X25519 + ML-KEM-768 WASM + the TypeScript hardware verifier).
 
 import { spawn, type ChildProcess } from "node:child_process"
 import { fileURLToPath } from "node:url"
@@ -50,7 +50,7 @@ const stepState = (page: Page, id: number): Promise<string> =>
 const STEP: Record<string, number> = {
   nonce: 1,
   fetch: 2,
-  wasm: 3,
+  hardware: 3,
   measure: 4,
   binding: 5,
   cert: 6,
@@ -104,6 +104,8 @@ try {
       console.error("   [browser]", m.text())
     }
   })
+  const requested: string[] = []
+  page.on("request", (r) => requested.push(r.url()))
   await page.goto(`http://localhost:${PORT}/`, {
     waitUntil: "load",
   })
@@ -115,7 +117,7 @@ try {
   console.log("   states:", JSON.stringify(ok))
   expect(ok.nonce === "ok", "nonce generated")
   expect(ok.fetch === "ok", "attestation fetched")
-  expect(ok.wasm === "ok", "SNP evidence verified in WASM")
+  expect(ok.hardware === "ok", "SNP evidence verified")
   expect(ok.measure === "ok", "measurement in allowlist")
   expect(ok.binding === "warn", "freshness shown as warning (recorded fixture)")
   expect(ok.cert === "ok", "router certificate chains to pinned mesh CA")
@@ -127,8 +129,12 @@ try {
     tamper: true,
   })
   console.log("   states:", JSON.stringify(bad))
-  expect(bad.wasm === "bad", "tampered evidence fails WASM verification (fail-closed)")
+  expect(bad.hardware === "bad", "tampered evidence fails hardware verification (fail-closed)")
   expect(bad.echo !== "ok", "no channel established after failed verification")
+  expect(
+    !requested.some((url) => url.includes("attestation_wasm")),
+    "no attestation WASM asset requested",
+  )
 
   await browser.close()
 } finally {
