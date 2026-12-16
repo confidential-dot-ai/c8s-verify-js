@@ -354,22 +354,42 @@ offline.
 
 ### Lower-level: verifying bare evidence
 
-If you obtain TEE evidence through your own transport (e.g. a discovery document)
-rather than a c8s-verify challenge-response bundle, use `verifyEvidence`
-(`platform`: `"snp"` | `"az-snp"` | `"az-tdx"` | `"tdx"`).
-It runs the same hardware verification + measurement/platform checks, and — when
-you pass `expectedReportData` — the `report_data` binding, but requires no bundle,
-nonce, session key, or TA-issued certificate (do any cluster-identity / mesh-CA chaining
-yourself). The raw WASM entry points are exported too: `collateralNeeded`
+If you obtain TEE evidence through your own transport, choose the verifier for
+**the platform you expect**. Do not take that choice from the evidence.
+
+| Expected platform | Function | Collateral |
+| --- | --- | --- |
+| AMD SEV-SNP | `verifySnpEvidence` | AMD CRL |
+| Intel TDX | `verifyTdxEvidence` | Intel PCS |
+| Azure SEV-SNP with vTPM | `verifyAzureSnpEvidence` | AMD CRL |
+| Azure TDX with vTPM | `verifyAzureTdxEvidence` | Intel PCS |
+
+Pass `(evidence, options)` with a plain object of enumerable data
+properties. These functions reject `platform` and unsupported options.
+Pass `expectedReportData` as a `Uint8Array` (wrap a Web Crypto digest with
+`new Uint8Array(digest)` first). For Azure, the verifier checks the vTPM
+quote and compares `expectedReportData` with its `extraData`. On bare hardware
+it compares `expectedReportData` with the hardware report's `report_data`.
+`verifySnpEvidence` rejects Azure HCL reports.
+
+If your trusted configuration selects the platform at runtime, keep using
+`verifyEvidence` with `platform` set to `"snp"`, `"tdx"`, `"az-snp"` or `"az-tdx"`.
+It defaults to `"snp"`, which can unwrap an Azure SNP report without checking the vTPM.
+
+These functions check hardware evidence, not cluster identity. They warn rather
+than fail if you omit the image pin (`measurements` or `tdxImage`) or
+`expectedReportData`. Check the verdict and warnings before relying on the result.
+
+The raw WASM entry points are exported too: `collateralNeeded`
 lists the vendor URLs an envelope needs, `verifyEnvelope` accepts it under
 attestation-rs `Policies` or throws, and `evaluateEnvelope` returns the
 verdict for reports. They apply attestation-rs's rules as they are, 7-day
 collateral grace included; check `collateral[].current` yourself.
 
 ```js
-import { verifyEvidence } from "c8s-verify";
+import { verifySnpEvidence } from "c8s-verify";
 
-const r = await verifyEvidence(evidence /* { attestation_report, cert_chain:{ vcek } } */, {
+const r = await verifySnpEvidence(evidence, {
   snpCrl,                              // DER AMD KDS CRL for the generation
   measurements: ["<expected hex SHA-384 launch digest>"],
   expectedReportData,                  // optional Uint8Array; e.g. SHA-384(cert_spki ‖ challenge)

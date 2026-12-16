@@ -23,7 +23,7 @@ async function headerCode(file: string): Promise<string> {
 function calls(code: string): string[] {
   const found = [];
   for (const m of code.matchAll(
-    /(?:new C8sClient|createPinnedClient|createPublishedClient|verifyEvidence)\(/g,
+    /(?:new C8sClient|createPinnedClient|createPublishedClient|verifyEvidence|verify(?:Azure)?(?:Snp|Tdx)Evidence)\(/g,
   )) {
     let depth = 0;
     let end = m.index + m[0].length - 1;
@@ -51,7 +51,7 @@ test("every documented client and verifyEvidence call passes its platform's coll
     const found = calls(code);
     assert.ok(found.length > 0, `${file}: no calls found`);
     for (const call of found) {
-      const tdx = /platform: "(az-)?tdx"|taImages/.test(call);
+      const tdx = /platform: "(az-)?tdx"|taImages|^verify(?:Azure)?TdxEvidence/.test(call);
       const key = tdx ? "tdxCollateral" : "snpCrl";
       assert.match(call, new RegExp(`\\b${key}\\b`), `${file}: ${call}`);
     }

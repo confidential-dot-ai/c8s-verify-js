@@ -15,7 +15,8 @@ import { snpReportFromHcl } from "../src/hcl.js";
 import { base64UrlToBytes, concatBytes } from "../src/base64.js";
 import { subtle } from "../src/crypto-env.js";
 import { C8sVerifyError } from "../src/errors.js";
-import type { Evidence, AzSnpEvidence } from "../src/hcl.js";
+import { verifyAzureSnpEvidence, verifySnpEvidence, type AzureSnpEvidence } from "../src/index.js";
+import type { Evidence } from "../src/hcl.js";
 import { OCT_2026, pinClock, snpCrl, wasmVerify } from "./collateral.js";
 
 // Run from source via tsx; fixtures live alongside this file in test/fixtures.
@@ -93,12 +94,73 @@ test("rejects an HCL report whose hardware type is not SNP", () => {
 const COCO_MEASUREMENT =
   "9ac48fcac8a2d88aeeff8d427ad4f2be0e3917c748a18bdf52cc317e7fe20308b459d5ef1a12e0c22944eb386d17c315";
 
-async function cocoEvidence(): Promise<Evidence> {
-  return JSON.parse(await readFile(join(FIX, "az-snp-coco-bound.json"), "utf8"))
-    .evidence as Evidence;
+async function cocoEvidence(): Promise<AzureSnpEvidence> {
+  const { evidence }: { evidence: AzureSnpEvidence } = JSON.parse(
+    await readFile(join(FIX, "az-snp-coco-bound.json"), "utf8"),
+  );
+  return evidence;
 }
 
 const reportData = (s: string) => ({ report_data: Buffer.from(s).toString("base64") });
+
+test("verifyAzureSnpEvidence checks the vTPM challenge and preserves missing-pin warnings", async () => {
+  const evidence = await cocoEvidence();
+  assert.equal(evidence.version, 1);
+  const pinned = { measurements: [COCO_MEASUREMENT], expectedReportData: utf8("challenge") };
+  for (const options of [{}, pinned]) {
+    assert.deepEqual(
+      await verifyAzureSnpEvidence(evidence, { snpCrl: MILAN_CRL, ...options }),
+      await verifyEvidence(evidence, { platform: "az-snp", ...options }),
+    );
+  }
+  await assert.rejects(
+    verifyAzureSnpEvidence(evidence, { snpCrl: MILAN_CRL, expectedReportData: utf8("wrong") }),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "report_data_mismatch",
+  );
+});
+
+test("Azure SNP requires the Azure verifier and excludes bare SNP generation pins", async () => {
+  const evidence = await cocoEvidence();
+  const invalid = (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request";
+  const options = { snpCrl: MILAN_CRL, generation: "milan" };
+  // @ts-expect-error Bare SNP would skip the vTPM quote.
+  await assert.rejects(verifySnpEvidence(evidence, options), invalid);
+  // @ts-expect-error Only bare SNP accepts a generation pin.
+  await assert.rejects(verifyAzureSnpEvidence(evidence, options), invalid);
+});
+
+test("verifyAzureSnpEvidence enforces the TCB floor and init data", async () => {
+  const evidence = await cocoEvidence();
+  const minTcb = { bootloader: 0, tee: 0, snp: 0, microcode: 255 };
+  await assert.rejects(
+    verifyAzureSnpEvidence(evidence, { snpCrl: MILAN_CRL, minTcb }),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "tcb_denied",
+  );
+  await assert.rejects(
+    verifyAzureSnpEvidence(evidence, { snpCrl: MILAN_CRL, initDataHash: "ab".repeat(32) }),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "init_data_denied",
+  );
+});
+
+test("verifyAzureSnpEvidence requires expectedReportData as bytes", async () => {
+  const { evidence }: { evidence: AzureSnpEvidence } = JSON.parse(
+    await readFile(join(FIX, "az-snp-attestation.json"), "utf8"),
+  );
+  const digest = await subtle().digest("SHA-384", new TextEncoder().encode("challenge"));
+  const options = { snpCrl: MILAN_CRL, expectedReportData: digest };
+  await assert.rejects(
+    // @ts-expect-error Web Crypto returns an ArrayBuffer, not a Uint8Array.
+    verifyAzureSnpEvidence(evidence, options),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+  );
+  await assert.rejects(
+    verifyAzureSnpEvidence(evidence, {
+      snpCrl: MILAN_CRL,
+      expectedReportData: new Uint8Array(digest),
+    }),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "report_data_mismatch",
+  );
+});
 
 test("the WASM verifier checks the vTPM quote and the VEK's revocation", async () => {
   const out = await wasmVerify("az-snp", await cocoEvidence(), {}, { snpCrl: MILAN_CRL });
@@ -176,9 +238,9 @@ test("verifyEvidence(platform:az-snp) denies a measurement outside the allowlist
 });
 
 test("verifyEvidence(platform:az-snp) rejects tampered evidence (HW signature fails)", async () => {
-  const evidence = (await cocoEvidence()) as AzSnpEvidence;
+  const evidence = await cocoEvidence();
   // Flip a byte deep in the HCL report (base64url) — the SNP signature must break.
-  const h = evidence.hcl_report!;
+  const h = evidence.hcl_report;
   const i = Math.floor(h.length / 2);
   evidence.hcl_report = h.slice(0, i) + (h[i] === "A" ? "B" : "A") + h.slice(i + 1);
   await assert.rejects(
