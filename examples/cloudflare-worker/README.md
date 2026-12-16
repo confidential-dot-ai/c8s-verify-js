@@ -1,7 +1,17 @@
-# Cloudflare Worker integration
+# Cloudflare Worker examples (`attest-lb` or a shared `attest-pq` session)
 
-This example verifies a C8s cluster from a Cloudflare Worker and only sends
-traffic to it while the verification is fresh:
+Two reference Cloudflare Workers verify a C8s cluster in the background on a
+1-minute Cron Trigger and keep the result in Cloudflare KV:
+
+- `worker.ts` (`cloudflare.config.ts`) runs `attestLB()`, caches the verdict,
+  and gates plain `fetch()` requests on its TTL. Forwarded traffic relies on
+  Web PKI.
+- `tunnel-worker.ts` (`tunnel.config.ts`) runs `connect({ shareable: true })`,
+  stores the shared session, and sends every request through it with the
+  holder entry point. Forwarded traffic is sealed to the router's TEE. See
+  [Shared session Worker](#shared-session-worker).
+
+`worker.ts` sends traffic to the cluster only while the verification is fresh:
 
 - A Cron Trigger runs `createPublishedClient(...).attestLB()` every minute and,
   only when the cluster verifies, writes the verdict to Workers KV.
@@ -91,8 +101,8 @@ For `api.confidential.ai`, leave `FMSPC` and `PCK_CA` unset.
 
 `worker.ts` has two pieces. To add them to an existing Worker:
 
-1. **The cron.** Copy `ensureWasm`, `fetchIntelTdxCollateral` and the
-   `scheduled` handler from `worker.ts` into your Worker. It
+1. **The cron.** Copy `collateral.ts`, and `ensureWasm` and the `scheduled`
+   handler from `worker.ts`, into your Worker. It
    writes KV only on a verified verdict, so a failed run leaves the last good
    verdict in place until it expires.
 2. **The gate.** Copy `verdict.ts`, and in your `fetch` handler, before you
@@ -160,6 +170,53 @@ application traffic therefore relies on Web PKI for the HTTPS leg and is not
 fail-closed against a TLS-terminating MITM. Callers that need a
 cryptographically bound channel over `fetch()` should use `attest-pq`
 (`connect()`).
+
+## Shared session Worker
+
+`tunnel-worker.ts` closes the gap above: Workers `fetch()` hides the peer
+certificate, so instead of pinning the TLS leaf it seals each request into an
+attest-pq session that the cron verified.
+
+1. Create a second KV namespace and put its ID in `tunnel.config.ts`.
+2. Set `UPSTREAM_BASE_URL`, `FMSPC` and `PCK_CA` there, as above, next to the
+   same `pins.ts`.
+3. Deploy it as its own Worker from `tunnel.config.ts`, on a Workers Paid plan.
+
+The scheduled handler verifies the router with
+`createPublishedClient(...).connect({ shareable: true })` and writes
+`session.share()` to KV key `c8s:session`. The fetch handler reads that key,
+opens it with `openHolder` from `@confidential.ai/c8s-verify/holder`, and
+streams the decrypted response back. It answers 503 with:
+
+- `session_missing` before the first cron run;
+- `session_invalid` when the KV value is not a live shared session;
+- `session_ended` once the router ended the session (HTTP 401
+  `channel_error`, 503 `route_digest_changed` or `router_digest_changed`) or
+  the session passed its 5-hour maximum age. The Worker fails closed on that
+  session until the next cron run stores a new one.
+
+A failure inside the tunnel otherwise returns `502 {"error":"tunnel_failed"}`.
+
+### Limits
+
+- **Where the handshake runs.** `connect()` needs ML-KEM and the WASM
+  verifier, so the scheduled handler loads both and needs the Paid plan's CPU
+  limit. The fetch handler uses only the holder entry point, which
+  needs nothing but `fetch`, WebCrypto and streams. You can run the handshake
+  anywhere else that writes to the same KV key, such as a Node service, and
+  deploy a fetch-only Worker.
+- **The KV namespace holds a secret.** The shared session's request secret
+  decrypts and forges all of the session's traffic, until the session ends.
+  Bind the namespace to this Worker only and keep it out of logs. The Worker
+  trusts the verdict of whoever wrote the key: anyone who can write it can
+  point the Worker at a session they hold.
+- **Clocks.** Every holder stamps requests with its own clock, and the router
+  refuses a request 120 seconds or more behind the newest it accepted on the
+  session. Holders' clocks, including the cron's, must agree within 120
+  seconds.
+- **Idle sessions.** The router retires a session unused for 5 minutes (its
+  default). The 1-minute cron keeps a fresh one in KV, so an idle Worker fails
+  closed for at most about one cron interval plus KV propagation.
 
 *(`examples/` is excluded from the root repo's `tsc`/`eslint` and is compiled
 by the Worker's own toolchain on deploy.)*
