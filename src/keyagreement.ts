@@ -86,35 +86,34 @@ export async function deriveChannel(
       `shared secret must be ${SS_BYTES} bytes, got ${sharedSecret.length}`,
     )
   }
-  const hkdfKey = await subtle().importKey("raw", sharedSecret, "HKDF", false, ["deriveBits"])
+  const raw = await deriveRawKeySchedule(sharedSecret, identityTranscript)
   const keys: ChannelKeys = {
-    c2sKey: await importAesKey(
-      await hkdfExpand(hkdfKey, identityTranscript, INFO_C2S_KEY, KEY_BYTES),
-    ),
-    s2cKey: await importAesKey(
-      await hkdfExpand(hkdfKey, identityTranscript, INFO_S2C_KEY, KEY_BYTES),
-    ),
-    c2sIv: await hkdfExpand(hkdfKey, identityTranscript, INFO_C2S_IV, IV_PREFIX_BYTES),
-    s2cIv: await hkdfExpand(hkdfKey, identityTranscript, INFO_S2C_IV, IV_PREFIX_BYTES),
-    exporter: await hkdfExpand(hkdfKey, identityTranscript, INFO_EXPORTER, EXPORTER_BYTES),
+    c2sKey: await importAesKey(raw.c2sKey),
+    s2cKey: await importAesKey(raw.s2cKey),
+    c2sIv: raw.c2sIv,
+    s2cIv: raw.s2cIv,
+    exporter: raw.exporter,
   }
   return newChannel(role, keys, sessionId)
 }
 
-/**
- * Derive the raw key-schedule outputs without importing them into AEAD
- * handles. For the interoperability-vector tests, which compare the bytes.
- */
-export async function deriveRawKeySchedule(
-  sharedSecret: Uint8Array,
-  identityTranscript: Uint8Array,
-): Promise<{
+/** The key-schedule outputs before the AEAD keys are imported. */
+interface RawKeySchedule {
   c2sKey: Uint8Array
   s2cKey: Uint8Array
   c2sIv: Uint8Array
   s2cIv: Uint8Array
   exporter: Uint8Array
-}> {
+}
+
+/**
+ * Derive the raw key-schedule outputs without importing them into AEAD
+ * handles. The interoperability-vector tests compare these bytes.
+ */
+export async function deriveRawKeySchedule(
+  sharedSecret: Uint8Array,
+  identityTranscript: Uint8Array,
+): Promise<RawKeySchedule> {
   const hkdfKey = await subtle().importKey("raw", sharedSecret, "HKDF", false, ["deriveBits"])
   return {
     c2sKey: await hkdfExpand(hkdfKey, identityTranscript, INFO_C2S_KEY, KEY_BYTES),
