@@ -124,10 +124,9 @@ export async function openHolder(shared: unknown, options: HolderOptions): Promi
 
 /**
  * One holder of a shared session. It erases its request secret once closed,
- * once the router ends the session (HTTP 401 `channel_error`, 503
- * `route_digest_changed` or `router_digest_changed`), and on its first use at
- * or past the deadline; later requests fail with `channel_error` without
- * being sent.
+ * once the router ends the session (401 `channel_error`, sealed or not), and
+ * on its first use at or past the deadline; later requests fail with
+ * `channel_error` without being sent.
  */
 export class Holder {
   readonly sessionId: string

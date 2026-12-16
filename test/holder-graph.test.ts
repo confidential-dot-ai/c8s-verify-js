@@ -1,6 +1,6 @@
 // The holder entry point must run on Cloudflare Workers with only fetch,
 // WebCrypto and streams: its emitted module graph imports no package and no
-// Node built-in, and stays within the tunnel and its byte helpers.
+// Node built-in, and stays within the tunnel, its envelopes and its byte helpers.
 
 import { test } from "node:test"
 import assert from "node:assert/strict"
@@ -79,6 +79,7 @@ test("the holder entry point imports no package, no Node built-in and no WASM", 
     "base64.js",
     "cbor.js",
     "crypto-env.js",
+    "envelope.js",
     "errors.js",
     "holder.js",
     "tunnel.js",

@@ -50,7 +50,7 @@ function router(sessionId: Uint8Array, requestSecret: CryptoKey): Router {
           },
         )
       }
-      const writer = await server.respond(opened.id)
+      const writer = await server.respond(opened)
       return new Response(
         new Blob([
           await writer.head(
@@ -307,34 +307,40 @@ test("a holder's maximum age must be positive", async () => {
   }
 })
 
-for (const fail of [
-  {
+test("a holder stops using the session on 401 channel_error", async () => {
+  const s = await setup()
+  const holder = await openHolder(s.session.share(), holderOptions(s))
+  s.router.fail = {
     status: 401,
     code: "channel_error",
-  },
-  {
-    status: 503,
-    code: "route_digest_changed",
-  },
-  {
-    status: 503,
-    code: "router_digest_changed",
-  },
-]) {
-  test(`a holder stops using the session on ${fail.status} ${fail.code}`, async () => {
+  }
+  await assert.rejects(
+    holder.fetch("/ends"),
+    (e: unknown) =>
+      isError("channel_error")(e) &&
+      (e as C8sVerifyError).details.sealed === false &&
+      (e as C8sVerifyError).details.status === 401,
+  )
+  assert.equal(holder.ended, "channel_error")
+  await assert.rejects(holder.fetch("/after"), isError("channel_error"))
+  assert.deepEqual(s.router.paths, ["/ends"])
+})
+
+for (const code of ["route_digest_changed", "router_digest_changed"]) {
+  test(`a holder keeps the session on an unsealed 503 ${code}`, async () => {
     const s = await setup()
     const holder = await openHolder(s.session.share(), holderOptions(s))
-    s.router.fail = fail
+    s.router.fail = {
+      status: 503,
+      code,
+    }
     await assert.rejects(
-      holder.fetch("/ends"),
-      (e: unknown) =>
-        isError("channel_error")(e) &&
-        (e as C8sVerifyError).details.status === fail.status &&
-        (e as C8sVerifyError).details.code === fail.code,
+      holder.fetch("/refused"),
+      (e: unknown) => isError("channel_error")(e) && (e as C8sVerifyError).details.code === code,
     )
-    assert.equal(holder.ended, fail.code)
-    await assert.rejects(holder.fetch("/after"), isError("channel_error"))
-    assert.deepEqual(s.router.paths, ["/ends"])
+    assert.equal(holder.ended, undefined)
+    s.router.fail = undefined
+    assert.equal(await (await holder.fetch("/after")).text(), "/after")
   })
 }
 

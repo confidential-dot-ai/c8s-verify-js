@@ -52,7 +52,7 @@ async function holder(backend: Backend) {
       fetch: async (_input, init) => {
         const opened = await server.openRequest(init?.body as Uint8Array)
         stub.bodies.push((cborDecode(opened.plaintext) as { body: Uint8Array }).body)
-        const writer = await server.respond(opened.id)
+        const writer = await server.respond(opened)
         const frames = [
           await writer.head(
             cborEncode({
