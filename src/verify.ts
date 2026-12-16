@@ -42,7 +42,7 @@ import {
   resolveWorkload,
 } from "./workload.js"
 import { requireTdxImage, type TdxImage } from "./manifest.js"
-import { snapshotPolicy } from "./policy-snapshot.js"
+import { snapshotEvidenceOptions, snapshotPolicy } from "./policy-snapshot.js"
 import {
   enforceTdxTcb,
   validateTdxTcbPolicy,
@@ -2124,14 +2124,15 @@ export function verifyEvidence(
 export async function verifyEvidenceWith(
   verify: VerifyHardware,
   evidence: Evidence,
-  opts: VerifyEvidenceOptions,
+  callerOptions: VerifyEvidenceOptions,
 ): Promise<EvidenceResult> {
   if (!evidence || typeof evidence !== "object") {
     fail("invalid_request", "evidence object is required")
   }
-  if (!opts) {
+  if (!callerOptions) {
     fail("invalid_request", "verification options are required")
   }
+  const opts = snapshotEvidenceOptions(callerOptions)
   const warnings: string[] = []
   const wantPlatform = opts.platform ?? "snp"
   validatePlatform(wantPlatform)

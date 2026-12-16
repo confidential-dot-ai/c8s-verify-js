@@ -1,4 +1,5 @@
 import { test } from "node:test"
+import { runInNewContext } from "node:vm"
 import assert from "node:assert/strict"
 import { readFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
@@ -2504,4 +2505,114 @@ test("an init-data mismatch the verifier reports without throwing fails", async 
       String(initDataMatch),
     )
   }
+})
+
+test("verifyEvidence reads tdxImage once", async () => {
+  let reads = 0
+  const opts = withCollateral<VerifyEvidenceOptions>({
+    platform: "tdx",
+  })
+  Object.defineProperty(opts, "tdxImage", {
+    get: () => {
+      reads += 1
+      return {
+        ...TDX_IMAGE,
+        rtmr1: "ff".repeat(48),
+      }
+    },
+  })
+  await assert.rejects(
+    verifyEvidenceWithAnyTime(quoting({}), await tdxEvidence(), opts),
+    isCode("rtmr_denied"),
+  )
+  assert.equal(reads, 1)
+})
+
+test("verifyEvidence enforces inherited and non-enumerable register pins", async () => {
+  const wrong = "ff".repeat(48)
+  const inherited = Object.assign(
+    Object.create({
+      2: wrong,
+    }) as object,
+    {
+      1: TDX_IMAGE.rtmr1,
+    },
+  )
+  const hidden = Object.defineProperty(
+    {
+      1: TDX_IMAGE.rtmr1,
+    },
+    "2",
+    {
+      value: wrong,
+    },
+  )
+  for (const rtmrs of [inherited, hidden]) {
+    await assert.rejects(
+      verifyEvidenceWith(quoting({}), await tdxEvidence(), {
+        platform: "tdx",
+        measurements: [TDX_IMAGE.mrtd],
+        rtmrs,
+      }),
+      isCode("rtmr_denied"),
+    )
+  }
+})
+
+test("verifyEvidence reads each binding option once", async () => {
+  const cases = [
+    ["tdx", "rtmr3Binding"],
+    ["snp", "hostDataBinding"],
+  ] as const
+  for (const [platform, key] of cases) {
+    let reads = 0
+    const opts = withCollateral<VerifyEvidenceOptions>({
+      platform,
+      tdxImage: platform === "tdx" ? TDX_IMAGE : undefined,
+    })
+    Object.defineProperty(opts, key, {
+      enumerable: true,
+      get: () => {
+        reads += 1
+        return "not a binding"
+      },
+    })
+    await assert.rejects(
+      verifyEvidenceWithAnyTime(quoting({}), await tdxEvidence(), opts),
+      C8sVerifyError,
+    )
+    assert.equal(reads, 1, key)
+  }
+})
+
+test("verifyEvidence pins policies by index, accepting foreign-realm documents", async () => {
+  const pin = await allowlistPin()
+  const opts: VerifyEvidenceOptions = {
+    platform: "tdx",
+    tdxImage: TDX_IMAGE,
+    expectedRtmr3: TDX_RTMR3,
+    measuredPolicies: [pin],
+    expectedReportData: new Uint8Array(64),
+    nonceBound: true,
+  }
+  const verifiers = quoting({
+    history: [pin],
+  })
+  const unpinned = [`sha256:${"b".repeat(64)}`]
+  unpinned.map = (() => [pin]) as typeof unpinned.map
+  await assert.rejects(
+    verifyEvidenceWith(verifiers, await tdxEvidence(), {
+      ...opts,
+      pinPolicies: unpinned,
+    }),
+    isCode("policy_history_not_pinned"),
+  )
+  const foreign = runInNewContext("new Uint8Array(b)", {
+    b: await readAllowlistBytes(),
+  }) as Uint8Array
+  const r = await verifyEvidenceWith(verifiers, await tdxEvidence(), {
+    ...opts,
+    pinPolicies: [foreign],
+  })
+  assert.equal(r.verdict, "verified")
 })
