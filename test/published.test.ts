@@ -17,6 +17,7 @@ import type { XWingKeyPair } from "../src/keyagreement.js";
 import { buildBundle, loadFixtures, quoting } from "./helpers.js";
 import {
   DEC_2026,
+  fixtureCollateral,
   OCT_2026,
   pinClock,
   recordedTdxCollateral,
@@ -603,6 +604,63 @@ test("another operator's cluster is refused", async (t) => {
       other.operatorPem,
       SYNTHETIC,
     ),
+  );
+});
+
+test("a pinned client defaults to SNP without setting an explicit platform", () => {
+  const options = { baseUrl: "https://router.test", meshCaPem: "pinned CA" };
+  const { snpCrl } = fixtureCollateral("snp");
+  const { tdxCollateral } = RECORDED;
+  const client = new C8sClient({ ...options, snpCrl });
+  assert.equal(client.policy.platform, undefined);
+  assert.throws(
+    () => new C8sClient({ ...options, tdxCollateral }),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "invalid_request" &&
+      e.message.includes("tdxCollateral"),
+  );
+});
+
+test("a taImages client defaults to TDX without setting an explicit platform", async () => {
+  const options = {
+    baseUrl: PREFIX,
+    taImages: await read("ta-images.json"),
+    operatorKeys: await read("operator-keys.pem"),
+  };
+  const { tdxCollateral } = RECORDED;
+  const { snpCrl } = fixtureCollateral("snp");
+  const client = new C8sClient({ ...options, tdxCollateral });
+  assert.equal(client.policy.platform, undefined);
+  assert.equal(client.policy.meshCaPem, undefined);
+  assert.throws(
+    () => new C8sClient({ ...options, snpCrl }),
+    (e: unknown) =>
+      e instanceof C8sVerifyError && e.code === "invalid_request" && e.message.includes("snpCrl"),
+  );
+});
+
+test("a pinned client refuses Trust Authority operator keys", async () => {
+  const operatorKeys = await read("operator-keys.pem");
+  assert.throws(
+    () => new C8sClient({ baseUrl: PREFIX, meshCaPem: "pinned CA", operatorKeys }),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "invalid_request" &&
+      e.message.includes("operatorKeys requires taImages"),
+  );
+});
+
+test("a published client refuses a separate route floor", async () => {
+  const taImages = await read("ta-images.json");
+  const operatorKeys = await read("operator-keys.pem");
+  const routeFloor = { revision: 1, digest: "01".repeat(32) };
+  assert.throws(
+    () => new C8sClient({ baseUrl: PREFIX, taImages, operatorKeys, routeFloor }),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "invalid_request" &&
+      e.message.includes("routeFloor requires routeOperatorKeys"),
   );
 });
 
