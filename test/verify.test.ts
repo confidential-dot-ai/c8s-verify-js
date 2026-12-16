@@ -2094,6 +2094,14 @@ function quoting(q: Quoted): VerifyHardware {
 
 const allowlistPin = async () => `sha256:${await allowlistDigestHex(await readAllowlistBytes())}`
 
+/** `v`, after running `change` while the hardware verification is pending. */
+function changingWhilePending(v: VerifyHardware, change: () => void): VerifyHardware {
+  return ((request: HardwareRequest) => {
+    change()
+    return v(request)
+  }) as VerifyHardware
+}
+
 /** A live TDX check of a node whose leaf carries `extnValue` (unstamped when absent). */
 async function historyCheck(extnValue?: Uint8Array) {
   const nonce = generateNonce()
@@ -2225,6 +2233,38 @@ test("verifyAttestation leaves a pinned history partial without a pinned mesh CA
   assert.ok(r.notProven?.[0].includes("meshCaPem"), JSON.stringify(r.notProven))
 })
 
+test("verifyAttestation ignores a mesh CA pinned after the check started", async () => {
+  const pin = await allowlistPin()
+  const allowlist = await readAllowlistBytes()
+  const h = await historyCheck(await stampFor("sglang-dev"))
+  const p = withCollateral<VerifyPolicy>({
+    ...h.policy,
+    meshCaPem: undefined,
+    allowlist,
+    pinPolicies: [pin],
+  })
+  const r = await verifyAttestationWithAnyTime(
+    changingWhilePending(
+      quoting({
+        history: [pin],
+      }),
+      () => {
+        p.meshCaPem = h.built.meshCaPem
+      },
+    ),
+    {
+      ...h.built.bundle,
+      measured_policies: [pin],
+    },
+    h.nonce,
+    p,
+    h.ek,
+  )
+  assert.equal(r.trustClass, "deployment-class")
+  assert.equal(r.verdict, "partial")
+  assert.ok(r.notProven?.[0].includes("meshCaPem"), JSON.stringify(r.notProven))
+})
+
 test("verifyAttestation fails a history or leaf policy that is not pinned", async () => {
   const pin = await allowlistPin()
   const other = "sha256:" + "3".repeat(64)
@@ -2308,6 +2348,87 @@ test("verifyEvidence judges a replayed history by nonceBound", async () => {
   })
   assert.equal(live.verdict, "verified")
   assert.deepEqual(live.measuredPolicies, [pin])
+})
+
+test("verifyEvidence ignores nonceBound set after the check started", async () => {
+  const pin = await allowlistPin()
+  const opts = withCollateral<VerifyEvidenceOptions>({
+    platform: "tdx",
+    tdxImage: TDX_IMAGE,
+    expectedRtmr3: TDX_RTMR3,
+    measuredPolicies: [pin],
+    pinPolicies: [pin],
+    expectedReportData: new Uint8Array(64),
+    nonceBound: false,
+  })
+  const r = await verifyEvidenceWithAnyTime(
+    changingWhilePending(
+      quoting({
+        history: [pin],
+      }),
+      () => {
+        opts.nonceBound = true
+      },
+    ),
+    await tdxEvidence(),
+    opts,
+  )
+  assert.equal(r.verdict, "partial")
+  assert.ok(r.notProven?.[0].includes("policy history"), JSON.stringify(r.notProven))
+})
+
+test("an az-tdx policy history stays partial: the vTPM nonce does not date the TD quote", async () => {
+  const pin = await allowlistPin()
+  const verifiers = quoting({
+    history: [pin],
+  })
+  const { evidence } = JSON.parse(await readFile(join(FIX, "az-tdx-evidence.json"), "utf8"))
+  const zero = "00".repeat(48)
+  const tdxImage = {
+    mrtd: "024a32b070383331181619fa387cb4d55d1e38879f989933055ccad5bc2db795d1737b66205949d15469dc8c1ba7ab7b",
+    rtmr1: zero,
+    rtmr2: zero,
+  }
+  const nonce = generateNonce()
+  const built = await buildBundle(nonce, {
+    evidence,
+    platform: "az-tdx",
+    leaf: await stampedLeaf(await stampFor("sglang-dev")),
+  })
+  const bundled = await verifyAttestationWith(
+    verifiers,
+    {
+      ...built.bundle,
+      measured_policies: [pin],
+    },
+    nonce,
+    {
+      platform: "az-tdx",
+      tdxImage,
+      meshCaPem: built.meshCaPem,
+      expectedRtmr3: TDX_RTMR3,
+      pinPolicies: [pin],
+    },
+    built.clientKeyPair.ek,
+  )
+  assert.equal(bundled.reportDataMatch, true)
+  assert.equal(bundled.verdict, "partial")
+  assert.equal(bundled.notProven?.length, 1)
+  assert.ok(bundled.notProven?.[0].includes("policy history"), JSON.stringify(bundled.notProven))
+
+  const direct = await verifyEvidenceWith(verifiers, evidence, {
+    platform: "az-tdx",
+    tdxImage,
+    expectedRtmr3: TDX_RTMR3,
+    measuredPolicies: [pin],
+    pinPolicies: [pin],
+    expectedReportData: new Uint8Array(64),
+    nonceBound: true,
+  })
+  assert.equal(direct.reportDataMatch, true)
+  assert.equal(direct.verdict, "partial")
+  assert.equal(direct.notProven?.length, 1)
+  assert.ok(direct.notProven?.[0].includes("policy history"), JSON.stringify(direct.notProven))
 })
 
 test("an init-data mismatch the verifier reports without throwing fails", async () => {
