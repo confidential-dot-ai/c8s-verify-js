@@ -13,13 +13,13 @@
 
 import { sha256, sha384 } from "@noble/hashes/sha2.js"
 import { parse as parseYaml } from "yaml"
-import { bytesToHex, concatBytes, constantTimeEqual, hexToBytes, utf8ToBytes } from "./base64.js"
+import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "./base64.js"
 import { subtle } from "./crypto-env.js"
 import { C8sVerifyError, fail } from "./errors.js"
-import type { Evidence } from "./hcl.js"
 import type { TdxImage } from "./manifest.js"
-import { decodeOnePEM, encodePEM } from "./pem.js"
+import { encodePEM } from "./pem.js"
 import { launchSeed } from "./pins.js"
+import { base64, decoding, denied, hash, int, object, strings } from "./published-wire.js"
 import {
   goBase64,
   importRouteOperatorKeys,
@@ -28,23 +28,24 @@ import {
   STD_ALPHABET,
   stringValue as str,
 } from "./routes.js"
-import { readTLV } from "./asn1.js"
 import { parseStrictJson, type JsonValue } from "./strict-json.js"
-import { verifyEvidenceWith, type Verifiers, type VerifyEvidenceOptions } from "./verify.js"
+import {
+  checkEvidence,
+  MAX_AGE,
+  readEvidence,
+  verifyTAEvidence,
+  type CAEvidence,
+} from "./ta-evidence.js"
+import type { Verifiers, VerifyEvidenceOptions } from "./verify.js"
 import { allowlistDigestHex, parseAllowlist } from "./workload.js"
-import { assertsCA, ecdsaDerToRaw, parseCertificate } from "./x509.js"
+import { ecdsaDerToRaw } from "./x509.js"
 
-/** The oldest evidence accepted, and how far ahead of this clock, in seconds. */
-const MAX_AGE = 30 * 60
 /** Kept evidence is verified again from this age. */
 const REVERIFY_AGE = MAX_AGE - 10 * 60
-const CLOCK_ALLOWANCE = 5 * 60
 /** A page holds at most 32 entries. */
 const MAX_PAGES = 4096
 const SIGN_DOMAIN = utf8ToBytes("c8s-cds-chain-sign-v1\0")
 const ENTRY_DOMAIN = utf8ToBytes("c8s-cds-chain-entry-v1\0")
-const EVIDENCE_DOMAIN = utf8ToBytes("c8s-mesh-ca/v1")
-const HASH = /^[0-9a-f]{64}$/
 const LABEL = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/
 const IPV4 = /^((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/
 /** golang.org/x/mod/semver.IsValid. */
@@ -58,7 +59,7 @@ const CURVE_BYTES: Record<string, number> = {
 }
 
 /** An accepted Trust Authority image: its guest registers and launch file pinned (CheckPins). */
-type TAImage = ImagePin & { rtmr1: string; rtmr2: string; launchFile: string }
+export type TAImage = ImagePin & { rtmr1: string; rtmr2: string; launchFile: string }
 
 /** One TDX image of a measurements document (attestation-go refvalues). */
 export interface ImagePin {
@@ -78,7 +79,7 @@ interface Key {
   key: CryptoKey
 }
 
-interface State {
+export interface State {
   cluster: string
   /** The hash of every entry, by seq. */
   hashes: string[]
@@ -105,62 +106,6 @@ export interface PublishedPolicy {
   pinPolicies: string[]
   routeDigests: string[]
   allowlist: Uint8Array
-}
-
-function denied(message: string): never {
-  fail("published_denied", message)
-}
-
-/** Run `f`, reporting a malformed document as published_denied under `at`. */
-function decoding<T>(at: string, f: () => T): T {
-  try {
-    return f()
-  } catch (e) {
-    if (e instanceof C8sVerifyError) {
-      throw e
-    }
-    throw new C8sVerifyError("published_denied", `${at}: ${(e as Error).message}`, {
-      cause: e,
-    })
-  }
-}
-
-function object(value: JsonValue | undefined, at: string, names: string[]) {
-  const m = members(value, at, names, [])
-  return (name: string) => m.get(name)
-}
-
-function strings(value: JsonValue | undefined, at: string): string[] {
-  if (value?.kind === "literal" && value.value === null) {
-    return []
-  } // a Go nil slice
-  if (value?.kind !== "array") {
-    throw new Error(`${at}: must be an array`)
-  }
-  return value.items.map((v, i) => str(v, `${at}[${i}]`))
-}
-
-function int(value: JsonValue | undefined, at: string): number {
-  if (value?.kind !== "number" || !/^-?(0|[1-9][0-9]{0,14})$/.test(value.text)) {
-    throw new Error(`${at}: must be an integer`)
-  }
-  return Number(value.text)
-}
-
-function hash(value: JsonValue | undefined, at: string): string {
-  const s = str(value, at)
-  if (!HASH.test(s)) {
-    throw new Error(`${at}: must be 64 lowercase hex characters`)
-  }
-  return s
-}
-
-function base64(value: JsonValue | undefined, at: string): Uint8Array {
-  const bytes = goBase64(str(value, at), STD_ALPHABET, true)
-  if (bytes === undefined) {
-    throw new Error(`${at}: must be standard base64`)
-  }
-  return bytes
 }
 
 const BINDINGS = ["approver_key", "launch_file", "launch_file_digest", "launch_file_field"]
@@ -729,6 +674,7 @@ export async function publishedPolicy(
     await verifyTAEvidence(verifiers, state, taImages, evidence, reportData, collateral)
     kept.evidence = evidence
   }
+  // Kept evidence skips the quote check, but must still bind to this chain and stay fresh.
   const { ca } = checkEvidence(state, evidence, now)
   if (state.nodes === undefined) {
     denied("the chain holds no nodes entry: no node image is pinned by it")
@@ -758,176 +704,4 @@ export async function publishedPolicy(
     // The allowlist the cluster serves now: the newest policy entry's, or the seed.
     allowlist: state.policy ?? seed,
   }
-}
-
-function readEvidence(body: Uint8Array) {
-  return decoding("the Trust Authority's evidence", () => {
-    const get = object(parseStrictJson(body), "ca-evidence", [
-      "cluster",
-      "ca_cert",
-      "genesis",
-      "head",
-      "issued_at",
-      "evidence",
-    ])
-    const head = object(get("head"), "head", ["seq", "hash"])
-    const envelope = object(parseStrictJson(base64(get("evidence"), "evidence")), "evidence", [
-      "platform",
-      "evidence",
-    ])
-    const evidence = envelope("evidence")
-    if (evidence?.kind !== "object") {
-      throw new Error("evidence.evidence must be an object")
-    }
-    return {
-      cluster: str(get("cluster"), "cluster"),
-      caCert: str(get("ca_cert"), "ca_cert"),
-      genesis: hash(get("genesis"), "genesis"),
-      head: {
-        seq: int(head("seq"), "head.seq"),
-        hash: hash(head("hash"), "head.hash"),
-      },
-      issuedAt: int(get("issued_at"), "issued_at"),
-      platform: str(envelope("platform"), "evidence.platform"),
-      evidence: JSON.parse(evidence.text) as Evidence,
-    }
-  })
-}
-
-type CAEvidence = ReturnType<typeof readEvidence>
-
-/**
- * Hold the evidence to the chain (published.CAEvidence.Check): its cluster
- * and genesis, a head the chain holds, exactly one CA certificate, of the
- * genesis CA key, and an issue time at most MAX_AGE before `at`. Returns the
- * certificate's DER and the report data the evidence must bind:
- * SHA-384(domain ‖ 0x00 ‖ u8(len(cluster)) ‖ cluster ‖ SHA-256(CA SPKI DER) ‖
- * genesis ‖ u64be(head seq) ‖ head hash ‖ u64be(issued_at)).
- */
-function checkEvidence(state: State, e: CAEvidence, at: Date) {
-  if (e.cluster !== state.cluster) {
-    denied(
-      `the Trust Authority's evidence is of cluster ${e.cluster}, the chain of ${state.cluster}`,
-    )
-  }
-  if (e.genesis !== state.hashes[0]) {
-    denied(
-      `the Trust Authority's evidence names genesis ${e.genesis}, the chain's is ${state.hashes[0]}`,
-    )
-  }
-  if (state.hashes[e.head.seq] !== e.head.hash) {
-    denied(
-      `the chain does not hold the head ${e.head.seq} (${e.head.hash}) the Trust Authority attested`,
-    )
-  }
-  let der: Uint8Array
-  let ca: ReturnType<typeof parseCertificate>
-  try {
-    der = decodeOnePEM(e.caCert)
-    ca = parseCertificate(der)
-    if (readTLV(der, 0).end !== der.length) {
-      throw new Error("trailing bytes")
-    }
-  } catch (err) {
-    throw new C8sVerifyError(
-      "published_denied",
-      "the Trust Authority's evidence must carry exactly one CA certificate",
-      {
-        cause: err,
-      },
-    )
-  }
-  if (!assertsCA(ca) || !constantTimeEqual(ca.spki, state.caKey)) {
-    denied(
-      "the Trust Authority's evidence carries a CA certificate of another key than the genesis names",
-    )
-  }
-  const age = Math.floor(at.getTime() / 1000) - e.issuedAt
-  if (age > MAX_AGE) {
-    denied(`the Trust Authority's evidence was taken ${age}s ago, more than ${MAX_AGE}s`)
-  }
-  if (age < -CLOCK_ALLOWANCE) {
-    denied(`the Trust Authority's evidence is dated ${-age}s ahead of this clock`)
-  }
-  const u64 = (n: number) => {
-    const out = new Uint8Array(8)
-    new DataView(out.buffer).setBigUint64(0, BigInt(n))
-    return out
-  }
-  const cluster = utf8ToBytes(e.cluster)
-  const reportData = sha384(
-    concatBytes(
-      EVIDENCE_DOMAIN,
-      Uint8Array.of(0, cluster.length),
-      cluster,
-      sha256(ca.spki),
-      hexToBytes(e.genesis),
-      u64(e.head.seq),
-      hexToBytes(e.head.hash),
-      u64(e.issuedAt),
-    ),
-  )
-  return {
-    ca: der,
-    reportData,
-  }
-}
-
-/**
- * Require the evidence to verify, binding reportData, against an accepted
- * Trust Authority build whose image is one of taImages: equal MRTD, RTMR[1]
- * and RTMR[2] (published.AcceptedImages), and RTMR[3] the build's launch
- * file.
- */
-async function verifyTAEvidence(
-  verifiers: Verifiers,
-  state: State,
-  taImages: ImagePin[],
-  e: CAEvidence,
-  reportData: Uint8Array,
-  collateral: CollateralPolicy,
-): Promise<void> {
-  // The same image, and the launch file where taImages pins one.
-  const same = (build: TAImage, image: ImagePin) =>
-    build.mrtd === image.mrtd &&
-    build.rtmr1 === image.rtmr1 &&
-    build.rtmr2 === image.rtmr2 &&
-    (image.launchFile ?? build.launchFile) === build.launchFile &&
-    (image.launchFileDigest === undefined ||
-      image.launchFileDigest === bytesToHex(sha384(utf8ToBytes(build.launchFile))))
-  const accepted = state.accepted.filter((b) => taImages.some((image) => same(b, image)))
-  if (accepted.length === 0) {
-    denied("no Trust Authority build the chain accepts runs an image taImages names")
-  }
-  let last: unknown
-  for (const image of accepted) {
-    try {
-      await verifyEvidenceWith(verifiers, e.evidence, {
-        tdxCollateral: collateral.tdxCollateral,
-        tdxTcbStatuses: collateral.tdxTcbStatuses,
-        platform: e.platform,
-        tdxImage: {
-          mrtd: image.mrtd,
-          rtmr1: image.rtmr1,
-          rtmr2: image.rtmr2,
-        },
-        expectedRtmr3: launchSeed(sha384(utf8ToBytes(image.launchFile))),
-        expectedReportData: reportData,
-      })
-      return
-    } catch (err) {
-      last = err
-      const code = err instanceof C8sVerifyError ? err.code : undefined
-      if (code !== "measurement_denied" && code !== "rtmr_denied" && code !== "rtmr3_denied") {
-        break
-      }
-    }
-  }
-  throw new C8sVerifyError(
-    "published_denied",
-    `the Trust Authority's evidence: ${(last as Error).message}`,
-    {
-      cause: last,
-    },
-  )
 }
