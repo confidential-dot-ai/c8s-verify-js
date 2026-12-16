@@ -617,7 +617,7 @@ function parseMinTcb(platform: string, minTcb: SnpMinTcb | undefined): SnpMinTcb
 }
 
 /** Read the caller's minTcb option once; a getter that throws makes the floor malformed. */
-export function readMinTcb(o: { minTcb?: SnpMinTcb }): SnpMinTcb | undefined {
+export function readMinTcb(o: Pick<VerifyPolicy, "minTcb">): SnpMinTcb | undefined {
   try {
     return o.minTcb
   } catch (cause) {
@@ -686,7 +686,7 @@ interface HardwareRequest extends CheckedCollateral {
   /** Accepted launch digests (hex); empty accepts any. */
   measurements: string[]
   /** RTMR pins (hex) compared exactly. */
-  rtmrs: { 1?: string; 2?: string; 3?: string }
+  rtmrs: RtmrPins
   /** The SEV-SNP generation, declared or pinned, the VEK chain must be AMD's for. */
   generation?: string
   rtmr3Pin?: ResolvedBinding
@@ -1268,10 +1268,12 @@ export interface ResolvedPins {
   hostDataBinding?: ResolvedBinding
 }
 
+type BindingPinOptions = Pick<VerifyPolicy, "rtmr3Binding" | "hostDataBinding" | "tdxImage">
+
 /** Validate the binding pins against the platform and the other pins on their fields. */
 function bindingPins(
   platform: string,
-  o: { rtmr3Binding?: Rtmr3Binding; hostDataBinding?: BindingPin; tdxImage?: TdxImage },
+  o: BindingPinOptions,
   registers: RegisterPins,
   initDataHash: Uint8Array | undefined,
 ): Pick<ResolvedPins, "rtmr3Binding" | "hostDataBinding"> {
@@ -1320,19 +1322,16 @@ function bindingPins(
   return out
 }
 
+type RegisterPinOptions = Pick<
+  VerifyPolicy,
+  "expectedRtmr3" | "operatorPublicKeyPem" | "rtmrs" | "tdxImage"
+>
+
 /**
  * Resolve the register pins and refuse them off TDX: a pin the verifier would
  * silently drop is worse than no pin, because the caller believes it holds.
  */
-function registerPins(
-  platform: string,
-  o: {
-    expectedRtmr3?: string
-    operatorPublicKeyPem?: string
-    rtmrs?: RtmrPins
-    tdxImage?: TdxImage
-  },
-): RegisterPins {
+function registerPins(platform: string, o: RegisterPinOptions): RegisterPins {
   const { expectedRtmr3, operatorPublicKeyPem, rtmrs, tdxImage } = o
   const set = [
     expectedRtmr3 !== undefined && "expectedRtmr3",
@@ -1731,7 +1730,7 @@ async function prepareIdentity(
 }
 
 function exactRegisterPins(
-  policy: { tdxImage?: TdxImage },
+  policy: Pick<VerifyPolicy, "tdxImage">,
   registers: RegisterPins,
   measuredPolicies: readonly string[],
 ): RtmrPins {
@@ -1745,7 +1744,7 @@ function exactRegisterPins(
 
 function verifiedRegisterPins(
   result: WasmVerifyResult,
-  policy: { tdxImage?: TdxImage },
+  policy: Pick<VerifyPolicy, "tdxImage">,
   registers: RegisterPins,
   rtmr3Extends: readonly string[] | undefined,
 ): string[] {
