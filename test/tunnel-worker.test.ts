@@ -120,16 +120,16 @@ test("forward sends an encoded body as is", async (t) => {
   })
   const inits: ResponseInit[] = []
   const Native = globalThis.Response
-  t.mock.property(
-    globalThis,
-    "Response",
-    class extends Native {
-      constructor(body?: BodyInit | null, init?: ResponseInit) {
-        super(body, init)
-        inits.push(init ?? {})
-      }
-    },
-  )
+  // t.mock.property needs Node 22.
+  globalThis.Response = class extends Native {
+    constructor(body?: BodyInit | null, init?: ResponseInit) {
+      super(body, init)
+      inits.push(init ?? {})
+    }
+  }
+  t.after(() => {
+    globalThis.Response = Native
+  })
   const res = await forward(new Request("https://worker.test/"), h)
   assert.equal((inits.at(-1) as { encodeBody?: string }).encodeBody, "manual")
   assert.deepEqual(new Uint8Array(await res.arrayBuffer()), gzip)
