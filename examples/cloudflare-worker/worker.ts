@@ -1,5 +1,4 @@
-import wasm from "c8s-verify/wasm/attestation_wasm_bg.wasm";
-import { createPublishedClient, initVerifier, type TdxCollateral } from "c8s-verify";
+import { createPublishedClient, type TdxCollateral } from "c8s-verify";
 import { OPERATOR_KEYS_PEM, TA_IMAGES_JSON } from "./pins";
 import { type CachedVerdict, validateCachedVerdict } from "./verdict"
 
@@ -12,11 +11,6 @@ export interface Env {
 }
 
 const KV_KEY = "c8s:verdict";
-let wasmReady: Promise<void> | undefined;
-
-function ensureWasm(): Promise<void> {
-  return (wasmReady ??= initVerifier(wasm));
-}
 
 async function fetchIntelTdxCollateral(fmspc: string, pckCa: string): Promise<TdxCollateral> {
   const ca = pckCa === "processor" ? "processor" : "platform";
@@ -53,7 +47,6 @@ export default {
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     ctx.waitUntil(
       (async () => {
-        await ensureWasm();
         const tdxCollateral = await fetchIntelTdxCollateral(env.FMSPC, env.PCK_CA ?? "platform");
         const v = await createPublishedClient({
           baseUrl: env.UPSTREAM_BASE_URL,

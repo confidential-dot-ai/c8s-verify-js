@@ -1,5 +1,5 @@
 import { fail } from "./errors.js"
-import type { AzSnpEvidence, AzTdxEvidence, SnpEvidence, TdxEvidence } from "./hcl.js"
+import type { AzSnpEvidence, AzTdxEvidence, SnpEvidence, TdxEvidence } from "./evidence-types.js"
 import { verifyEvidence, type EvidenceResult, type VerifyEvidenceOptions } from "./verify.js"
 
 const IMAGE_AND_REPORT = ["measurements", "expectedReportData", "initDataHash"] as const

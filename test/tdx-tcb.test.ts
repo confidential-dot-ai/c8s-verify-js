@@ -8,19 +8,14 @@ import { readFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 import { dirname, join } from "node:path"
 
-import {
-  verifyAttestation,
-  verifyEvidence,
-  verifyEvidenceWith,
-  type Verifiers,
-} from "../src/verify.js"
+import { verifyHardware, type FirmwareAssessment } from "@confidential.ai/attestation-js"
+import { verifyAttestation, verifyEvidence, verifyEvidenceWith } from "../src/verify.js"
+import type { HardwareResult, VerifyHardware } from "../src/hardware.js"
 import { enforceTdxTcb } from "../src/tdx-tcb.js"
 import { C8sVerifyError } from "../src/errors.js"
 import { generateNonce } from "../src/nonce.js"
 import type { Evidence } from "../src/evidence-types.js"
 import { buildBundle } from "./helpers.js"
-import { collateralNeeded, verifyEnvelope } from "../src/wasm-loader.js"
-import type { FirmwareAssessment } from "@confidential.ai/attestation-js"
 import { hardwareVerify, OCT_2026, pinClock, tdxCollateral } from "./collateral.js"
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures")
@@ -131,6 +126,12 @@ test("the verifier's own default accepts only an UpToDate TCB", async (t) => {
   })
 })
 
+const namesExpiredRecord = (e: unknown) =>
+  code("collateral_denied")(e) &&
+  ((e as C8sVerifyError).details.failures as string[]).some((f) =>
+    /^collateral (tcb-info|qe-identity|pck-crl|root-crl)/.test(f),
+  )
+
 test("expired collateral fails with collateral_denied", async (t) => {
   pinClock(new Date("2027-10-20T00:00:00Z"), t)
   await assert.rejects(
@@ -139,14 +140,10 @@ test("expired collateral fails with collateral_denied", async (t) => {
       tdxImage: TDX_IMAGE,
       tdxCollateral: collateral(),
     }),
-    (e: unknown) =>
-      code("collateral_denied")(e) &&
-      ((e as C8sVerifyError).details.failures as string[]).some((f) => f.startsWith("collateral ")),
+    namesExpiredRecord,
   )
 })
 
-// Every Intel piece is past its nextUpdate (2026-11-14 at the latest) but
-// inside attestation-rs's 7-day grace, which this library refuses.
 test("collateral inside attestation-rs's grace window fails with collateral_denied", async (t) => {
   pinClock(new Date("2026-11-15T00:00:00Z"), t)
   await assert.rejects(
@@ -156,10 +153,9 @@ test("collateral inside attestation-rs's grace window fails with collateral_deni
       tdxCollateral: collateral(),
     }),
     (e: unknown) =>
-      code("collateral_denied")(e) &&
-      ((e as C8sVerifyError).details.failures as string[]).includes(
-        "collateral tcb-info 00a06d080000 not current",
-      ),
+      namesExpiredRecord(e) &&
+      e instanceof C8sVerifyError &&
+      (e.details.failures as string[]).includes("collateral tcb-info 00a06d080000"),
   )
 })
 
@@ -282,63 +278,56 @@ test("verifyAttestation surfaces the TCB status on the result", async (t) => {
   await assert.rejects(verifyAttestation(bundle, nonce, base), code("collateral_required"))
 })
 
-// The hardware verifier's verdict is checked, not trusted: each stub below
+// The hardware verifier's result is checked, not trusted: each stub below
 // stands in for a verifier build that returned something it should not have.
 test("verifier answers that cannot be a sound verdict fail closed", async (t) => {
   pinClock(OCT_2026, t)
-  const real = async (envelope: string, policies: string, held: string) =>
-    JSON.parse(await verifyEnvelope(envelope, policies, held)) as Record<string, unknown>
+  const real = verifyHardware as (request: unknown) => Promise<HardwareResult>
+  const withoutFirmware = async (request: unknown) => {
+    const out: Partial<HardwareResult> = { ...(await real(request)) }
+    delete (out as { firmware?: unknown }).firmware
+    return out
+  }
   const cases: {
     name: string
-    verify: Verifiers["verify"]
+    verify: (request: unknown) => Promise<unknown>
     want: string
     message: string
   }[] = [
     {
       name: "collateral the verifier still lacks",
-      verify: () => {
-        throw Object.assign(new Error("needs https://pcs.example/tcb"), {
-          kind: "collateral_unavailable",
-        })
-      },
+      verify: () =>
+        Promise.reject(
+          Object.assign(new Error("needs the TCB info"), {
+            kind: "collateral_required",
+          }),
+        ),
       want: "collateral_required",
       message: "the verifier lacks collateral",
     },
     {
-      name: "a verdict for another platform",
-      verify: async (...args) =>
-        JSON.stringify({
-          ...(await real(...args)),
-          platform: "az-tdx",
-        }),
+      name: "a result for another platform",
+      verify: async (request) => ({
+        ...(await real(request)),
+        platform: "az-tdx",
+      }),
       want: "verification_failed",
       message: "unexpected platform az-tdx",
     },
     {
-      name: "a passing verdict without a TCB status",
-      verify: async (...args) =>
-        JSON.stringify({
-          ...(await real(...args)),
-          tcb_status: null,
-        }),
+      name: "a passing result without a TCB status",
+      verify: withoutFirmware,
       want: "collateral_denied",
       message: "evaluated no TDX TCB status",
     },
   ]
   for (const c of cases) {
     await assert.rejects(
-      verifyEvidenceWith(
-        {
-          collateralNeeded,
-          verify: c.verify,
-        },
-        await evidence(),
-        {
-          platform: "tdx",
-          tdxImage: TDX_IMAGE,
-          tdxCollateral: collateral(),
-        },
-      ),
+      verifyEvidenceWith(c.verify as VerifyHardware, await evidence(), {
+        platform: "tdx",
+        tdxImage: TDX_IMAGE,
+        tdxCollateral: collateral(),
+      }),
       (e: unknown) => code(c.want)(e) && (e as Error).message.includes(c.message),
       c.name,
     )
@@ -346,10 +335,12 @@ test("verifier answers that cannot be a sound verdict fail closed", async (t) =>
 })
 
 test("enforceTdxTcb refuses a status outside the accepted set and a missing one", () => {
-  const tcb = {
-    tcb_status: "OutOfDate",
+  const tcb: FirmwareAssessment = {
     fmspc: "00a06d080000",
-    advisory_ids: ["INTEL-SA-1"],
+    status: "OutOfDate",
+    moduleStatus: "OutOfDate",
+    qeStatus: "UpToDate",
+    advisoryIds: ["INTEL-SA-1"],
   }
   assert.deepEqual(enforceTdxTcb(tcb, ["UpToDate", "OutOfDate"]), {
     status: "OutOfDate",
@@ -359,13 +350,14 @@ test("enforceTdxTcb refuses a status outside the accepted set and a missing one"
   assert.throws(() => enforceTdxTcb(tcb, ["UpToDate"]), code("tcb_denied"))
   const below = {
     ...tcb,
-    tcb_status: "NoMatchingLevel",
-  }
+    status: "NoMatchingLevel",
+  } as unknown as FirmwareAssessment
   assert.throws(
     () => enforceTdxTcb(below, ["UpToDate", "OutOfDate"]),
     (e: unknown) =>
       code("tcb_denied")(e) && (e as C8sVerifyError).details.status === "NoMatchingLevel",
   )
-  assert.throws(() => enforceTdxTcb(null, ["UpToDate"]), code("collateral_denied"))
+  const absent = null as unknown as undefined
+  assert.throws(() => enforceTdxTcb(absent, ["UpToDate"]), code("collateral_denied"))
   assert.throws(() => enforceTdxTcb(undefined, ["UpToDate"]), code("collateral_denied"))
 })

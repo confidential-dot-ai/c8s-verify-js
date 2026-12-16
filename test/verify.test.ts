@@ -11,7 +11,6 @@ import {
   verifyEvidence as verifyEvidenceAnyTime,
   verifyEvidenceWith as verifyEvidenceWithAnyTime,
   type AttestationBundle,
-  type Verifiers,
   type VerifyEvidenceOptions,
   type VerifyPolicy,
 } from "../src/verify.js"
@@ -22,7 +21,12 @@ import { verifySnpEvidence, type SnpEvidence } from "../src/index.js"
 import { DEMO_MEASUREMENTS } from "../demo/config.js"
 import { buildBundle, loadFixtures, quoting as quotingRtmr3, TEST_ROUTE_DIGEST } from "./helpers.js"
 import { fixtureCollateral, OCT_2026, pinClock } from "./collateral.js"
-import { collateralNeeded, verifyEnvelope as verifyEnvelopeWasm } from "../src/wasm-loader.js"
+import {
+  verifyHardware,
+  type HardwareRequest,
+  type HardwareResult,
+} from "@confidential.ai/attestation-js"
+import type { VerifyHardware } from "../src/hardware.js"
 
 import {
   base64ToBytes,
@@ -44,7 +48,7 @@ import {
   mintSelfSigned,
   OID_15_DER,
 } from "./mint-cert.js"
-import type { Evidence } from "../src/hcl.js"
+import type { Evidence } from "../src/evidence-types.js"
 
 pinClock(OCT_2026)
 
@@ -58,7 +62,7 @@ const verifyAttestation = (
   ek?: Uint8Array,
 ) => verifyAttestationAnyTime(bundle, nonce, withCollateral(p), ek)
 const verifyAttestationWith = (
-  v: Verifiers,
+  v: VerifyHardware,
   bundle: AttestationBundle,
   nonce: Uint8Array,
   p: VerifyPolicy,
@@ -66,10 +70,15 @@ const verifyAttestationWith = (
 ) => verifyAttestationWithAnyTime(v, bundle, nonce, withCollateral(p), ek)
 const verifyEvidence = (evidence: Evidence, o: VerifyEvidenceOptions) =>
   verifyEvidenceAnyTime(evidence, withCollateral(o))
-const verifyEvidenceWith = (v: Verifiers, evidence: Evidence, o: VerifyEvidenceOptions) =>
+const verifyEvidenceWith = (v: VerifyHardware, evidence: Evidence, o: VerifyEvidenceOptions) =>
   verifyEvidenceWithAnyTime(v, evidence, withCollateral(o))
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures")
+
+/** The hardware verifier, its result rewritten by `edit`. */
+function answeringWith(edit: (out: HardwareResult) => unknown): VerifyHardware {
+  return (async (request: HardwareRequest) => edit(await verifyHardware(request))) as VerifyHardware
+}
 
 function policy(meshCaPem: string, overrides: Partial<VerifyPolicy> = {}): VerifyPolicy {
   return {
@@ -408,14 +417,13 @@ test("soft mode on bare SNP reports a report_data that binds the transcript", as
     },
   ]
   for (const c of cases) {
-    const binding: Verifiers = {
-      collateralNeeded,
-      async verify(envelope, policies, collateral) {
-        const out = JSON.parse(await verifyEnvelopeWasm(envelope, policies, collateral))
-        out.claims.report_data = c.reportData
-        return JSON.stringify(out)
+    const binding = answeringWith((out) => ({
+      ...out,
+      claims: {
+        ...out.claims,
+        reportData: c.reportData,
       },
-    }
+    }))
     const r = await verifyAttestationWith(binding, bundle, nonce, policy(meshCaPem))
     assert.equal(r.reportDataMatch, c.want, c.name)
     assert.equal(r.identityBound, c.want, c.name)
@@ -740,8 +748,8 @@ test("a policy rejection names the most significant rule and carries every broke
     (e: unknown) =>
       e instanceof C8sVerifyError &&
       e.code === "report_data_mismatch" &&
-      (e.details.failures as string[]).join() === "report_data_match,launch_digest_match" &&
-      (e.details.result as { passed: boolean }).passed === false,
+      [...(e.details.failures as string[])].sort().join() ===
+        "launch_digest_match,report_data_match",
   )
 })
 
@@ -916,25 +924,12 @@ async function stampFor(name: string): Promise<Uint8Array> {
  * The hardware verifier, with the report bound to the check's transcript: the
  * recorded fixtures predate it, and a derived mesh CA needs the binding.
  */
-const transcriptBound: Verifiers = {
-  collateralNeeded,
-  async verify(envelope, policiesJson, collateral) {
-    const policies = JSON.parse(policiesJson) as Record<string, Record<string, unknown>>
-    const [platform] = Object.keys(policies)
-    const { report_data, ...params } = policies[platform]
-    const out = JSON.parse(
-      await verifyEnvelopeWasm(
-        envelope,
-        JSON.stringify({
-          [platform]: params,
-        }),
-        collateral,
-      ),
-    )
-    out.report_data_match = report_data === undefined ? null : true
-    return JSON.stringify(out)
-  },
-}
+const transcriptBound = (async (request: HardwareRequest) => {
+  const { challenge, ...requirements } = request.requirements as Record<string, unknown>
+  const out = await verifyHardware({ ...request, requirements })
+  const checks = challenge === undefined ? out.checks : [...out.checks, "report_data_match"]
+  return { ...out, checks } as HardwareResult
+}) as VerifyHardware
 
 test("requires an anchor: neither meshCaPem nor allowlist is a policy error", async () => {
   const nonce = generateNonce()
@@ -1600,17 +1595,12 @@ test("a swapped or absent declared generation fails even with no pin", async () 
 test("the declared generation accepts its VLEK chain", async () => {
   const nonce = generateNonce()
   const { bundle, meshCaPem } = await buildBundle(nonce)
-  const listing = (names: string[]): Verifiers => ({
-    collateralNeeded,
-    async verify(envelope, policies, collateral) {
-      const out = JSON.parse(await verifyEnvelopeWasm(envelope, policies, collateral))
-      out.collateral = names.map((name) => ({
-        name,
-        current: true,
-      }))
-      return JSON.stringify(out)
-    },
-  })
+  const chain = (generation: string) =>
+    answeringWith((out) => ({
+      ...out,
+      generation,
+      endorsementKey: "VLEK",
+    }))
   for (const pin of [undefined, "genoa"]) {
     const p = policy(
       meshCaPem,
@@ -1620,18 +1610,18 @@ test("the declared generation accepts its VLEK chain", async () => {
             generation: pin,
           },
     )
-    const r = await verifyAttestationWith(listing(["amd-crl genoa vlek"]), bundle, nonce, p)
+    const r = await verifyAttestationWith(chain("Genoa"), bundle, nonce, p)
     assert.equal(r.ok, true)
     await assert.rejects(
-      () => verifyAttestationWith(listing(["amd-crl milan vlek"]), bundle, nonce, p),
+      () => verifyAttestationWith(chain("Milan"), bundle, nonce, p),
       (e: unknown) => e instanceof C8sVerifyError && e.code === "verification_failed",
     )
   }
-  // The suffix is the verifier's, never the declaration's.
+  // The key type is the verifier's, never the declaration's.
   await assert.rejects(
     () =>
       verifyAttestationWith(
-        listing(["amd-crl genoa vlek"]),
+        chain("Genoa"),
         {
           ...bundle,
           generation: "genoa vlek",
@@ -2088,7 +2078,7 @@ interface Quoted {
   initDataMatch?: boolean | null
 }
 
-function quoting(q: Quoted): Verifiers {
+function quoting(q: Quoted): VerifyHardware {
   const rtmr3 = bytesToHex(
     (q.history ?? []).reduce((reg, d) => extendRegister(reg, d), hexToBytes(TDX_RTMR3)),
   )

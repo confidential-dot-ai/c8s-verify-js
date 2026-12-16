@@ -11,8 +11,8 @@ import { readFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 import { dirname, join } from "node:path"
 
-import { verifyEvidence } from "../src/verify.js"
-import { heldCollateral } from "../src/collateral.js"
+import type { HardwareRequest } from "@confidential.ai/attestation-js"
+import { verifyEvidence, verifyEvidenceWith } from "../src/verify.js"
 import { C8sVerifyError } from "../src/errors.js"
 import type { Evidence } from "../src/evidence-types.js"
 import { hardwareVerify, OCT_2026, pinClock, snpCrl } from "./collateral.js"
@@ -116,37 +116,49 @@ test("minTcb on a TDX platform is rejected rather than silently dropped", async 
 
 // --- snpCrl: required, and it must positively verify ---
 
+const missingMilanCrl = (e: unknown) =>
+  code("collateral_required")(e) &&
+  String((e as C8sVerifyError).details.missing).endsWith("/vcek/v1/Milan/crl")
+
+const failed = (c: string, failure: string) => (e: unknown) =>
+  code(c)(e) && ((e as C8sVerifyError).details.failures as string[]).includes(failure)
+
 test("without snpCrl verification fails with collateral_required", async () => {
   await assert.rejects(
     verifyEvidence(await cocoEvidence(), {
       ...base,
       snpCrl: undefined,
     }),
-    (e: unknown) =>
-      code("collateral_required")(e) &&
-      String((e as C8sVerifyError).details.missing).endsWith("/vcek/v1/Milan/crl"),
+    missingMilanCrl,
   )
 })
 
-test("an unparseable or foreign snpCrl fails as not genuine", async () => {
-  for (const crl of [new Uint8Array(64).fill(0xab), snpCrl("genoa")]) {
-    await assert.rejects(
-      verifyEvidence(await cocoEvidence(), {
-        ...base,
-        snpCrl: crl,
-      }),
-      code("verification_failed"),
-    )
-  }
+test("an unparseable snpCrl fails as not genuine", async () => {
+  await assert.rejects(
+    verifyEvidence(await cocoEvidence(), {
+      ...base,
+      snpCrl: new Uint8Array(64).fill(0xab),
+    }),
+    code("verification_failed"),
+  )
+})
+
+// Without a generation, the CRL for the chain is picked by its issuer.
+test("another generation's snpCrl leaves the chain's CRL missing", async () => {
+  await assert.rejects(
+    verifyEvidence(await cocoEvidence(), {
+      ...base,
+      snpCrl: snpCrl("genoa"),
+    }),
+    missingMilanCrl,
+  )
 })
 
 test("an expired snpCrl fails as collateral_denied", async (t) => {
   pinClock(new Date("2027-10-20T00:00:00Z"), t)
   await assert.rejects(
     verifyEvidence(await cocoEvidence(), base),
-    (e: unknown) =>
-      code("collateral_denied")(e) &&
-      ((e as C8sVerifyError).details.failures as string[]).includes("collateral amd-crl milan"),
+    failed("collateral_denied", "collateral amd-crl milan"),
   )
 })
 
@@ -156,80 +168,60 @@ test("an snpCrl inside attestation-rs's grace window fails as collateral_denied"
   pinClock(new Date("2026-11-10T00:00:00Z"), t)
   await assert.rejects(
     verifyEvidence(await cocoEvidence(), base),
-    (e: unknown) =>
-      code("collateral_denied")(e) &&
-      ((e as C8sVerifyError).details.failures as string[]).includes(
-        "collateral amd-crl milan not current",
-      ),
+    failed("collateral_denied", "collateral amd-crl milan"),
   )
 })
 
 // The two lists are separate collateral: a VCEK CRL must never stand in for
 // the VLEK one, nor the other way round.
-test("snpCrl answers the VCEK CRL URL only, snpVlekCrl the VLEK one", () => {
-  const vcek = "https://kdsintf.amd.com/vcek/v1/Genoa/crl"
-  const vlek = "https://kdsintf.amd.com/vlek/v1/Genoa/crl"
-  const chain = "https://kdsintf.amd.com/vcek/v1/Genoa/cert_chain"
-  const crl = snpCrl("genoa")
-  const body = Buffer.from(crl).toString("base64")
+test("snpCrl reaches the verifier as the VCEK CRL only, snpVlekCrl as the VLEK one", async () => {
+  const vcek = snpCrl("genoa")
+  const vlek = snpCrl("milan")
   const cases = [
     {
-      name: "VCEK CRL from snpCrl",
-      url: vcek,
       held: {
-        snpCrl: crl,
+        snpCrl: vcek,
       },
-      ok: true,
+      want: {
+        snpCrl: vcek,
+      },
     },
     {
-      name: "VLEK CRL from snpVlekCrl",
-      url: vlek,
       held: {
-        snpVlekCrl: crl,
+        snpVlekCrl: vlek,
       },
-      ok: true,
+      want: {
+        snpVlekCrl: vlek,
+      },
     },
     {
-      name: "VLEK CRL from snpCrl",
-      url: vlek,
       held: {
-        snpCrl: crl,
+        snpCrl: vcek,
+        snpVlekCrl: vlek,
       },
-      ok: false,
-    },
-    {
-      name: "VCEK CRL from snpVlekCrl",
-      url: vcek,
-      held: {
-        snpVlekCrl: crl,
+      want: {
+        snpCrl: vcek,
+        snpVlekCrl: vlek,
       },
-      ok: false,
-    },
-    {
-      name: "cert chain",
-      url: chain,
-      held: {
-        snpCrl: crl,
-        snpVlekCrl: crl,
-      },
-      ok: false,
     },
   ]
   for (const c of cases) {
-    if (c.ok) {
-      assert.deepEqual(
-        heldCollateral([c.url], c.held),
-        [
-          {
-            url: c.url,
-            body,
-          },
-        ],
-        c.name,
+    let seen: HardwareRequest | undefined
+    const capture = (request: HardwareRequest) => {
+      seen = request
+      return Promise.reject(
+        Object.assign(new Error("captured"), {
+          kind: "verification_failed",
+        }),
       )
-    } else {
-      assert.throws(() => heldCollateral([c.url], c.held), code("collateral_required"), c.name)
     }
+    await assert.rejects(
+      verifyEvidenceWith(capture, await genoaEvidence(), {
+        platform: "snp",
+        ...c.held,
+      }),
+    )
+    assert.deepEqual(seen?.collateral, c.want, JSON.stringify(Object.keys(c.held)))
   }
 })
 

@@ -9,13 +9,13 @@ import { dirname, join } from "node:path"
 
 import { C8sClient as Client, type C8sClientOptions } from "../src/index.js"
 import {
-  injectVerifiers,
   verifyAttestation,
   verifyAttestLB as verifyAttestLBAnyTime,
   type AttestationBundle,
   type AttestLBOptions,
   type VerifyPolicy,
 } from "../src/verify.js"
+import { injectVerifier } from "../src/hardware.js"
 import { base64UrlToBytes, bytesToHex, hexToBytes } from "../src/base64.js"
 import { C8sVerifyError } from "../src/errors.js"
 import { generateNonce } from "../src/nonce.js"
@@ -167,7 +167,7 @@ test("attestLB GETs attest-lb with a fresh nonce and returns the verdict", async
     tdxImage: TDX_IMAGE,
     fetch: lbNode(urls),
   }
-  const client = injectVerifiers(
+  const client = injectVerifier(
     new Client({ ...fixtureCollateral("tdx"), ...opts }),
     quoting({
       rtmr3: () => "00".repeat(48),
@@ -227,7 +227,7 @@ test("attestLB re-fetches a mismatched route publication and raises the floor", 
   ) as RouteVectors
   const [r12, r13] = v.valid
   const { meshCaPem } = await buildLBBundle(generateNonce(), LEAF)
-  const client = injectVerifiers(
+  const client = injectVerifier(
     new Client({
       ...fixtureCollateral("tdx"),
       baseUrl: "http://lb.test",
@@ -257,7 +257,7 @@ test("attestLB retries once when the first route publication is below the floor"
   ) as RouteVectors
   const [r12, r13] = v.valid
   const { meshCaPem } = await buildLBBundle(generateNonce(), LEAF)
-  const client = injectVerifiers(
+  const client = injectVerifier(
     new Client({
       ...fixtureCollateral("tdx"),
       baseUrl: "http://lb.test",

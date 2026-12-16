@@ -18,7 +18,8 @@ import { generateNonce } from "../src/nonce.js"
 import { deriveChannel, generateXWingKeyPair } from "../src/keyagreement.js"
 import { cborDecode, cborEncode } from "../src/cbor.js"
 import type { WireRecord } from "../src/channel.js"
-import { injectVerifiers, type AttestationResult, type Verifiers } from "../src/verify.js"
+import type { AttestationResult } from "../src/verify.js"
+import { injectVerifier, type VerifyHardware } from "../src/hardware.js"
 import { extendRegister } from "../src/rtmr3.js"
 import { base64UrlToBytes, bytesToHex, hexToBytes } from "../src/base64.js"
 import type { XWingKeyPair } from "../src/keyagreement.js"
@@ -580,12 +581,12 @@ test("the c8s verify pins are validated at construction", () => {
 })
 
 /** The fixture TD's quote, reporting RTMR[3] as the pinned seed extended by MEASURED. */
-const measuring: Verifiers = quoting({
+const measuring: VerifyHardware = quoting({
   rtmr3: () => bytesToHex(extendRegister(hexToBytes(TDX_RTMR3), MEASURED)),
 })
 
 function measuringClient(opts: C8sClientOptions): C8sClient {
-  return injectVerifiers(new C8sClient(opts), measuring)
+  return injectVerifier(new C8sClient(opts), measuring)
 }
 
 /** A node that measures one policy, answering attest-pq for the request's nonce and key. */
@@ -650,7 +651,6 @@ test("connect fails closed on a policy rejection and carries its failures", asyn
       e instanceof C8sVerifyError &&
       e.code === "tcb_denied" &&
       (e.details.failures as string[]).includes("tcb_status_accepted") &&
-      (e.details.failures as string[]).includes("report_data_match") &&
-      (e.details.result as { passed: boolean }).passed === false,
+      (e.details.failures as string[]).includes("report_data_match"),
   )
 })

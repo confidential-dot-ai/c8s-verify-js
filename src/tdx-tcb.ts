@@ -1,7 +1,7 @@
-import type { FirmwareAssessment } from "@confidential.ai/attestation-js"
 // TDX TCB-status policy: the TCB levels the caller accepts, enforced by the
 // hardware verifier and checked again against its result.
 
+import type { FirmwareAssessment } from "@confidential.ai/attestation-js"
 import { fail } from "./errors.js"
 
 /**
@@ -46,13 +46,6 @@ export interface TdxTcbResult {
   advisoryIds: string[]
 }
 
-/** The `tcb_status` block of the WASM verifier's result. */
-export interface WasmTcbStatus {
-  tcb_status: string
-  fmspc: string
-  advisory_ids: string[]
-}
-
 /**
  * Validate the accepted TDX TCB statuses, failing closed on anything the
  * verifier could not enforce. Returns them, the default `["UpToDate"]` when
@@ -90,26 +83,21 @@ export function validateTdxTcbPolicy(
 }
 
 /**
- * Check the verdict's TCB status against the accepted ones. The verifier
- * enforces them already; a verdict without a status, or with one outside the
- * list, means it did not, and fails closed.
+ * Check the verdict's TCB statuses, at launch and current, against the
+ * accepted ones. The verifier enforces them already; a verdict without a
+ * status, or with one outside the list, means it did not, and fails closed.
  */
 export function enforceTdxTcb(
-  tcb: WasmTcbStatus | null | undefined,
+  firmware: FirmwareAssessment | undefined,
   accepted: readonly TdxTcbStatus[],
 ): TdxTcbResult {
-  if (tcb == null) {
+  if (firmware == null) {
     fail(
       "collateral_denied",
       "the verifier evaluated no TDX TCB status — refusing to report a TCB policy that was never enforced",
     )
   }
-  const status = tcb.tcb_status as TdxTcbStatus
-  const result = {
-    status,
-    fmspc: tcb.fmspc,
-    advisoryIds: tcb.advisory_ids ?? [],
-  }
+  const result = tdxTcbResult(firmware)
   const denied = unacceptedStatus(result, accepted)
   if (denied !== undefined) {
     fail(
@@ -123,7 +111,7 @@ export function enforceTdxTcb(
   return result
 }
 
-export function tdxTcbResult(firmware: FirmwareAssessment): TdxTcbResult {
+function tdxTcbResult(firmware: FirmwareAssessment): TdxTcbResult {
   const { status, currentStatus, fmspc } = firmware
   return {
     status,

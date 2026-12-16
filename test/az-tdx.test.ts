@@ -162,6 +162,19 @@ test("verifyEvidence(platform:az-tdx) passes with a matching freshness anchor", 
   assert.equal(res.reportDataMatch, true)
 })
 
+test("verifyEvidence(platform:az-tdx) refuses a matching anchor without measurements", async () => {
+  await assert.rejects(
+    verifyEvidence(await tdxEvidence(), {
+      platform: "az-tdx",
+      expectedReportData: NONCE,
+    }),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "measurement_incomplete" &&
+      (e.details.failures as string[]).includes("tpm_measurement_required"),
+  )
+})
+
 test("verifyEvidence(platform:az-tdx) warns (does not fail) when no anchor is supplied", async () => {
   const res = await verifyEvidence(await tdxEvidence(), {
     platform: "az-tdx",

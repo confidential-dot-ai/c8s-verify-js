@@ -42,7 +42,8 @@ import {
   verifyTAEvidence,
   type CAEvidence,
 } from "./ta-evidence.js"
-import type { Verifiers, VerifyEvidenceOptions } from "./verify.js"
+import type { VerifyEvidenceOptions } from "./verify.js"
+import type { VerifyHardware } from "./hardware.js"
 import { allowlistDigestHex, parseAllowlist } from "./workload.js"
 import { ecdsaDerToRaw } from "./x509.js"
 
@@ -658,7 +659,7 @@ export type CollateralPolicy = Pick<VerifyEvidenceOptions, "tdxCollateral" | "td
  * digest. `url` is the router's /.well-known/c8s prefix.
  */
 export async function publishedPolicy(
-  verifiers: Verifiers,
+  verify: VerifyHardware,
   f: typeof fetch,
   url: string,
   taImages: ImagePin[],
@@ -682,7 +683,7 @@ export async function publishedPolicy(
   if (evidence === undefined || now.getTime() / 1000 - evidence.issuedAt > REVERIFY_AGE) {
     evidence = readEvidence(await getBytes(f, `${url}/ca-evidence`))
     const { reportData } = checkEvidence(state, evidence, now)
-    await verifyTAEvidence(verifiers, state, taImages, evidence, reportData, collateral)
+    await verifyTAEvidence(verify, state, taImages, evidence, reportData, collateral)
     kept.evidence = evidence
   }
   // Kept evidence skips the quote check, but must still bind to this chain and stay fresh.

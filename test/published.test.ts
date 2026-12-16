@@ -15,7 +15,9 @@ import {
 import { C8sVerifyError } from "../src/errors.js"
 import { base64UrlToBytes } from "../src/base64.js"
 import { parseImages, publishedPolicy, type PublishedCache } from "../src/published.js"
-import { injectVerifiers, verifiersOf, verifyAttestation, type Verifiers } from "../src/verify.js"
+import { verifyAttestation } from "../src/verify.js"
+import { verifyHardware } from "@confidential.ai/attestation-js"
+import { injectVerifier, type VerifyHardware } from "../src/hardware.js"
 import { extendRegister } from "../src/rtmr3.js"
 import { launchSeed } from "../src/pins.js"
 import { hexToBytes } from "../src/base64.js"
@@ -78,7 +80,7 @@ const taImages = async () => parseImages(await read("ta-images.json"), "taImages
 
 async function derive(f: typeof fetch, at: Date, images?: ReturnType<typeof parseImages>) {
   return publishedPolicy(
-    verifiersOf({}),
+    verifyHardware,
     f,
     PREFIX,
     images ?? (await taImages()),
@@ -229,16 +231,7 @@ test("the Trust Authority's quote needs its collateral", async () => {
   const f = await served()
   const images = await taImages()
   await assert.rejects(
-    publishedPolicy(
-      verifiersOf({}),
-      f,
-      PREFIX,
-      images,
-      await read("operator-keys.pem"),
-      {},
-      {},
-      at,
-    ),
+    publishedPolicy(verifyHardware, f, PREFIX, images, await read("operator-keys.pem"), {}, {}, at),
     deniedWith(/collateral/),
   )
 })
@@ -253,7 +246,7 @@ test("a kept chain reads only new entries, and kept evidence is verified again w
     urls.length = 0
     const at = new Date((issued + minutes * 60) * 1000)
     await publishedPolicy(
-      verifiersOf({}),
+      verifyHardware,
       logged,
       PREFIX,
       await taImages(),
@@ -274,7 +267,7 @@ test("a page that does not extend the kept head fails and keeps the chain", asyn
   const real = JSON.parse(await read("log-from-0.json"))
   const kept: PublishedCache = {}
   await publishedPolicy(
-    verifiersOf({}),
+    verifyHardware,
     await served(),
     PREFIX,
     await taImages(),
@@ -295,7 +288,7 @@ test("a page that does not extend the kept head fails and keeps the chain", asyn
   )
   await assert.rejects(
     publishedPolicy(
-      verifiersOf({}),
+      verifyHardware,
       f,
       PREFIX,
       await taImages(),
@@ -417,7 +410,7 @@ async function syntheticCluster(listed = "") {
   const { evidence: quote } = JSON.parse(
     await readFile(join(FIX, "..", "c8s-verify-v1", "tdx-bundle.json"), "utf8"),
   )
-  const verifiers: Verifiers = quoting({
+  const verifiers: VerifyHardware = quoting({
     rtmr3: (pin) => pin ?? hex(extendRegister(hexToBytes(nodeSeed), seedDigest)),
   })
   const urls: string[] = []
@@ -526,7 +519,7 @@ test("createPublishedClient connects using the cluster's published pins", async 
     fetch: c.fetch,
     ...SYNTHETIC,
   })
-  const session = await injectVerifiers(client, c.verifiers).connect()
+  const session = await injectVerifier(client, c.verifiers).connect()
   assert.equal(session.attestation.verdict, "verified")
   assert.equal(session.attestation.routeDigest, sha256hex("m1"))
 })
@@ -597,7 +590,7 @@ test("connect reads the routes entry the router applied after the chain was read
     fetch: c.fetch,
     ...SYNTHETIC,
   })
-  const session = await injectVerifiers(client, c.verifiers).connect()
+  const session = await injectVerifier(client, c.verifiers).connect()
   assert.equal(session.attestation.verdict, "verified")
   assert.equal(session.attestation.routeDigest, sha256hex("m2"))
   assert.deepEqual(c.urls, [
@@ -620,7 +613,7 @@ test("taCollateral judges the Trust Authority's quote, apart from the router's",
   })
   c.routes("m1")
   const client = (opts: Partial<C8sClientOptions>) =>
-    injectVerifiers(
+    injectVerifier(
       new C8sClient({
         baseUrl: "https://router.test",
         taImages: c.image({}),

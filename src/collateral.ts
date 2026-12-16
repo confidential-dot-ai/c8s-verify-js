@@ -1,8 +1,7 @@
-// Vendor collateral the caller supplies, handed to the WASM verifier as the
-// responses to the URLs it names. WASM does no network I/O, and neither AMD
-// KDS nor Intel PCS sends CORS headers, so the caller fetches them.
+// Vendor collateral the caller supplies. The verifier does no network I/O,
+// and neither AMD KDS nor Intel PCS sends CORS headers, so the caller
+// fetches them.
 
-import { bytesToBase64, utf8ToBytes } from "./base64.js"
 import { fail } from "./errors.js"
 
 /**
@@ -29,14 +28,6 @@ export interface TdxCollateral {
   pckCrlIssuerChain: string
   /** Intel SGX Root CA CRL: DER bytes or a PEM string. */
   rootCaCrl: string | Uint8Array
-}
-
-/** A vendor response as the WASM verifier takes it. */
-export interface HeldResponse {
-  url: string
-  /** Standard base64 of the body. */
-  body: string
-  issuer_chain?: string
 }
 
 /** The vendor collateral a caller supplies. */
@@ -105,76 +96,4 @@ export function validateCollateral(
       fail("invalid_request", `tdxCollateral.${field} must be a non-empty PEM string`)
     }
   }
-}
-
-function base64(v: string | Uint8Array): string {
-  return bytesToBase64(typeof v === "string" ? utf8ToBytes(v) : v)
-}
-
-/**
- * The caller's collateral as responses to the URLs the verifier `needed`,
- * matched by URL shape. A needed URL the caller supplied nothing for fails
- * with `collateral_required`: the verdict cannot be reached without it.
- */
-export function heldCollateral(needed: string[], c: CallerCollateral): HeldResponse[] {
-  const held: HeldResponse[] = []
-  const missing: string[] = []
-  for (const url of needed) {
-    const piece = responseFor(url, c)
-    if (piece === undefined) {
-      missing.push(url)
-    } else {
-      held.push({ url, ...piece })
-    }
-  }
-  if (missing.length > 0) {
-    fail(
-      "collateral_required",
-      `the verifier needs collateral the evidence does not carry and the policy does not supply: ${missing.join(", ")}`,
-      {
-        details: { missing },
-      },
-    )
-  }
-  return held
-}
-
-function responseFor(url: string, c: CallerCollateral): Omit<HeldResponse, "url"> | undefined {
-  const amd = /^https:\/\/kdsintf\.amd\.com\/(vcek|vlek)\/v1\/[A-Za-z]+\/crl$/.exec(url)
-  if (amd) {
-    const crl = amd[1] === "vcek" ? c.snpCrl : c.snpVlekCrl
-    return (
-      crl && {
-        body: bytesToBase64(crl),
-      }
-    )
-  }
-  const tdx = c.tdxCollateral
-  if (tdx === undefined) {
-    return undefined
-  }
-  if (/\/tdx\/certification\/v4\/tcb\?fmspc=[0-9a-fA-F]{12}$/.test(url)) {
-    return {
-      body: base64(tdx.tcbInfo),
-      issuer_chain: tdx.tcbInfoIssuerChain,
-    }
-  }
-  if (url.endsWith("/tdx/certification/v4/qe/identity")) {
-    return {
-      body: base64(tdx.qeIdentity),
-      issuer_chain: tdx.qeIdentityIssuerChain,
-    }
-  }
-  if (/\/sgx\/certification\/v4\/pckcrl\?ca=(platform|processor)$/.test(url)) {
-    return {
-      body: base64(tdx.pckCrl),
-      issuer_chain: tdx.pckCrlIssuerChain,
-    }
-  }
-  if (url.endsWith("/IntelSGXRootCA.der")) {
-    return {
-      body: base64(tdx.rootCaCrl),
-    }
-  }
-  return undefined
 }

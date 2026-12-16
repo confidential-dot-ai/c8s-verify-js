@@ -10,7 +10,6 @@ import {
   enforceTdxImagePins,
   verifyEvidence as verifyEvidenceAnyTime,
   type VerifyEvidenceOptions,
-  type WasmVerifyResult,
 } from "../src/verify.js"
 import type { HardwareResult } from "../src/hardware.js"
 import { C8sVerifyError } from "../src/errors.js"
@@ -223,7 +222,7 @@ test('verifyEvidence platform:"tdx" accepts a matching RTMR[3] pin', async () =>
     expectedRtmr3: TDX_RTMR3,
   })
   assert.equal(res.ok, true)
-  assert.equal((res.claims.platform_data as Record<string, unknown>).rtmr_3, TDX_RTMR3)
+  assert.equal(res.claims.platform_data.rtmr_3, TDX_RTMR3)
 })
 
 test('verifyEvidence platform:"tdx" denies a wrong RTMR[3] pin', async () => {
@@ -466,68 +465,52 @@ test("a partial or malformed tuple is refused with invalid_request", async () =>
 // verifier build whose claims omit the registers cannot vouch for the pin.
 // Real evidence always carries them, so the fail-closed paths are exercised
 // directly on hand-built results.
-test("enforceTdxImagePins fails closed on absent or malformed register claims", () => {
-  const base = {
-    platform: "tdx",
-    passed: true,
-    report_data_match: null,
+/** A hand-built TDX result whose claims carry `platformData`, if any. */
+function tdxResult(platformData?: Record<string, unknown>): HardwareResult {
+  const claims = {
+    launchDigest: TDX_MRTD,
+    ...(platformData !== undefined ? { platformData } : {}),
   }
-  for (const claims of [
+  return {
+    platform: "tdx",
+    checks: [],
+    claims,
+  } as unknown as HardwareResult
+}
+
+test("enforceTdxImagePins fails closed on absent or malformed register claims", () => {
+  for (const platformData of [
+    undefined, // no platformData at all
+    {}, // registers absent
     {
-      launch_digest: TDX_MRTD,
-    }, // no platform_data at all
-    {
-      launch_digest: TDX_MRTD,
-      platform_data: {},
-    }, // registers absent
-    {
-      launch_digest: TDX_MRTD,
-      platform_data: {
-        rtmr_1: TDX_RTMR1,
-      },
+      rtmr_1: TDX_RTMR1,
     }, // rtmr_2 absent
     // present but not a comparable register encoding
     {
-      launch_digest: TDX_MRTD,
-      platform_data: {
-        rtmr_1: TDX_RTMR1.toUpperCase(),
-        rtmr_2: TDX_RTMR2,
-      },
+      rtmr_1: TDX_RTMR1.toUpperCase(),
+      rtmr_2: TDX_RTMR2,
     },
     {
-      launch_digest: TDX_MRTD,
-      platform_data: {
-        rtmr_1: "abcd",
-        rtmr_2: TDX_RTMR2,
-      },
+      rtmr_1: "abcd",
+      rtmr_2: TDX_RTMR2,
     },
     {
-      launch_digest: TDX_MRTD,
-      platform_data: {
-        rtmr_1: 7,
-        rtmr_2: TDX_RTMR2,
-      },
+      rtmr_1: 7,
+      rtmr_2: TDX_RTMR2,
     },
   ]) {
-    const result: WasmVerifyResult = { ...base, claims }
     assert.throws(
-      () => enforceTdxImagePins(result, TDX_IMAGE),
+      () => enforceTdxImagePins(tdxResult(platformData), TDX_IMAGE),
       (e: unknown) => e instanceof C8sVerifyError && e.code === "rtmr_denied",
-      `claims ${JSON.stringify(claims).slice(0, 80)}… must fail closed`,
+      `platformData ${JSON.stringify(platformData)?.slice(0, 80)}… must fail closed`,
     )
   }
   // The same helper passes on well-formed matching claims.
   const ok = enforceTdxImagePins(
-    {
-      ...base,
-      claims: {
-        launch_digest: TDX_MRTD,
-        platform_data: {
-          rtmr_1: TDX_RTMR1,
-          rtmr_2: TDX_RTMR2,
-        },
-      },
-    },
+    tdxResult({
+      rtmr_1: TDX_RTMR1,
+      rtmr_2: TDX_RTMR2,
+    }),
     TDX_IMAGE,
   )
   assert.deepEqual(ok, [`1:${TDX_RTMR1}`, `2:${TDX_RTMR2}`])
@@ -584,18 +567,10 @@ test("measured-policy replay matches the Go golden vector", async () => {
   }
 })
 
-function rtmr3Result(rtmr3: string): WasmVerifyResult {
-  return {
-    platform: "tdx",
-    passed: true,
-    report_data_match: null,
-    claims: {
-      launch_digest: TDX_MRTD,
-      platform_data: {
-        rtmr_3: rtmr3,
-      },
-    },
-  }
+function rtmr3Result(rtmr3: string): HardwareResult {
+  return tdxResult({
+    rtmr_3: rtmr3,
+  })
 }
 
 test("enforceRtmr3Pin replays the measured policies from the pinned seed", async () => {
