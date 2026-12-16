@@ -607,9 +607,7 @@ export class C8sClient {
    * verdict's `servingLeafSha256` is what the caller pins on its own TLS
    * connections, which therefore needs a transport that exposes the server
    * certificate (not browser or Workers `fetch()`). The verdict may be cached
-   * and shared; send its route digest (and the workload stamp's allowlist
-   * digest) as `X-C8s-Expect-Route` / `X-C8s-Expect-Allowlist` so the router
-   * refuses requests once it no longer matches.
+   * and shared across requests on a bounded TTL.
    *
    * @param observedServingLeafSha256 the SHA-256 of the leaf the caller saw
    *   when it fetched the bundle, when its transport exposes it; the bundle
