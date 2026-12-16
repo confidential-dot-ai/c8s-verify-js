@@ -21,8 +21,11 @@ and its collateral. Its fixed report data cannot bind a fresh key exchange, so t
 uses `requireFreshness: false`. Its `ta_cert_pem` contains the test router leaf
 (`demo/fixtures/ta-leaf.crt`) followed by the test CA (`mesh-ca.crt`).
 The client verifies the signature made with `ta-leaf.key` and uses the
-transcript hash as the HKDF salt for the channel keys. Expect a freshness
+transcript hash as the HKDF salt for the session secrets. Expect a freshness
 warning and `identityBound: false` even when the encrypted echo succeeds.
+The mock runs the router's end of the tunnel with its replay window, and
+`POST /v1/stream` through the tunnel returns three server-sent events, one
+frame each, 100 ms apart.
 The recorded hardware report provides no evidence for this session's keys.
 Unit tests use `mesh-ca.key` to mint leaves with specific workload and sandbox
 extensions.
@@ -75,7 +78,7 @@ const client = createPinnedClient({
 const session = await client.connect();
 console.log(session.attestation.measurement, session.attestation.routeDigest);
 const response = await session.fetch(process.env.ROUTE_PATH);
-console.log(response.status, response.text());
+console.log(response.status, await response.text());
 JS
 ```
 
@@ -95,6 +98,9 @@ response against the test backend's expected status and body.
 | `route_denied` | The router applied a manifest outside your `routeDigests` pin set, or other than the one it publishes even after a re-fetch; during a rollout, connect again. |
 | `route_manifest_unavailable` with `details.status` 404 | Route publication is off on the router, or it has applied no manifest yet. |
 | `route_manifest_invalid` | The publication body is not a `{"manifest", "token"}` envelope, or exceeds 4 MiB. |
+| `channel_error` with `details.status` 400 on every tunnel request | The router runs the earlier tunnel record layer; this client needs record layer v2. |
+| `channel_error` with `details.code` `request_replayed` | The router already accepted this request ID, or the request's timestamp trails the newest it accepted by 120 seconds or more; check the clocks of every holder of the session. |
+| `channel_error` with `details.ended` | The session ended (`closed`, `expired`, or the router's code); call `connect()` again. |
 | `route_unmatched` | The attested manifest routes no backend for the request's `Host` and path; connect again to attest the current manifest. |
 | `route_manifest_denied` | With `details.reason` `below_floor`: a router replica still serves a revision below `routeFloor` (the client already retried once), or the manifest was rolled back. With `revision_conflict`: the accepted revision now has another digest. A message naming the alg means the token was signed with an algorithm that does not match your key's curve, which c8s accepts; re-sign it with the matching one. Otherwise the token does not verify under your `routeOperatorKeys` on the matching curve, its claims do not cover this manifest, or the manifest fails the `c8s.routes/v1` schema. |
 | `collateral_required` | The verifier needs collateral you did not pass; `details.missing` lists the vendor URLs. Pass `snpCrl` for a `vcek` CRL URL, `snpVlekCrl` for a `vlek` one, or `tdxCollateral` for that FMSPC on `tdx` and `az-tdx`. |
