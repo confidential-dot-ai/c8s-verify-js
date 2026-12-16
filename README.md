@@ -522,8 +522,9 @@ Know what you hand out:
   clock.
 
 [`examples/cloudflare-worker/`](examples/cloudflare-worker/#shared-session-worker)
-runs the handshake on a cron, keeps the shared session in KV and sends through
-a holder at request time.
+runs the handshake in Node once a minute, keeps the shared session in KV and
+sends through a holder in a Worker. The handshake itself does not run on
+Workers: the ML-KEM package compiles its WASM at runtime, which Workers forbid.
 
 ## Verifying from what the router publishes
 

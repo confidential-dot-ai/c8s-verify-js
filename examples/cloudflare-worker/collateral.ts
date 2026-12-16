@@ -1,4 +1,4 @@
-// Intel PCS collateral for the TDX verifier, shared by both Workers.
+// Intel PCS collateral for the TDX verifier, shared by worker.ts and refresh-session.ts.
 
 import type { TdxCollateral } from "@confidential.ai/c8s-verify";
 

@@ -1,14 +1,15 @@
 # Cloudflare Worker examples (`attest-lb` or a shared `attest-pq` session)
 
-Two reference Cloudflare Workers verify a C8s cluster in the background on a
-1-minute Cron Trigger and keep the result in Cloudflare KV:
+Two reference Cloudflare Workers verify a C8s cluster in the background, once
+a minute, and keep the result in Cloudflare KV:
 
-- `worker.ts` (`cloudflare.config.ts`) runs `attestLB()`, caches the verdict,
-  and gates plain `fetch()` requests on its TTL. Forwarded traffic relies on
-  Web PKI.
-- `tunnel-worker.ts` (`tunnel.config.ts`) runs `connect({ shareable: true })`,
-  stores the shared session, and sends every request through it with the
-  holder entry point. Forwarded traffic is sealed to the router's TEE. See
+- `worker.ts` (`cloudflare.config.ts`) runs `attestLB()` on a Cron Trigger,
+  caches the verdict, and gates plain `fetch()` requests on its TTL.
+  Forwarded traffic relies on Web PKI.
+- `tunnel-worker.ts` (`tunnel.config.ts`) sends every request through a shared
+  attest-pq session with the holder entry point; `refresh-session.ts` runs
+  `connect({ shareable: true })` outside Workers and stores the session in KV.
+  Forwarded traffic is sealed to the router's TEE. See
   [Shared session Worker](#shared-session-worker).
 
 `worker.ts` sends traffic to the cluster only while the verification is fresh:
@@ -175,48 +176,51 @@ cryptographically bound channel over `fetch()` should use `attest-pq`
 
 `tunnel-worker.ts` closes the gap above: Workers `fetch()` hides the peer
 certificate, so instead of pinning the TLS leaf it seals each request into an
-attest-pq session that the cron verified.
+attest-pq session that `refresh-session.ts` verified.
 
-1. Create a second KV namespace and put its ID in `tunnel.config.ts`.
-2. Set `UPSTREAM_BASE_URL`, `FMSPC` and `PCK_CA` there, as above, next to the
-   same `pins.ts`.
-3. Deploy it as its own Worker from `tunnel.config.ts`, on a Workers Paid plan.
+1. Create a second KV namespace and put its ID in `tunnel.config.ts`, with
+   `UPSTREAM_BASE_URL`.
+2. Deploy the Worker from `tunnel.config.ts`. It loads no WASM.
+3. Next to the same `pins.ts`, run `refresh-session.ts` once a minute from a
+   scheduler of yours (cron, a systemd timer) on Node 20.19 or later, with
+   `UPSTREAM_BASE_URL`, `FMSPC`, `PCK_CA`, `CF_ACCOUNT_ID`, `KV_NAMESPACE_ID`
+   and `CF_API_TOKEN` (a token allowed to write that namespace) set.
 
-The scheduled handler verifies the router with
+`refresh-session.ts` verifies the router with
 `createPublishedClient(...).connect({ shareable: true })` and writes
-`session.share()` to KV key `c8s:session`. The fetch handler reads that key,
-opens it with `openHolder` from `@confidential.ai/c8s-verify/holder`, and
-streams the decrypted response back. It answers 503 with:
+`session.share()` to KV key `c8s:session` through the Cloudflare API. The
+Worker reads that key, opens it with `openHolder` from
+`@confidential.ai/c8s-verify/holder`, and streams the decrypted response
+back. It answers 503 with:
 
-- `session_missing` before the first cron run;
+- `session_missing` before the first refresh;
 - `session_invalid` when the KV value is not a live shared session;
 - `session_ended` once the router ended the session (HTTP 401
   `channel_error`, 503 `route_digest_changed` or `router_digest_changed`) or
   the session passed its 5-hour maximum age. The Worker fails closed on that
-  session until the next cron run stores a new one.
+  session until the next refresh stores a new one.
 
-A failure inside the tunnel otherwise returns `502 {"error":"tunnel_failed"}`.
+An upload over 8 MiB returns `413 {"error":"upload_too_large"}` unsent, and
+any other failure inside the tunnel `502 {"error":"tunnel_failed"}`.
 
 ### Limits
 
 - **Where the handshake runs.** `connect()` needs ML-KEM and the WASM
-  verifier, so the scheduled handler loads both and needs the Paid plan's CPU
-  limit. The fetch handler uses only the holder entry point, which
-  needs nothing but `fetch`, WebCrypto and streams. You can run the handshake
-  anywhere else that writes to the same KV key, such as a Node service, and
-  deploy a fetch-only Worker.
+  verifier. The ML-KEM package compiles its WASM at runtime, which Workers
+  forbid, so the handshake runs in Node. The Worker uses only the holder
+  entry point, which needs nothing but `fetch`, WebCrypto and streams.
 - **The KV namespace holds a secret.** The shared session's request secret
-  decrypts and forges all of the session's traffic, until the session ends.
-  Bind the namespace to this Worker only and keep it out of logs. The Worker
-  trusts the verdict of whoever wrote the key: anyone who can write it can
-  point the Worker at a session they hold.
+  decrypts and forges all of the session's traffic until the session ends.
+  Bind the namespace to this Worker only, scope the API token to it, and keep
+  both out of logs. The Worker trusts the verdict of whoever wrote the key:
+  anyone who can write it can point the Worker at a session they hold.
 - **Clocks.** Every holder stamps requests with its own clock, and the router
   refuses a request 120 seconds or more behind the newest it accepted on the
-  session. Holders' clocks, including the cron's, must agree within 120
-  seconds.
+  session. Holders' clocks must agree within 120 seconds.
 - **Idle sessions.** The router retires a session unused for 5 minutes (its
-  default). The 1-minute cron keeps a fresh one in KV, so an idle Worker fails
-  closed for at most about one cron interval plus KV propagation.
+  default). Refreshing once a minute keeps a fresh one in KV, so an idle
+  Worker fails closed for at most about one refresh interval plus KV
+  propagation.
 
 *(`examples/` is excluded from the root repo's `tsc`/`eslint` and is compiled
 by the Worker's own toolchain on deploy.)*
