@@ -17,8 +17,8 @@ import { Buffer } from "node:buffer"
 
 import { deriveSession, xwingEncapsulate, XWING_EK_BYTES } from "../src/keyagreement.js"
 import { MAX_REQUEST_BYTES } from "../src/tunnel.js"
-import { ReplayWindow, TunnelServer, type ResponseWriter } from "../src/tunnel-server.js"
-import { cborEncode, cborDecode, type CborValue } from "../src/cbor.js"
+import { TunnelServer, type ResponseWriter } from "../src/tunnel-server.js"
+import { cborEncode, type CborValue } from "../src/cbor.js"
 import {
   bytesToBase64Url,
   base64UrlToBytes,
@@ -90,7 +90,6 @@ async function genoaCrl(): Promise<Uint8Array> {
 // ---- session state ----------------------------------------------------------
 interface SessionEntry {
   server: TunnelServer
-  replay: ReplayWindow
   createdAt: number
 }
 const sessions = new Map<string, SessionEntry>()
@@ -272,7 +271,6 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
       const sessionIdB64 = bytesToBase64Url(sessionId)
       sessions.set(sessionIdB64, {
         server: new TunnelServer(sessionId, requestSecret),
-        replay: new ReplayWindow(4096),
         createdAt: Date.now(),
       })
       const bundle: Record<string, unknown> = {
@@ -285,6 +283,7 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         xwing_ek: body.xwing_ek,
         xwing_ct: bytesToBase64Url(ct),
         session_id: sessionIdB64,
+        session_max_age: TTL_MS / 1000,
       }
       return json(res, 200, bundle)
     }
@@ -317,47 +316,48 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
           message: "tunnel record exceeds 8 MiB; send a smaller request",
         })
       }
-      let opened: Awaited<ReturnType<TunnelServer["openRequest"]>>
-      let env: {
-        method?: string
-        path?: string
-        headers?: CborValue
-        body?: Uint8Array
-      }
-      try {
-        opened = await entry.server.openRequest(record)
-        env = cborDecode(opened.plaintext) as typeof env
-      } catch {
-        return json(res, 400, {
-          error: "channel_error",
+      // The router's rules: authenticate, decode, replay window, clock.
+      // Refusals after authentication are sealed.
+      const admission = await entry.server.accept(record)
+      if ("unsealed" in admission) {
+        return json(res, admission.unsealed.status, {
+          error: admission.unsealed.code,
           message: "decrypt failed",
         })
       }
-      const refused = entry.replay.accept(opened.id, opened.timestamp)
-      if (refused === "request_replayed") {
-        return json(res, 400, {
-          error: "request_replayed",
-          message: "request replayed or outside the replay window",
+      if ("refused" in admission) {
+        res.writeHead(200, {
+          "content-type": "application/octet-stream",
         })
+        return res.end(admission.refused)
       }
-      if (refused !== undefined) {
-        return json(res, 503, {
-          error: "tunnel_busy",
-          message: "too many recent requests for this session",
+      const { request: env, writer } = admission
+      // A request naming route digests is refused under any other manifest.
+      const routeDigest = hexToBytes(DEMO_ROUTE_DIGEST)
+      if (
+        env.expect?.route !== undefined &&
+        !env.expect.route.some((digest) => digest.every((b, i) => b === routeDigest[i]))
+      ) {
+        res.writeHead(200, {
+          "content-type": "application/octet-stream",
         })
+        return res.end(
+          await writer.refuse({
+            status: 503,
+            code: "route_digest_changed",
+            routeDigest,
+          }),
+        )
       }
-      const writer = await entry.server.respond(opened.id)
       // Mirror the router: exactly one sealed Host and no Upgrade, or 400; a
       // target not in origin form matches no route, 404.
-      const sealedNames = (Array.isArray(env.headers) ? env.headers : []).map((pair) =>
-        Array.isArray(pair) && typeof pair[0] === "string" ? pair[0].toLowerCase() : "",
-      )
+      const sealedNames = env.headers.map(([name]) => name.toLowerCase())
       const refusal: [number, string] | undefined =
         sealedNames.filter((name) => name === "host").length !== 1
           ? [400, "the sealed request must carry exactly one Host header"]
           : sealedNames.includes("upgrade")
             ? [400, "the tunnel does not carry protocol upgrades"]
-            : typeof env.path !== "string" || !env.path.startsWith("/")
+            : !env.path.startsWith("/")
               ? [404, "404 page not found"]
               : undefined
       if (refusal !== undefined) {
@@ -382,7 +382,7 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         }
         return res.end(await writer.finish())
       }
-      const body = env.body ?? new Uint8Array(0)
+      const body = env.body
       const reply = utf8ToBytes(
         `LB enclave received ${body.length} bytes over the over-encrypted channel for ` +
           `${env.method} ${env.path}: ${JSON.stringify(bytesToUtf8(body))}`,
@@ -393,10 +393,7 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         res,
         writer,
         200,
-        [
-          ["content-type", "text/plain; charset=utf-8"],
-          ...(Array.isArray(env.headers) ? env.headers : []),
-        ],
+        [["content-type", "text/plain; charset=utf-8"], ...env.headers],
         reply,
       )
     }

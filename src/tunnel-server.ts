@@ -1,11 +1,18 @@
 // The router's end of the attest-pq tunnel, record layer v2: open a sealed
-// request, refuse a replay, and seal the framed response. The mock router and
-// the tests use it; the package does not export it. Must match Go pkg/overenc
-// tunnel.go and replay.go.
+// request, refuse it under the replay and clock rules, and seal the framed
+// response or refusal. The mock router and the tests use it; the package does
+// not export it. Must match Go pkg/overenc tunnel.go, envelope.go and
+// replay.go.
 
 import { randomBytes, subtle } from "./crypto-env.js"
 import { bytesToHex, concatBytes } from "./base64.js"
 import { C8sVerifyError, fail } from "./errors.js"
+import {
+  decodeRequest,
+  encodeRefusal,
+  type Refusal,
+  type TunnelRequestEnvelope,
+} from "./envelope.js"
 import {
   FRAME_FINAL,
   FRAME_HEADER_BYTES,
@@ -32,19 +39,101 @@ export interface OpenedRequest {
   plaintext: Uint8Array
 }
 
-/** The server end of one session. */
+/** What {@link TunnelServer.accept} makes of a request body. */
+export type Admission =
+  /** Not authenticated: answer `status` with the JSON error envelope of `code`. */
+  | { unsealed: { status: number; code: string } }
+  /** Authenticated and refused: answer 200 with `refused`, a whole sealed response. */
+  | { refused: Uint8Array; refusal: Refusal }
+  /** Accepted: answer through `writer`. */
+  | { request: TunnelRequestEnvelope; opened: OpenedRequest; writer: ResponseWriter }
+
+export interface TunnelServerOptions {
+  /** The service clock, in Unix seconds. */
+  now?: () => number
+  /** The most request IDs the replay window remembers. */
+  maxIds?: number
+}
+
+/** The server end of one session. Not safe for concurrent use across an await of accept. */
 export class TunnelServer {
   private readonly sessionId: Uint8Array
+  private readonly now: () => number
+  readonly replay: ReplayWindow
 
   /** @param requestSecret the request secret as an HKDF key */
   constructor(
     sessionId: Uint8Array,
     private readonly requestSecret: CryptoKey,
+    opts: TunnelServerOptions = {},
   ) {
     if (sessionId.length !== SESSION_ID_BYTES) {
       fail("channel_error", `session id must be ${SESSION_ID_BYTES} bytes, got ${sessionId.length}`)
     }
     this.sessionId = sessionId.slice()
+    this.now = opts.now ?? (() => Date.now() / 1000)
+    this.replay = new ReplayWindow(opts.maxIds ?? 4096)
+  }
+
+  /**
+   * Apply the router's rules to a request body in order: authenticate it,
+   * decode its envelope, then the replay window and the clock rule.
+   */
+  async accept(body: Uint8Array, responseId?: Uint8Array): Promise<Admission> {
+    let opened: OpenedRequest
+    try {
+      opened = await this.openRequest(body)
+    } catch {
+      return {
+        unsealed: {
+          status: 400,
+          code: "channel_error",
+        },
+      }
+    }
+    const refuse = async (refusal: Refusal): Promise<Admission> => ({
+      refused: await (await this.respond(opened, responseId)).refuse(refusal),
+      refusal,
+    })
+    let request: TunnelRequestEnvelope
+    try {
+      request = decodeRequest(opened.plaintext)
+    } catch {
+      return refuse({
+        status: 400,
+        code: "channel_error",
+      })
+    }
+    const now = BigInt(Math.max(0, Math.floor(this.now())))
+    switch (this.replay.accept(opened.id, opened.timestamp, now)) {
+      case undefined:
+        return {
+          request,
+          opened,
+          writer: await this.respond(opened, responseId),
+        }
+      case "request_replayed":
+        return refuse({
+          status: 400,
+          code: "request_replayed",
+        })
+      case "request_expired":
+        return refuse({
+          status: 400,
+          code: "request_expired",
+        })
+      case "clock_skew":
+        return refuse({
+          status: 400,
+          code: "clock_skew",
+          time: Number(now),
+        })
+      case "replay_window_full":
+        return refuse({
+          status: 503,
+          code: "tunnel_busy",
+        })
+    }
   }
 
   /** Authenticate and decrypt a request body. */
@@ -55,7 +144,7 @@ export class TunnelServer {
     }
     const id = body.slice(0, REQUEST_ID_BYTES)
     const timestamp = new DataView(body.buffer, body.byteOffset).getBigUint64(REQUEST_ID_BYTES)
-    const key = await deriveRequestKey(this.requestSecret, id)
+    const key = await deriveRequestKey(this.requestSecret, id, timestamp)
     try {
       const plaintext = await subtle().decrypt(
         {
@@ -78,14 +167,14 @@ export class TunnelServer {
     }
   }
 
-  /** Start the response to request `id` under `responseId`, fresh unless a vector pins it. */
+  /** Start the response to `req` under `responseId`, fresh unless a vector pins it. */
   async respond(
-    id: Uint8Array,
+    req: OpenedRequest,
     responseId = randomBytes(RESPONSE_ID_BYTES),
   ): Promise<ResponseWriter> {
     return new ResponseWriter(
-      await deriveResponseKey(this.requestSecret, id, responseId),
-      responseAadPrefix(this.sessionId, id, responseId),
+      await deriveResponseKey(this.requestSecret, req.id, req.timestamp, responseId),
+      responseAadPrefix(this.sessionId, req.id, responseId),
       responseId,
     )
   }
@@ -116,6 +205,11 @@ export class ResponseWriter {
       fail("channel_error", `response head of ${head.length} bytes exceeds one frame`)
     }
     return concatBytes(this.responseId, await this.frame(head, final))
+  }
+
+  /** The whole response as a refusal: a final frame 0. */
+  refuse(refusal: Refusal): Promise<Uint8Array> {
+    return this.head(encodeRefusal(refusal), true)
   }
 
   /** Body bytes, as as many frames as they need. */
@@ -169,21 +263,29 @@ export class ResponseWriter {
 
 /** How far, in holder seconds, a request's timestamp may trail the newest accepted one. */
 export const REPLAY_WINDOW_SECONDS = 120n
+/** How far a request's timestamp may lead the service clock. */
+export const MAX_CLOCK_AHEAD_SECONDS = 60n
 
 /** Why {@link ReplayWindow.accept} refuses a request. */
-export type ReplayRefusal = "request_replayed" | "replay_window_full"
+export type ReplayRefusal =
+  | "request_replayed"
+  | "request_expired"
+  | "clock_skew"
+  | "replay_window_full"
 
 /**
- * One session's replay state over the holders' timestamps, never the
- * server's clock. It keeps the newest accepted timestamp, high, and the IDs
- * of accepted requests stamped after high - REPLAY_WINDOW_SECONDS:
+ * One session's replay state. It keeps the newest accepted timestamp, high,
+ * and the IDs of accepted requests stamped after high - REPLAY_WINDOW_SECONDS.
+ * The first rule that applies decides:
  *
- *   accepted before and timestamp <= high - window   refuse, request_replayed
- *   ID remembered                                    refuse, request_replayed
- *   IDs left after raising high are at the bound     refuse, replay_window_full
- *   otherwise                                        accept, raise high, forget expired IDs
+ *   ID remembered                                   refuse, request_replayed
+ *   accepted before and timestamp <= high - window  refuse, request_expired
+ *   timestamp > now + MAX_CLOCK_AHEAD_SECONDS       refuse, clock_skew
+ *   IDs left after raising high are at the bound    refuse, replay_window_full
+ *   otherwise                                       accept, raise high, forget expired IDs
  *
- * A refusal changes nothing.
+ * The service clock, now, is used for the third rule only. A refusal changes
+ * nothing.
  */
 export class ReplayWindow {
   private started = false
@@ -198,22 +300,26 @@ export class ReplayWindow {
     }
   }
 
-  /** The request_replayed refusal accept would give, recording nothing. */
-  check(id: Uint8Array, timestamp: bigint): ReplayRefusal | undefined {
-    if (this.started && expired(timestamp, this.high)) {
+  /** Record request `id` stamped at `timestamp`, or say why not. `now` is the service clock. */
+  accept(id: Uint8Array, timestamp: bigint, now: bigint): ReplayRefusal | undefined {
+    const key = bytesToHex(id)
+    if (this.ids.has(key)) {
       return "request_replayed"
     }
-    return this.ids.has(bytesToHex(id)) ? "request_replayed" : undefined
-  }
-
-  /** Record request `id` stamped at `timestamp`, or say why not. */
-  accept(id: Uint8Array, timestamp: bigint): ReplayRefusal | undefined {
-    const refusal = this.check(id, timestamp)
-    if (refusal !== undefined) {
-      return refusal
+    if (this.started && expired(timestamp, this.high)) {
+      return "request_expired"
     }
-    const high = this.raisedHigh(timestamp)
-    if (this.ids.size - this.expiring(high) >= this.maxIds) {
+    if (timestamp > now + MAX_CLOCK_AHEAD_SECONDS) {
+      return "clock_skew"
+    }
+    const high = !this.started || timestamp > this.high ? timestamp : this.high
+    let remaining = this.ids.size
+    for (const [second, ids] of this.bySecond) {
+      if (expired(second, high)) {
+        remaining -= ids.length
+      }
+    }
+    if (remaining >= this.maxIds) {
       return "replay_window_full"
     }
     for (const [second, ids] of this.bySecond) {
@@ -226,7 +332,6 @@ export class ReplayWindow {
     }
     this.started = true
     this.high = high
-    const key = bytesToHex(id)
     this.ids.add(key)
     this.bySecond.set(timestamp, [...(this.bySecond.get(timestamp) ?? []), key])
     return undefined
@@ -235,25 +340,6 @@ export class ReplayWindow {
   /** How many request IDs the window remembers. */
   get size(): number {
     return this.ids.size
-  }
-
-  /** How many more IDs accepting a request stamped at `timestamp` would leave. */
-  growth(timestamp: bigint): number {
-    return 1 - this.expiring(this.raisedHigh(timestamp))
-  }
-
-  private raisedHigh(timestamp: bigint): bigint {
-    return !this.started || timestamp > this.high ? timestamp : this.high
-  }
-
-  private expiring(high: bigint): number {
-    let n = 0
-    for (const [second, ids] of this.bySecond) {
-      if (expired(second, high)) {
-        n += ids.length
-      }
-    }
-    return n
   }
 }
 

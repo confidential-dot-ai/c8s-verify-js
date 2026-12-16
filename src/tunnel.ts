@@ -4,13 +4,19 @@
 // session ID and the request secret; it can read and forge all of the
 // session's traffic. Must match Go pkg/overenc tunnel.go.
 //
-// This module imports only WebCrypto access, byte helpers, CBOR and errors, so
-// it runs wherever fetch, WebCrypto and streams do.
+// This module imports only WebCrypto access, byte helpers, the envelopes (CBOR)
+// and errors, so it runs wherever fetch, WebCrypto and streams do.
 
 import { randomBytes, subtle } from "./crypto-env.js"
 import { bytesToBase64Url, bytesToUtf8, concatBytes, utf8ToBytes } from "./base64.js"
-import { cborDecode, cborEncode } from "./cbor.js"
 import { C8sVerifyError, fail } from "./errors.js"
+import {
+  checkExpect,
+  decodeResponseHead,
+  encodeRequest,
+  type Expect,
+  type Refusal,
+} from "./envelope.js"
 
 /** Session identifier length; the transcript and every AAD frame it. */
 export const SESSION_ID_BYTES = 16
@@ -18,6 +24,8 @@ export const SESSION_ID_BYTES = 16
 export const REQUEST_SECRET_BYTES = 32
 /** The router's default session maximum age, in seconds. */
 export const SESSION_MAX_AGE_SECONDS = 5 * 60 * 60
+/** The longest maximum age a holder honours, in seconds, whatever the bundle says. */
+export const SESSION_MAX_AGE_LIMIT_SECONDS = 24 * 60 * 60
 /** Largest request body the router accepts: request ID, timestamp and ciphertext. */
 export const MAX_REQUEST_BYTES = 8 << 20
 
@@ -39,11 +47,9 @@ const INFO_RESPONSE_KEY = utf8ToBytes("c8s-verify/v2/s2c")
 const REQUEST_AAD_TAG = utf8ToBytes("c8s-verify/v2/tunnel-request")
 const RESPONSE_AAD_TAG = utf8ToBytes("c8s-verify/v2/tunnel-response")
 
-// Outer errors after which the router has ended the session.
-const SESSION_ENDED: Record<number, string[]> = {
-  401: ["channel_error"],
-  503: ["route_digest_changed", "router_digest_changed"],
-}
+/** Whether an answer with `status` and `code` means the router retired the session. */
+const endsSession = (status: number, code: string) =>
+  status === 401 && code === "channel_error"
 
 /** Import a raw request secret as a non-extractable HKDF key. */
 export async function importRequestSecret(raw: Uint8Array): Promise<CryptoKey> {
@@ -80,19 +86,26 @@ async function aesKey(
 export function deriveRequestKey(
   secret: CryptoKey,
   requestId: Uint8Array,
+  timestamp: bigint,
   extractable = false,
 ): Promise<CryptoKey> {
-  return aesKey(secret, requestId, INFO_REQUEST_KEY, extractable)
+  return aesKey(secret, concatBytes(requestId, be64(timestamp)), INFO_REQUEST_KEY, extractable)
 }
 
 /** The AES-256-GCM key of one response. `extractable` is for the golden vectors. */
 export function deriveResponseKey(
   secret: CryptoKey,
   requestId: Uint8Array,
+  timestamp: bigint,
   responseId: Uint8Array,
   extractable = false,
 ): Promise<CryptoKey> {
-  return aesKey(secret, concatBytes(requestId, responseId), INFO_RESPONSE_KEY, extractable)
+  return aesKey(
+    secret,
+    concatBytes(requestId, be64(timestamp), responseId),
+    INFO_RESPONSE_KEY,
+    extractable,
+  )
 }
 
 /** The nonce of frame `n`; unique because every request and response has its own key. */
@@ -139,7 +152,7 @@ export async function sealRequest(
   requestId: Uint8Array,
   timestamp: bigint,
 ): Promise<Uint8Array> {
-  const key = await deriveRequestKey(secret, requestId)
+  const key = await deriveRequestKey(secret, requestId, timestamp)
   const ct = await subtle().encrypt(
     {
       name: "AES-GCM",
@@ -325,7 +338,7 @@ export interface ResponseContext {
 export async function openResponse(
   src: ByteReader,
   ctx: ResponseContext,
-): Promise<{ head: Uint8Array; body: ReadableStream<Uint8Array> }> {
+): Promise<{ head: Uint8Array; final: boolean; body: ReadableStream<Uint8Array> }> {
   let frames: FrameReader | undefined
   try {
     const responseId = await src.read(RESPONSE_ID_BYTES)
@@ -338,6 +351,7 @@ export async function openResponse(
     ctx.signal?.throwIfAborted()
     return {
       head: head.plaintext,
+      final: head.final,
       body: head.final ? emptyStream() : frameStream(src, frames, ctx.signal),
     }
   } catch (e) {
@@ -469,6 +483,16 @@ export interface RequestInit {
   body?: string | Uint8Array
   /** Aborts the outer request and its response body. */
   signal?: AbortSignal
+  /**
+   * The digests the request may be routed under, in place of those the
+   * session bound; replaces the session's `expect` for this request.
+   */
+  expect?: Expect
+  /**
+   * Whether running the request twice is harmless: after a `clock_skew`
+   * refusal the request is then sealed again once, under the corrected clock.
+   */
+  repeatable?: boolean
 }
 
 export interface TunnelResponse {
@@ -487,6 +511,16 @@ export interface TunnelResponse {
   bytes: () => Promise<Uint8Array>
   /** Read the body to its end as UTF-8; rejects on truncation. */
   text: () => Promise<string>
+}
+
+/** A sealed request: every send posts the same bytes, so the router runs it at most once. */
+export interface PreparedRequest {
+  /** The request ID, base64url. */
+  readonly requestId: string
+  /** The timestamp sealed into the request, in Unix seconds. */
+  readonly timestamp: number
+  /** Send the sealed bytes; `signal` defaults to the one the request was prepared with. */
+  send(options?: { signal?: AbortSignal }): Promise<TunnelResponse>
 }
 
 export interface TunnelOptions {
@@ -508,8 +542,9 @@ export interface TunnelOptions {
 /**
  * One holder's use of a session: it seals requests, sends them to the tunnel
  * endpoint and opens their responses. Any number of requests may be
- * outstanding. It erases its request secret once closed, once the router ends
- * the session, and from `expiresAt`.
+ * outstanding. It erases its request secret once closed, once the router
+ * retires the session (401 `channel_error`, sealed or not), and from
+ * `expiresAt`.
  */
 export class Tunnel {
   readonly sessionId: string
@@ -522,6 +557,9 @@ export class Tunnel {
   private readonly admit?: (host: string, path: string) => void
   private secret?: CryptoKey
   private endedBy?: string
+  private _expect?: Expect
+  /** Seconds the router's clock leads this holder's, learned from `clock_skew`. */
+  private clockOffset = 0
 
   constructor(o: TunnelOptions) {
     if (o.sessionId.length !== SESSION_ID_BYTES) {
@@ -549,6 +587,15 @@ export class Tunnel {
     return this.endedBy
   }
 
+  /** The digests later requests carry unless they name their own. */
+  get expect(): Expect | undefined {
+    return this._expect
+  }
+
+  set expect(expect: Expect | undefined) {
+    this._expect = checkExpect(expect)
+  }
+
   /** Erase the request secret; later requests fail without being sent. */
   close(): void {
     this.end("closed")
@@ -573,6 +620,18 @@ export class Tunnel {
 
   /** Seal and send one request; see `Session.fetch`. */
   async fetch(path: string, init: RequestInit = {}): Promise<TunnelResponse> {
+    try {
+      return await (await this.prepare(path, init)).send()
+    } catch (e) {
+      if (init.repeatable !== true || !isRefusal(e, "clock_skew")) {
+        throw e
+      }
+    }
+    return (await this.prepare(path, init)).send()
+  }
+
+  /** Seal one request without sending it; see `Session.prepare`. */
+  async prepare(path: string, init: RequestInit = {}): Promise<PreparedRequest> {
     if (typeof path !== "string" || !path.startsWith("/")) {
       fail("invalid_request", `request path must start with "/", got ${JSON.stringify(path)}`)
     }
@@ -587,9 +646,10 @@ export class Tunnel {
       Array.isArray(init.headers) ? init.headers : Object.entries(init.headers ?? {}),
       this.host,
     )
+    const expect = init.expect === undefined ? this._expect : checkExpect(init.expect)
     const host = headers.find(([name]) => name.toLowerCase() === "host")?.[1] ?? ""
     this.admit?.(host, path)
-    const plaintext = cborEncode({ method, path, headers, body })
+    const plaintext = encodeRequest({ method, path, headers, body, expect })
     const size = REQUEST_ID_BYTES + TIMESTAMP_BYTES + plaintext.length + TAG_BYTES
     if (size > MAX_REQUEST_BYTES) {
       fail(
@@ -599,14 +659,29 @@ export class Tunnel {
     }
 
     const requestId = randomBytes(REQUEST_ID_BYTES)
-    const timestamp = BigInt(Math.max(0, Math.floor(this.now())))
+    const timestamp = Math.max(0, Math.floor(this.now()) + this.clockOffset)
     const sealed = await sealRequest(
       this.live(),
       this.sessionIdBytes,
       plaintext,
       requestId,
-      timestamp,
+      BigInt(timestamp),
     )
+    return {
+      requestId: bytesToBase64Url(requestId),
+      timestamp,
+      send: (options = {}) =>
+        this.send(sealed, requestId, BigInt(timestamp), options.signal ?? init.signal),
+    }
+  }
+
+  private async send(
+    sealed: Uint8Array,
+    requestId: Uint8Array,
+    timestamp: bigint,
+    signal?: AbortSignal,
+  ): Promise<TunnelResponse> {
+    this.live()
     const res = await this._fetch(this.url, {
       method: "POST",
       headers: {
@@ -614,36 +689,72 @@ export class Tunnel {
         "x-c8s-session": this.sessionId,
       },
       body: sealed,
-      signal: init.signal,
+      signal,
     })
     if (res.status !== 200) {
       const err = await this.outerError(res)
       // readPrefix swallows the abort: it surfaces as itself, as on a 200.
-      init.signal?.throwIfAborted()
+      signal?.throwIfAborted()
       throw err
     }
     const opened = await openResponse(ByteReader.of(res), {
       sessionId: this.sessionIdBytes,
       requestId,
-      responseKey: (responseId) => deriveResponseKey(this.live(), requestId, responseId),
-      signal: init.signal,
+      responseKey: (responseId) => deriveResponseKey(this.live(), requestId, timestamp, responseId),
+      signal,
     })
-    let head: ResponseHead
+    let head: ReturnType<typeof decodeResponseHead>
     try {
-      head = parseHead(opened.head)
+      head = decodeResponseHead(opened.head, opened.final)
+      if ("head" in head && (head.head.status < 100 || head.head.status > 999)) {
+        fail("channel_error", `response head carries status ${head.head.status}`)
+      }
     } catch (e) {
       await opened.body.cancel(e)
       throw e
     }
+    if ("refusal" in head) {
+      throw this.refused(head.refusal)
+    }
     const stream = opened.body
     return {
-      status: head.status,
-      headers: firstValues(head.headers),
-      headersList: head.headers,
+      status: head.head.status,
+      headers: firstValues(head.head.headers),
+      headersList: head.head.headers,
       body: stream,
       bytes: () => readAll(stream),
       text: async () => bytesToUtf8(await readAll(stream)),
     }
+  }
+
+  /** The error a sealed refusal surfaces as, learning the router's clock from `clock_skew`. */
+  private refused(refusal: Refusal): C8sVerifyError {
+    if (endsSession(refusal.status, refusal.code)) {
+      this.end(refusal.code)
+    }
+    if (refusal.code === "clock_skew" && refusal.time !== undefined) {
+      this.clockOffset = refusal.time - Math.floor(this.now())
+    }
+    return new C8sVerifyError(
+      "channel_error",
+      `tunnel request refused: ${refusal.status} ${refusal.code}`,
+      {
+        details: {
+          sealed: true,
+          status: refusal.status,
+          code: refusal.code,
+          ...(refusal.time !== undefined && {
+            time: refusal.time,
+          }),
+          ...(refusal.routeDigest !== undefined && {
+            routeDigest: refusal.routeDigest,
+          }),
+          ...(refusal.taCertPem !== undefined && {
+            taCertPem: refusal.taCertPem,
+          }),
+        },
+      },
+    )
   }
 
   /**
@@ -652,7 +763,7 @@ export class Tunnel {
    */
   private async outerError(res: Response): Promise<C8sVerifyError> {
     const code = errorCode(await readPrefix(res, ERROR_BODY_BYTES))
-    if (code !== undefined && SESSION_ENDED[res.status]?.includes(code)) {
+    if (code !== undefined && endsSession(res.status, code)) {
       this.end(code)
     }
     return new C8sVerifyError(
@@ -660,12 +771,18 @@ export class Tunnel {
       `tunnel request returned HTTP ${res.status}${code === undefined ? "" : ` ${code}`}`,
       {
         details: {
+          sealed: false,
           status: res.status,
           ...(code !== undefined && { code }),
         },
       },
     )
   }
+}
+
+/** Whether `e` is a sealed refusal with `code`. */
+function isRefusal(e: unknown, code: string): boolean {
+  return e instanceof C8sVerifyError && e.details.sealed === true && e.details.code === code
 }
 
 /** Read at most `max` bytes of a body and release the rest. Never throws. */
@@ -705,55 +822,6 @@ function errorCode(body: Uint8Array): string | undefined {
     // Not the envelope: the status speaks alone.
   }
   return undefined
-}
-
-interface ResponseHead {
-  status: number
-  headers: [string, string][]
-}
-
-/** Decode frame 0, the response head, refusing anything but the expected shape. */
-function parseHead(plaintext: Uint8Array): ResponseHead {
-  let head: unknown
-  try {
-    head = cborDecode(plaintext)
-  } catch (e) {
-    fail("channel_error", "malformed response head", {
-      cause: e,
-    })
-  }
-  if (head === null || typeof head !== "object" || Array.isArray(head) || !("status" in head)) {
-    fail("channel_error", "malformed response head")
-  }
-  const status = head.status
-  if (typeof status !== "number" || !Number.isInteger(status) || status < 100 || status > 999) {
-    fail("channel_error", "malformed status in response head")
-  }
-  return {
-    status,
-    headers: responseHeaderPairs("headers" in head ? head.headers : undefined),
-  }
-}
-
-/** Validate a response head's header pair list, refusing anything else. */
-function responseHeaderPairs(headers: unknown): [string, string][] {
-  if (headers === undefined || headers === null) {
-    return []
-  }
-  if (!Array.isArray(headers)) {
-    fail("channel_error", "malformed headers in response head")
-  }
-  for (const pair of headers) {
-    if (
-      !Array.isArray(pair) ||
-      pair.length !== 2 ||
-      typeof pair[0] !== "string" ||
-      typeof pair[1] !== "string"
-    ) {
-      fail("channel_error", "malformed header pair in response head")
-    }
-  }
-  return headers as [string, string][]
 }
 
 /** First value of each field, for the collapsed record view. */

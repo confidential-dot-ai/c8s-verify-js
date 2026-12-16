@@ -300,7 +300,7 @@ async function tunnelSession(
   const stub = async (_input: RequestInfo | URL, init?: RequestInit) => {
     const opened = await server.openRequest(init?.body as Uint8Array)
     sent.push(cborDecode(opened.plaintext) as unknown as SentEnvelope)
-    const writer = await server.respond(opened.id)
+    const writer = await server.respond(opened)
     return new Response(
       await writer.head(
         cborEncode({

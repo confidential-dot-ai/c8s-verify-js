@@ -9,7 +9,8 @@ import { concatBytes, utf8ToBytes } from "../src/base64.js"
 import { cborDecode, cborEncode } from "../src/cbor.js"
 import { C8sVerifyError } from "../src/errors.js"
 import { deriveSession } from "../src/keyagreement.js"
-import { MAX_REQUEST_BYTES, Tunnel, type TunnelOptions } from "../src/tunnel.js"
+import type { Expect, Refusal } from "../src/envelope.js"
+import { MAX_REQUEST_BYTES, Tunnel, sealRequest, type TunnelOptions } from "../src/tunnel.js"
 import {
   ReplayWindow,
   TunnelServer,
@@ -48,7 +49,7 @@ async function harness(respond: Respond, opts: Partial<TunnelOptions> = {}): Pro
         init: init!,
         opened,
       })
-      return respond(await server.respond(opened.id), opened)
+      return respond(await server.respond(opened), opened)
     },
     sessionId: SESSION_ID,
     requestSecret,
@@ -547,6 +548,7 @@ test("a non-200 outer response carries its status and the envelope's code", asyn
       h.tunnel.fetch("/"),
       (e: unknown) =>
         channelError(e) &&
+        (e as C8sVerifyError).details.sealed === false &&
         (e as C8sVerifyError).details.status === c.status &&
         (e as C8sVerifyError).details.code === c.code,
       c.body,
@@ -581,20 +583,62 @@ test("an outer error body is read only up to a bounded prefix", async () => {
   assert.ok(pulled <= 5, `read ${pulled} KiB of an endless error body`)
 })
 
-test("the session ends on the outer errors that end it at the router", async () => {
-  for (const [status, code] of [
-    [401, "channel_error"],
-    [503, "route_digest_changed"],
-    [503, "router_digest_changed"],
-  ] as const) {
-    const h = await harness(outer(status, envelope(code)))
-    await assert.rejects(h.tunnel.fetch("/"), channelError)
-    assert.equal(h.tunnel.ended, code)
+test("only 401 channel_error, sealed or not, ends the session", async () => {
+  const cases: [string, Respond, string | undefined][] = [
+    ["unsealed 401 channel_error", outer(401, envelope("channel_error")), "channel_error"],
+    [
+      "sealed 401 channel_error",
+      async (writer) =>
+        new Response(
+          await writer.refuse({
+            status: 401,
+            code: "channel_error",
+          }),
+        ),
+      "channel_error",
+    ],
+    ["unsealed 503 route_digest_changed", outer(503, envelope("route_digest_changed")), undefined],
+    [
+      "unsealed 503 router_digest_changed",
+      outer(503, envelope("router_digest_changed")),
+      undefined,
+    ],
+    [
+      "sealed 503 route_digest_changed",
+      async (writer) =>
+        new Response(
+          await writer.refuse({
+            status: 503,
+            code: "route_digest_changed",
+            routeDigest: new Uint8Array(32),
+          }),
+        ),
+      undefined,
+    ],
+    [
+      "sealed 400 channel_error",
+      async (writer) =>
+        new Response(
+          await writer.refuse({
+            status: 400,
+            code: "channel_error",
+          }),
+        ),
+      undefined,
+    ],
+  ]
+  for (const [name, respond, ended] of cases) {
+    const h = await harness(respond)
+    await assert.rejects(h.tunnel.fetch("/"), channelError, name)
+    assert.equal(h.tunnel.ended, ended, name)
+    if (ended === undefined) {
+      continue
+    }
     await assert.rejects(
       h.tunnel.fetch("/"),
-      (e: unknown) => channelError(e) && (e as C8sVerifyError).details.ended === code,
+      (e: unknown) => channelError(e) && (e as C8sVerifyError).details.ended === ended,
     )
-    assert.equal(h.sent.length, 1, `${status} ${code}: a later request was sent`)
+    assert.equal(h.sent.length, 1, `${name}: a later request was sent`)
   }
 })
 
@@ -765,23 +809,443 @@ test("a request over 8 MiB sealed is refused before sending", async () => {
   assert.equal(h.sent.length, 0)
 })
 
+/** A tunnel against a TunnelServer that applies the router's rules with its own clock. */
+async function routed(clocks: { holder?: () => number; server?: () => number; maxIds?: number }) {
+  const { requestSecret } = await deriveSession(
+    new Uint8Array(32).fill(0x07),
+    new Uint8Array(48).fill(0x33),
+  )
+  const server = new TunnelServer(SESSION_ID, requestSecret, {
+    now: clocks.server ?? (() => NOW),
+    maxIds: clocks.maxIds,
+  })
+  const sent: Uint8Array[] = []
+  const tunnel = new Tunnel({
+    baseUrl: "https://lb.test",
+    prefix: "/.well-known/c8s",
+    fetch: async (_input, init) => {
+      const body = init?.body as Uint8Array
+      sent.push(body)
+      const admission = await server.accept(body)
+      if ("unsealed" in admission) {
+        return new Response(envelope(admission.unsealed.code), {
+          status: admission.unsealed.status,
+        })
+      }
+      if ("refused" in admission) {
+        return new Response(admission.refused)
+      }
+      return whole(
+        JSON.stringify(admission.request.expect ?? null, (_, v: unknown) =>
+          v instanceof Uint8Array ? Array.from(v) : v,
+        ),
+      )(admission.writer, admission.opened)
+    },
+    sessionId: SESSION_ID,
+    requestSecret,
+    expiresAt: NOW + 3600,
+    now: clocks.holder ?? (() => NOW),
+  })
+  return { tunnel, server, sent }
+}
+
+const refused =
+  (code: string, more: Record<string, unknown> = {}) =>
+  (e: unknown) =>
+    channelError(e) &&
+    (e as C8sVerifyError).details.sealed === true &&
+    (e as C8sVerifyError).details.code === code &&
+    Object.entries(more).every(
+      ([k, v]) => assert.deepEqual((e as C8sVerifyError).details[k], v) === undefined,
+    )
+
+test("a sealed refusal surfaces with its status, code and members", async () => {
+  const routeDigest = new Uint8Array(32).fill(0xa0)
+  const pem = "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n"
+  const cases: [Refusal, Record<string, unknown>][] = [
+    [
+      {
+        status: 400,
+        code: "request_replayed",
+      },
+      {},
+    ],
+    [
+      {
+        status: 400,
+        code: "request_expired",
+      },
+      {},
+    ],
+    [
+      {
+        status: 400,
+        code: "clock_skew",
+        time: NOW - 100,
+      },
+      {
+        time: NOW - 100,
+      },
+    ],
+    [
+      {
+        status: 503,
+        code: "tunnel_busy",
+      },
+      {},
+    ],
+    [
+      {
+        status: 503,
+        code: "route_digest_changed",
+        routeDigest,
+      },
+      { routeDigest },
+    ],
+    [
+      {
+        status: 503,
+        code: "router_digest_changed",
+        taCertPem: pem,
+      },
+      {
+        taCertPem: pem,
+      },
+    ],
+  ]
+  for (const [refusal, members] of cases) {
+    const h = await harness(async (writer) => new Response(await writer.refuse(refusal)))
+    await assert.rejects(
+      h.tunnel.fetch("/"),
+      refused(refusal.code, {
+        status: refusal.status,
+        ...members,
+      }),
+      refusal.code,
+    )
+    assert.equal(h.tunnel.ended, undefined, refusal.code)
+  }
+})
+
+test("a refusal with headers or more than one frame is malformed", async () => {
+  const refusal = cborEncode({
+    status: 400,
+    error: "request_replayed",
+  })
+  const cases: Record<string, Respond> = {
+    "refusal with headers": async (writer) =>
+      new Response(
+        await writer.head(
+          cborEncode({
+            status: 400,
+            error: "request_replayed",
+            headers: [],
+          }),
+          true,
+        ),
+      ),
+    "refusal followed by a frame": async (writer) =>
+      new Response(concatBytes(await writer.head(refusal), await writer.finish())),
+    "clock_skew without time": async (writer) =>
+      new Response(
+        await writer.head(
+          cborEncode({
+            status: 400,
+            error: "clock_skew",
+          }),
+          true,
+        ),
+      ),
+    "route_digest_changed with a short digest": async (writer) =>
+      new Response(
+        await writer.head(
+          cborEncode({
+            status: 503,
+            error: "route_digest_changed",
+            route_digest: new Uint8Array(31),
+          }),
+          true,
+        ),
+      ),
+  }
+  for (const [name, respond] of Object.entries(cases)) {
+    const h = await harness(respond)
+    await assert.rejects(
+      h.tunnel.fetch("/"),
+      (e: unknown) => channelError(e) && (e as C8sVerifyError).details.sealed === undefined,
+      name,
+    )
+  }
+})
+
+test("a response head that repeats a key or mistypes a member is malformed", async () => {
+  const rawMap = (...pairs: unknown[]) =>
+    concatBytes(Uint8Array.of(0xa0 | (pairs.length / 2)), ...pairs.map((p) => cborEncode(p)))
+  for (const bad of [
+    rawMap("status", 200, "status", 204),
+    rawMap("status", 200, "headers", [["a", 1]]),
+    rawMap("status", 200, "headers", null),
+    concatBytes(
+      cborEncode({
+        status: 200,
+      }),
+      Uint8Array.of(0),
+    ),
+    Uint8Array.of(0xbf, 0x66, ...utf8ToBytes("status"), 0x18, 0xc8, 0xff),
+  ]) {
+    const h = await harness(async (writer) => chunked([await writer.head(bad, true)]))
+    await assert.rejects(h.tunnel.fetch("/"), channelError)
+  }
+  // Unknown members are ignored.
+  const h = await harness(async (writer) =>
+    chunked([
+      await writer.head(
+        cborEncode({
+          status: 204,
+          extra: null,
+        }),
+        true,
+      ),
+    ]),
+  )
+  assert.equal((await h.tunnel.fetch("/")).status, 204)
+})
+
+test("a prepared request sends the same bytes each time, and the router runs it once", async () => {
+  const r = await routed({})
+  const prepared = await r.tunnel.prepare("/once", {
+    method: "POST",
+    body: "x",
+  })
+  assert.equal(await (await prepared.send()).text(), "null")
+  await assert.rejects(
+    prepared.send(),
+    refused("request_replayed", {
+      status: 400,
+    }),
+  )
+  assert.equal(r.sent.length, 2)
+  assert.deepEqual(r.sent[0], r.sent[1])
+  assert.equal(prepared.timestamp, NOW)
+})
+
+test("a prepared request is not sent once the session ended", async () => {
+  const r = await routed({})
+  const prepared = await r.tunnel.prepare("/")
+  r.tunnel.close()
+  await assert.rejects(prepared.send(), channelError)
+  assert.equal(r.sent.length, 0)
+})
+
+test("a request behind the replay window is refused as expired", async () => {
+  let now = NOW
+  const r = await routed({
+    holder: () => now,
+    server: () => NOW + 1000,
+  })
+  const old = await r.tunnel.prepare("/")
+  now = NOW + 120
+  await (await r.tunnel.fetch("/")).text()
+  await assert.rejects(old.send(), refused("request_expired"))
+})
+
+test("a full replay window refuses with a sealed tunnel_busy", async () => {
+  const r = await routed({
+    maxIds: 1,
+  })
+  await (await r.tunnel.fetch("/")).text()
+  await assert.rejects(
+    r.tunnel.fetch("/"),
+    refused("tunnel_busy", {
+      status: 503,
+    }),
+  )
+})
+
+test("a request that fails authentication is refused unsealed", async () => {
+  const [holder, other] = await Promise.all(
+    [0x07, 0x08].map((fill) =>
+      deriveSession(new Uint8Array(32).fill(fill), new Uint8Array(48).fill(0x33)),
+    ),
+  )
+  const body = await sealRequest(
+    holder.requestSecret,
+    SESSION_ID,
+    cborEncode({
+      method: "GET",
+      path: "/",
+    }),
+    new Uint8Array(16),
+    BigInt(NOW),
+  )
+  assert.deepEqual(await new TunnelServer(SESSION_ID, other.requestSecret).accept(body), {
+    unsealed: {
+      status: 400,
+      code: "channel_error",
+    },
+  })
+})
+
+test("an authenticated request with a malformed envelope is refused sealed", async () => {
+  const { requestSecret } = await deriveSession(
+    new Uint8Array(32).fill(0x07),
+    new Uint8Array(48).fill(0x33),
+  )
+  const server = new TunnelServer(SESSION_ID, requestSecret, {
+    now: () => NOW,
+  })
+  const body = await sealRequest(
+    requestSecret,
+    SESSION_ID,
+    cborEncode({
+      method: "GET",
+      path: "/",
+      body: "text",
+    }),
+    new Uint8Array(16),
+    BigInt(NOW),
+  )
+  const admission = await server.accept(body)
+  assert.ok("refused" in admission)
+  assert.deepEqual(admission.refusal, {
+    status: 400,
+    code: "channel_error",
+  })
+  assert.equal(server.replay.size, 0)
+})
+
+test("after clock_skew the tunnel stamps requests with the router's clock", async () => {
+  const r = await routed({
+    holder: () => NOW + 500.7,
+    server: () => NOW,
+  })
+  await assert.rejects(
+    r.tunnel.fetch("/"),
+    refused("clock_skew", {
+      time: NOW,
+    }),
+  )
+  const prepared = await r.tunnel.prepare("/")
+  assert.equal(prepared.timestamp, NOW)
+  assert.equal(await (await prepared.send()).text(), "null")
+})
+
+test("a repeatable request is sealed again once after clock_skew", async () => {
+  const r = await routed({
+    holder: () => NOW + 500,
+    server: () => NOW,
+  })
+  const res = await r.tunnel.fetch("/", {
+    repeatable: true,
+  })
+  assert.equal(res.status, 200)
+  assert.equal(r.sent.length, 2)
+  assert.notDeepEqual(r.sent[0].subarray(0, 16), r.sent[1].subarray(0, 16))
+
+  // A router whose clock keeps moving away refuses the second copy too.
+  let serverNow = NOW
+  const again = await routed({
+    holder: () => NOW + 500,
+    server: () => (serverNow -= 1000),
+  })
+  await assert.rejects(
+    again.tunnel.fetch("/", {
+      repeatable: true,
+    }),
+    refused("clock_skew"),
+  )
+  assert.equal(again.sent.length, 2)
+})
+
+test("expected digests ride in the envelope: the session's, or the request's own", async () => {
+  const route = new Uint8Array(32).fill(0xb0)
+  const router = [new Uint8Array(32).fill(0xd0), new Uint8Array(0)]
+  const r = await routed({})
+  assert.equal(await (await r.tunnel.fetch("/")).text(), "null")
+  r.tunnel.expect = {
+    route: [route],
+    router,
+  }
+  const both = JSON.stringify({
+    route: [Array.from(route)],
+    router: router.map((d) => Array.from(d)),
+  })
+  assert.equal(await (await r.tunnel.fetch("/")).text(), both)
+  const own = await r.tunnel.fetch("/", {
+    expect: {
+      route: [route, route],
+    },
+  })
+  assert.equal(
+    await own.text(),
+    JSON.stringify({
+      route: [Array.from(route), Array.from(route)],
+    }),
+  )
+  r.tunnel.expect = undefined
+  assert.equal(await (await r.tunnel.fetch("/")).text(), "null")
+})
+
+test("expected digests are validated before sealing", async () => {
+  const r = await routed({})
+  const digest = new Uint8Array(32)
+  for (const expect of [
+    {
+      route: [],
+    },
+    {
+      router: [],
+    },
+    {
+      route: Array.from(
+        {
+          length: 9,
+        },
+        () => digest,
+      ),
+    },
+    {
+      route: [new Uint8Array(31)],
+    },
+    {
+      router: ["00"],
+    },
+    {
+      route: digest,
+    },
+  ] as unknown as Expect[]) {
+    await assert.rejects(
+      r.tunnel.fetch("/", { expect }),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+      JSON.stringify(expect),
+    )
+    assert.throws(
+      () => (r.tunnel.expect = expect),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+    )
+  }
+  assert.equal(r.sent.length, 0)
+})
+
 // The rule table of Go pkg/overenc TestReplayWindowAccept.
 test("replay window accepts and refuses as the Go rule table", () => {
   const MAX = 2n ** 64n - 1n
-  type Step = [number, bigint, ReplayRefusal | undefined]
+  // A service clock no timestamp leads.
+  const LATE = MAX
+  type Step = [number, bigint, bigint, ReplayRefusal | undefined]
   const cases: { name: string; maxIds: number; steps: Step[]; remembered: number }[] = [
     {
       name: "first request",
       maxIds: 8,
-      steps: [[1, 100n, undefined]],
+      steps: [[1, 100n, LATE, undefined]],
       remembered: 1,
     },
     {
       name: "equal timestamp",
       maxIds: 8,
       steps: [
-        [1, 100n, undefined],
-        [2, 100n, undefined],
+        [1, 100n, LATE, undefined],
+        [2, 100n, LATE, undefined],
       ],
       remembered: 2,
     },
@@ -789,8 +1253,8 @@ test("replay window accepts and refuses as the Go rule table", () => {
       name: "older within window",
       maxIds: 8,
       steps: [
-        [1, 200n, undefined],
-        [2, 81n, undefined],
+        [1, 200n, LATE, undefined],
+        [2, 81n, LATE, undefined],
       ],
       remembered: 2,
     },
@@ -798,8 +1262,8 @@ test("replay window accepts and refuses as the Go rule table", () => {
       name: "exactly at window edge",
       maxIds: 8,
       steps: [
-        [1, 200n, undefined],
-        [2, 80n, "request_replayed"],
+        [1, 200n, LATE, undefined],
+        [2, 80n, LATE, "request_expired"],
       ],
       remembered: 1,
     },
@@ -807,8 +1271,8 @@ test("replay window accepts and refuses as the Go rule table", () => {
       name: "replayed id",
       maxIds: 8,
       steps: [
-        [1, 100n, undefined],
-        [1, 100n, "request_replayed"],
+        [1, 100n, LATE, undefined],
+        [1, 100n, LATE, "request_replayed"],
       ],
       remembered: 1,
     },
@@ -816,9 +1280,9 @@ test("replay window accepts and refuses as the Go rule table", () => {
       name: "replay after eviction",
       maxIds: 8,
       steps: [
-        [1, 100n, undefined],
-        [2, 220n, undefined],
-        [1, 100n, "request_replayed"],
+        [1, 100n, LATE, undefined],
+        [2, 220n, LATE, undefined],
+        [1, 100n, LATE, "request_expired"],
       ],
       remembered: 1,
     },
@@ -826,9 +1290,9 @@ test("replay window accepts and refuses as the Go rule table", () => {
       name: "high raise evicts",
       maxIds: 8,
       steps: [
-        [1, 100n, undefined],
-        [2, 150n, undefined],
-        [3, 250n, undefined],
+        [1, 100n, LATE, undefined],
+        [2, 150n, LATE, undefined],
+        [3, 250n, LATE, undefined],
       ],
       remembered: 2,
     },
@@ -836,9 +1300,9 @@ test("replay window accepts and refuses as the Go rule table", () => {
       name: "set at the bound with the same timestamp",
       maxIds: 2,
       steps: [
-        [1, 100n, undefined],
-        [2, 100n, undefined],
-        [3, 100n, "replay_window_full"],
+        [1, 100n, LATE, undefined],
+        [2, 100n, LATE, undefined],
+        [3, 100n, LATE, "replay_window_full"],
       ],
       remembered: 2,
     },
@@ -846,9 +1310,9 @@ test("replay window accepts and refuses as the Go rule table", () => {
       name: "set at the bound short of one window later",
       maxIds: 2,
       steps: [
-        [1, 100n, undefined],
-        [2, 100n, undefined],
-        [3, 219n, "replay_window_full"],
+        [1, 100n, LATE, undefined],
+        [2, 100n, LATE, undefined],
+        [3, 219n, LATE, "replay_window_full"],
       ],
       remembered: 2,
     },
@@ -856,9 +1320,9 @@ test("replay window accepts and refuses as the Go rule table", () => {
       name: "set at the bound cleared one window later",
       maxIds: 2,
       steps: [
-        [1, 100n, undefined],
-        [2, 100n, undefined],
-        [3, 220n, undefined],
+        [1, 100n, LATE, undefined],
+        [2, 100n, LATE, undefined],
+        [3, 220n, LATE, undefined],
       ],
       remembered: 1,
     },
@@ -866,10 +1330,10 @@ test("replay window accepts and refuses as the Go rule table", () => {
       name: "full refusal keeps high",
       maxIds: 2,
       steps: [
-        [1, 100n, undefined],
-        [2, 100n, undefined],
-        [3, 219n, "replay_window_full"],
-        [4, 99n, "replay_window_full"],
+        [1, 100n, LATE, undefined],
+        [2, 100n, LATE, undefined],
+        [3, 219n, LATE, "replay_window_full"],
+        [4, 99n, LATE, "replay_window_full"],
       ],
       remembered: 2,
     },
@@ -877,9 +1341,9 @@ test("replay window accepts and refuses as the Go rule table", () => {
       name: "replay refusal keeps high",
       maxIds: 8,
       steps: [
-        [1, 100n, undefined],
-        [1, 500n, "request_replayed"],
-        [2, 100n, undefined],
+        [1, 100n, LATE, undefined],
+        [1, 500n, LATE, "request_replayed"],
+        [2, 100n, LATE, undefined],
       ],
       remembered: 2,
     },
@@ -887,9 +1351,9 @@ test("replay window accepts and refuses as the Go rule table", () => {
       name: "full refusal remembers nothing",
       maxIds: 1,
       steps: [
-        [1, 100n, undefined],
-        [2, 100n, "replay_window_full"],
-        [2, 100n, "replay_window_full"],
+        [1, 100n, LATE, undefined],
+        [2, 100n, LATE, "replay_window_full"],
+        [2, 100n, LATE, "replay_window_full"],
       ],
       remembered: 1,
     },
@@ -897,20 +1361,102 @@ test("replay window accepts and refuses as the Go rule table", () => {
       name: "high below one window expires nothing",
       maxIds: 8,
       steps: [
-        [1, 119n, undefined],
-        [2, 0n, undefined],
+        [1, 119n, LATE, undefined],
+        [2, 0n, LATE, undefined],
       ],
       remembered: 2,
+    },
+    {
+      name: "high at one window expires timestamp zero",
+      maxIds: 8,
+      steps: [
+        [1, 120n, LATE, undefined],
+        [2, 0n, LATE, "request_expired"],
+      ],
+      remembered: 1,
     },
     {
       name: "uint64 maximum",
       maxIds: 8,
       steps: [
-        [1, MAX, undefined],
-        [2, MAX - 119n, undefined],
-        [3, MAX - 120n, "request_replayed"],
+        [1, MAX, LATE, undefined],
+        [2, MAX - 119n, LATE, undefined],
+        [3, MAX - 120n, LATE, "request_expired"],
       ],
       remembered: 2,
+    },
+    {
+      name: "kept id wins over expiry",
+      maxIds: 8,
+      steps: [
+        [1, 200n, LATE, undefined],
+        [1, 50n, LATE, "request_replayed"],
+      ],
+      remembered: 1,
+    },
+    {
+      name: "kept id wins over clock skew",
+      maxIds: 8,
+      steps: [
+        [1, 100n, 100n, undefined],
+        [1, 1000n, 100n, "request_replayed"],
+      ],
+      remembered: 1,
+    },
+    {
+      name: "at most the clock lead",
+      maxIds: 8,
+      steps: [[1, 160n, 100n, undefined]],
+      remembered: 1,
+    },
+    {
+      name: "beyond the clock lead",
+      maxIds: 8,
+      steps: [[1, 161n, 100n, "clock_skew"]],
+      remembered: 0,
+    },
+    {
+      name: "expiry wins over clock skew after the clock went back",
+      maxIds: 8,
+      steps: [
+        [1, 300n, 300n, undefined],
+        [2, 180n, 0n, "request_expired"],
+      ],
+      remembered: 1,
+    },
+    {
+      name: "clock skew wins over a full set",
+      maxIds: 1,
+      steps: [
+        [1, 100n, 100n, undefined],
+        [2, 200n, 100n, "clock_skew"],
+      ],
+      remembered: 1,
+    },
+    {
+      name: "clock skew refusal keeps high",
+      maxIds: 8,
+      steps: [
+        [1, 200n, 200n, undefined],
+        [2, 1000n, 200n, "clock_skew"],
+        [3, 81n, 200n, undefined],
+      ],
+      remembered: 2,
+    },
+    {
+      name: "service clock at zero",
+      maxIds: 8,
+      steps: [
+        [1, 60n, 0n, undefined],
+        [2, 61n, 0n, "clock_skew"],
+      ],
+      remembered: 1,
+    },
+    {
+      name: "service clock at the uint64 maximum",
+      maxIds: 8,
+      steps: [[1, MAX, MAX, undefined]],
+      remembered: 1,
     },
   ]
   const id = (n: number) => {
@@ -920,56 +1466,14 @@ test("replay window accepts and refuses as the Go rule table", () => {
   }
   for (const c of cases) {
     const w = new ReplayWindow(c.maxIds)
-    c.steps.forEach(([n, timestamp, want], i) => {
-      const checked = w.check(id(n), timestamp)
+    c.steps.forEach(([n, timestamp, now, want], i) => {
       assert.equal(
-        checked === "request_replayed",
-        want === "request_replayed",
-        `${c.name} step ${i}: check(id ${n}, ${timestamp}) = ${checked}`,
+        w.accept(id(n), timestamp, now),
+        want,
+        `${c.name} step ${i}: accept(id ${n}, ${timestamp}, now ${now})`,
       )
-      assert.equal(w.accept(id(n), timestamp), want, `${c.name} step ${i}: accept(id ${n})`)
     })
     assert.equal(w.size, c.remembered, `${c.name}: remembered IDs`)
-  }
-})
-
-// Go pkg/overenc TestReplayWindowGrowth.
-test("replay window growth predicts the change in remembered IDs", () => {
-  const cases = [
-    {
-      name: "empty window",
-      accepted: [],
-      timestamp: 100n,
-      want: 1,
-    },
-    {
-      name: "same second",
-      accepted: [100n],
-      timestamp: 100n,
-      want: 1,
-    },
-    {
-      name: "older within the window",
-      accepted: [200n],
-      timestamp: 81n,
-      want: 1,
-    },
-    {
-      name: "one window later forgets two",
-      accepted: [100n, 100n],
-      timestamp: 220n,
-      want: -1,
-    },
-  ]
-  for (const c of cases) {
-    const w = new ReplayWindow(8)
-    c.accepted.forEach((timestamp, i) => {
-      assert.equal(w.accept(Uint8Array.of(i + 1), timestamp), undefined)
-    })
-    const before = w.size
-    assert.equal(w.growth(c.timestamp), c.want, c.name)
-    assert.equal(w.accept(Uint8Array.of(0xff), c.timestamp), undefined)
-    assert.equal(w.size - before, c.want, c.name)
   }
 })
 
