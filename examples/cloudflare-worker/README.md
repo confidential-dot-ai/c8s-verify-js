@@ -11,9 +11,7 @@ streaming) on the cached verdict's TTL.
    (`npm install @confidential.ai/c8s-verify cf`; `cloudflare.config.ts`
    imports `cf/config`, so a global `cf` alone is not enough). Create a KV
    namespace and put its ID in `cloudflare.config.ts`. To run without npm,
-   vendor the release's standalone files instead (root README, "Without npm")
-   and point the two `@confidential.ai/c8s-verify` imports in `worker.ts` at
-   them.
+   see [WITHOUT-NPM.md](./WITHOUT-NPM.md).
 2. Create `pins.ts` alongside `worker.ts` exporting your cluster's two public
    static pins (neither is secret):
    ```ts
