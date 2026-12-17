@@ -189,27 +189,33 @@ attest-pq session that `refresh-session.ts` verified.
 KV key `c8s:session` holds one record: `session.share()` and the digests
 the refresher verified since the handshake (hex). The Worker reads it, opens the session with
 `openHolder` from `@confidential.ai/c8s-verify/holder`, names the record's
-digests in `holder.expect`, and streams the decrypted response back.
+digests in `holder.expect`, and streams the decrypted response back. The
+session is a following one (`followDigests: true`), so its requests may name
+those digests; the Worker names none it has not verified. A strict session in
+the record names none, and the refresher replaces it after its first digest
+refusal.
 
 Each run of `refresh-session.ts` acts on what KV holds (the decisions are in
 `refresh.ts`):
 
 - No readable session, or one at 0.8 of its maximum age (the bundle's
   `session_max_age`, 5 hours by default): it verifies the router with
-  `createPublishedClient(...).connect({ shareable: true })` and stores a new
+  `createPublishedClient(...).connect({ shareable: true, followDigests: true })` and stores a new
   record that expires with the session. Rotating early leaves the Worker a
   live session while the next handshake runs. When a handshake fails, the
   Worker's signals stay as they were and the next run tries again; the
   Worker keeps a session not yet retired until it reaches its maximum age.
-- A route digest change the Worker reported: it verifies the new digest and
-  adds it to the record, so the session carries on without a handshake. The
+- A route digest change the Worker reported on a following session: it
+  verifies the new digest and adds it to the record, so the session carries
+  on without a handshake. The
   digest must be that of the manifest the router publishes at
   `/.well-known/c8s/routes` (at most 4 MiB) under your operator's keys. A
   digest it cannot verify triggers a new handshake, which applies the full
   policy. The digest comes from the session's own router, which refuses a
   manifest older than the one it applies; a router restart ends the session
   and forces a handshake.
-- A router digest change the Worker reported: a new handshake. The new stamp
+- A router digest change the Worker reported, or any digest change on a
+  strict session: a new handshake. The new stamp
   must name the allowlist of the Trust Authority's chain, which your operator
   signs (see "Verifying from what the router publishes" in the main README).
   Only the full policy checks that; `routerDigest` alone proves only that the
@@ -229,10 +235,12 @@ only when its content changes. It answers 503 with:
 - `session_invalid` when the record is not a live shared session. It reports
   this, so the refresher replaces the session;
 - `route_digest_changed` or `router_digest_changed` when the router refused
-  the request under a digest not yet verified. The session stays live: once
-  the refresher publishes the new digest, the Worker sends under it;
+  the request under a digest not yet verified. A following session stays
+  live: once the refresher publishes the new digest, the Worker sends under
+  it. A strict session has ended, and the Worker reports it as retired;
 - `session_ended` for a request not sent because the session had ended: the
-  router retired it (HTTP 401 `channel_error`) or it passed its maximum age.
+  router retired it (HTTP 401 `channel_error`), a digest refusal ended a
+  strict session, or it passed its maximum age.
   The Worker fails closed on that session until the refresher stores a new
   one.
 

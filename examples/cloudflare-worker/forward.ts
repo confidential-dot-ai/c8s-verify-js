@@ -92,8 +92,8 @@ async function readUpload(request: Request, max: number): Promise<Uint8Array | u
  * Seal `request` into the session and stream the decrypted response back.
  * Answers 413 for an upload too large to seal, 502 when the tunnel fails, and
  * 503 when the session ended before the request was sent or on a digest
- * refusal, which it also hands to `onRefusal`: the session stays live for
- * requests under the new digests.
+ * refusal, which it also hands to `onRefusal`: a following session stays live
+ * for requests under the new digests, a strict one has ended.
  */
 export async function forward(
   request: Request,

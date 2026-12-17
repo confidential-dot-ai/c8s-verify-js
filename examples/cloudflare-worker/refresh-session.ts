@@ -7,7 +7,9 @@
 // session reaches 0.8 of its maximum age, when the Worker reports that the
 // router retired it, and when the Worker reports a router digest change. When
 // the Worker reports a route digest change, it verifies the new digest and
-// publishes it in the record, so the session carries on without a handshake.
+// publishes it in the record, so the session carries on without a handshake:
+// the session is a following one, because the refresher verifies every
+// digest the Worker names.
 
 import { createPublishedClient, verifyPublishedRoutes } from "@confidential.ai/c8s-verify";
 import { fetchIntelTdxCollateral } from "./collateral";
@@ -61,7 +63,7 @@ async function handshake(): Promise<void> {
     taImages: TA_IMAGES_JSON,
     operatorKeys: OPERATOR_KEYS_PEM,
     tdxCollateral,
-  }).connect({ shareable: true });
+  }).connect({ shareable: true, followDigests: true });
   let record: SessionRecord;
   try {
     record = { session: session.share() };

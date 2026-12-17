@@ -19,6 +19,7 @@ const record = (): SessionRecord => ({
   session: {
     sessionId: "s1",
     establishedAt: NOW,
+    followDigests: true,
   },
 })
 
@@ -91,6 +92,35 @@ test("refresh publishes a verified route digest and keeps the session", async ()
   assert.equal(calls.handshakes, 0)
   assert.deepEqual(calls.fetched, ["https://lb.test/.well-known/c8s/routes"])
   assert.equal(kv.has(SIGNAL_KEY), false)
+})
+
+test("refresh runs a handshake for a strict session's route digest change, unverified", async () => {
+  const strict = record()
+  delete strict.session.followDigests
+  const { r, calls } = refresher(
+    {
+      [SESSION_KEY]: strict,
+      [SIGNAL_KEY]: routeSignal(),
+    },
+    () => new Response(DIGEST),
+  )
+  assert.equal(await refresh(r), "handshake")
+  assert.deepEqual(calls.stored, [])
+  assert.deepEqual(calls.fetched, [])
+})
+
+test("refresh replaces a record whose followDigests is not a boolean", async () => {
+  const { r, calls } = refresher({
+    [SESSION_KEY]: {
+      session: {
+        ...record().session,
+        followDigests: "true",
+      },
+    },
+    [SIGNAL_KEY]: routeSignal(),
+  })
+  assert.equal(await refresh(r), "handshake")
+  assert.deepEqual(calls.fetched, [])
 })
 
 test("refresh runs a handshake for a route digest the publication does not carry", async () => {

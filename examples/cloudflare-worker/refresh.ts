@@ -75,7 +75,12 @@ function aboutSession(record: SessionRecord | undefined, signal: Signal | undefi
  */
 async function verified(r: Refresher, record: SessionRecord, signal: Signal): Promise<SessionRecord["expect"]> {
   // INVARIANT: this session's router sent the digest; it refuses older revisions, and a restart ends the session.
-  if (signal.code !== "route_digest_changed" || signal.routeDigest === undefined) {
+  // A strict session cannot name digests, and its digest refusal ended it.
+  if (
+    record.session.followDigests !== true ||
+    signal.code !== "route_digest_changed" ||
+    signal.routeDigest === undefined
+  ) {
     return undefined;
   }
   try {
@@ -130,7 +135,8 @@ export function parseRecord(raw: string | undefined): SessionRecord | undefined 
     typeof session !== "object" ||
     typeof session.sessionId !== "string" ||
     !Number.isSafeInteger(session.establishedAt) ||
-    (session.maxAgeSeconds !== undefined && !Number.isSafeInteger(session.maxAgeSeconds))
+    (session.maxAgeSeconds !== undefined && !Number.isSafeInteger(session.maxAgeSeconds)) ||
+    (session.followDigests !== undefined && typeof session.followDigests !== "boolean")
   ) {
     return undefined;
   }
