@@ -599,6 +599,28 @@ test("a shareable session whose deadline timer fires early waits for the time le
   assert.ok(erased(s.raw))
 })
 
+test("a shareable session clears its deadline timer when it is closed or the router ends it", async (t) => {
+  const schedule = t.mock.method(globalThis, "setTimeout")
+  const clear = t.mock.method(globalThis, "clearTimeout")
+  const cleared = (timer: unknown) => clear.mock.calls.some((c) => c.arguments[0] === timer)
+
+  const closed = await setup()
+  assert.equal(schedule.mock.callCount(), 1)
+  const closedTimer = schedule.mock.calls[0].result
+  closed.session.close()
+  assert.ok(cleared(closedTimer), "closed")
+
+  const ended = await setup()
+  assert.equal(schedule.mock.callCount(), 2)
+  const endedTimer = schedule.mock.calls[1].result
+  ended.router.fail = {
+    status: 401,
+    code: "channel_error",
+  }
+  await assert.rejects(ended.session.fetch("/"), isError("channel_error"))
+  assert.ok(cleared(endedTimer), "ended by the router")
+})
+
 test("openHolder overwrites the request secret it decoded", async (t) => {
   const s = await setup()
   const shared = s.session.share()
