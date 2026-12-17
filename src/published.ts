@@ -17,7 +17,13 @@ import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "./base64.js"
 import { subtle } from "./crypto-env.js"
 import { C8sVerifyError, fail } from "./errors.js"
 import type { TdxImage } from "./manifest.js"
-import { readMeasurements, tdxImages, type ImagePin } from "./measurements.js"
+import {
+  readMeasurements,
+  tdxImages,
+  type ImagePin,
+  type LaunchFileBinding,
+  type TdxRegisters,
+} from "./measurements.js"
 import { encodePEM } from "./pem.js"
 import { launchSeed } from "./pins.js"
 import {
@@ -66,7 +72,7 @@ const CURVE_BYTES: Record<string, number> = {
 export type { ImagePin } from "./measurements.js"
 
 /** An accepted Trust Authority image: its guest registers and launch file pinned (CheckPins). */
-export type TAImage = ImagePin & { rtmr1: string; rtmr2: string; launchFile: string }
+export type TAImage = TdxRegisters & { rtmr1: string; rtmr2: string } & LaunchFileBinding
 
 interface Key {
   spki: Uint8Array
@@ -113,8 +119,13 @@ function seedOf(image: ImagePin): string | undefined {
   if (image.launchFileDigest !== undefined) {
     return launchSeed(hexToBytes(image.launchFileDigest))
   }
-  const anchor = image.launchFile ?? image.approverKey
-  return anchor === undefined ? undefined : launchSeed(sha384(utf8ToBytes(anchor)))
+  if (image.launchFile !== undefined) {
+    return launchSeed(sha384(utf8ToBytes(image.launchFile)))
+  }
+  if (image.approverKey !== undefined) {
+    return launchSeed(sha384(utf8ToBytes(image.approverKey)))
+  }
+  return undefined
 }
 
 async function parseKeys(pem: string, at: string): Promise<Key[]> {

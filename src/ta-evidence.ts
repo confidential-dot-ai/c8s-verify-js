@@ -171,7 +171,7 @@ export async function verifyTAEvidence(
     build.mrtd === image.mrtd &&
     build.rtmr1 === image.rtmr1 &&
     build.rtmr2 === image.rtmr2 &&
-    (image.launchFile ?? build.launchFile) === build.launchFile &&
+    (image.launchFile === undefined || image.launchFile === build.launchFile) &&
     (image.launchFileDigest === undefined ||
       image.launchFileDigest === bytesToHex(sha384(utf8ToBytes(build.launchFile))))
   const accepted = state.accepted.filter((b) => taImages.some((image) => same(b, image)))

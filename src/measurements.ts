@@ -7,26 +7,54 @@ import { CANONICAL_REGISTER_HEX } from "./formats.js"
 import { decoding, hash, members, object, stringValue as str } from "./published-wire.js"
 import { parseStrictJson, type JsonValue } from "./strict-json.js"
 
-/** An entry's launch binding: at most one is set. */
-export interface LaunchBinding {
-  approverKey?: string
-  launchFile?: string
-  launchFileDigest?: string
+/** A binding to the approver key (PEM) that signs the launch configuration. */
+export interface ApproverKeyBinding {
+  approverKey: string
+  launchFile?: never
+  launchFileDigest?: never
 }
 
-/** One TDX image of a measurements document (attestation-go refvalues). */
-export interface ImagePin extends LaunchBinding {
+/** A binding to the launch file's exact bytes. */
+export interface LaunchFileBinding {
+  launchFile: string
+  approverKey?: never
+  launchFileDigest?: never
+}
+
+/** A binding to the launch file's digest (lowercase hex). */
+export interface LaunchFileDigestBinding {
+  launchFileDigest: string
+  approverKey?: never
+  launchFile?: never
+}
+
+/** No launch binding. */
+export interface Unbound {
+  approverKey?: never
+  launchFile?: never
+  launchFileDigest?: never
+}
+
+/** An entry's launch binding: one of its three kinds, or none. */
+export type LaunchBinding =
+  | ApproverKeyBinding
+  | LaunchFileBinding
+  | LaunchFileDigestBinding
+  | Unbound
+
+/** A TDX image's registers (attestation-go refvalues). */
+export interface TdxRegisters {
   name: string
   mrtd: string
   rtmr1?: string
   rtmr2?: string
 }
 
+/** One TDX image of a measurements document. */
+export type ImagePin = TdxRegisters & LaunchBinding
+
 /** One SEV-SNP image of a measurements document: its launch measurement and binding. */
-export interface SnpImagePin extends LaunchBinding {
-  name: string
-  measurement: string
-}
+export type SnpImagePin = { name: string; measurement: string } & LaunchBinding
 
 /** A list with at least one item. */
 export type NonEmpty<T> = [T, ...T[]]
@@ -45,11 +73,6 @@ const BINDINGS = ["approver_key", "launch_file", "launch_file_digest", "launch_f
 const SNP_BINDINGS = ["approver_key", "launch_file", "launch_file_digest"]
 const sha384Digest = register
 const sha256Digest = hash
-const BINDING_KEYS: Record<string, keyof LaunchBinding> = {
-  approver_key: "approverKey",
-  launch_file: "launchFile",
-  launch_file_digest: "launchFileDigest",
-}
 
 interface Reading {
   at: string
@@ -127,7 +150,7 @@ function mapNonEmpty<T, U>(items: NonEmpty<T>, f: (item: T, i: number) => U): No
 
 function tdxImage(entry: JsonValue, where: string, reading: Reading): ImagePin {
   const m = members(entry, where, ["name", "mrtd"], ["rtmr", ...BINDINGS])
-  const image: ImagePin = {
+  const image: TdxRegisters = {
     name: uniqueName(m, where, reading.names),
     mrtd: register(m.get("mrtd"), `${where}.mrtd`),
   }
@@ -159,7 +182,7 @@ function uniqueName(m: Map<string, JsonValue>, where: string, names: Set<string>
   return name
 }
 
-function readRtmrs(image: ImagePin, rtmr: JsonValue, where: string, at: string): void {
+function readRtmrs(image: TdxRegisters, rtmr: JsonValue, where: string, at: string): void {
   if (rtmr.kind !== "array" || rtmr.items.length > 4) {
     throw new Error(`${where}.rtmr: at most 4 registers`)
   }
@@ -195,8 +218,22 @@ function launchBinding(
   if (value === "") {
     throw new Error(`${where}.${kind} is empty`)
   }
+  return bindingOf(kind, pinned)
+}
+
+function bindingOf(kind: string, value: string): LaunchBinding {
+  if (kind === "approver_key") {
+    return {
+      approverKey: value,
+    }
+  }
+  if (kind === "launch_file") {
+    return {
+      launchFile: value,
+    }
+  }
   return {
-    [BINDING_KEYS[kind]]: pinned,
+    launchFileDigest: value,
   }
 }
 

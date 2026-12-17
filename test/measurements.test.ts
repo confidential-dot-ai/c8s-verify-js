@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url"
 import { dirname, join } from "node:path"
 
 import { C8sVerifyError } from "../src/errors.js"
-import { readMeasurements, tdxImages } from "../src/measurements.js"
+import { readMeasurements, tdxImages, type SnpImagePin } from "../src/measurements.js"
 
 // `c8s measurements derive --tee sev-snp` of the v0.140.0 Trust Authority manifest.
 const SAMPLE = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "ta-images-sev-snp.json")
@@ -110,4 +110,16 @@ test("the TDX narrowing returns a TDX document's images and refuses a SEV-SNP do
       e.code === "unsupported" &&
       e.message === "taImages: a SEV-SNP measurements document is not supported",
   )
+})
+
+test("an image's type holds at most one launch binding", () => {
+  const both = {
+    name: "image",
+    measurement: M,
+    launchFile: "f",
+    approverKey: "k",
+  }
+  // @ts-expect-error An image binds at most one launch.
+  const image: SnpImagePin = both
+  assert.equal(image.name, "image")
 })
