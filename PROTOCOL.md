@@ -965,7 +965,9 @@ neither the pin nor the pin extended by a prefix of `measured_policies`, that
 list is malformed, or RTMR[3] is not the `rtmr3Binding` pin's), `invalid_cert` /
 `cert_chain` (mesh leaf does not chain to the selected CA or is expired),
 `identity_binding` (including a missing or malformed `route_digest`),
-`key_binding`, and `route_denied` (the bound route digest is not in the
+`key_binding` (a key exchange value of the wrong size or not echoed, a
+low-order X25519 value, or a failed X-Wing operation, whose error is the
+`cause`), and `route_denied` (the bound route digest is not in the
 `routeDigests` pin set, or is not the operator-signed published manifest's).
 With `routeOperatorKeys`, `route_manifest_unavailable` (the publication fetch
 failed or returned a status other than 200), `route_manifest_invalid` (the body
