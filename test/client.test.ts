@@ -480,6 +480,27 @@ test("fetch refuses an empty Host and an Upgrade before sealing", async () => {
   assert.equal(sent.length, 0)
 })
 
+test("fetch refuses headers that are neither a record nor pairs before sealing", async () => {
+  const sent: SentEnvelope[] = []
+  const session = await tunnelSession("https://lb.test", sent)
+  const cases: unknown[] = [
+    new Headers({
+      authorization: "Bearer t",
+    }),
+    new Map([["authorization", "Bearer t"]]),
+    "authorization: Bearer t",
+  ]
+  for (const headers of cases) {
+    await assert.rejects(
+      // An untyped caller: the type admits only a record or pairs.
+      () => session.fetch("/", { headers } as Parameters<typeof session.fetch>[1]),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+      String(headers),
+    )
+  }
+  assert.equal(sent.length, 0)
+})
+
 test("fetch refuses more than one Host before sealing", async () => {
   const sent: SentEnvelope[] = []
   const session = await tunnelSession("https://lb.test", sent)

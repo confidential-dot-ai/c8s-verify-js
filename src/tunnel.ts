@@ -478,7 +478,7 @@ export interface RequestInit {
    * Request headers: a plain record, or ordered [name, value] pairs when a
    * field repeats (Cookie). Duplicate pairs reach the backend intact. Without
    * a `Host` field, `Host` is the base URL's host; more than one is refused.
-   * Names and values must be strings.
+   * Names and values must be strings; a `Headers` instance is refused.
    */
   headers?: Record<string, string> | [string, string][]
   body?: string | Uint8Array
@@ -674,7 +674,7 @@ export class Tunnel {
           ? utf8ToBytes(init.body)
           : init.body
     const headers = withHost(
-      Array.isArray(init.headers) ? init.headers : Object.entries(init.headers ?? {}),
+      Array.isArray(init.headers) ? init.headers : recordEntries(init.headers ?? {}),
       this.host,
     )
     const expect = init.expect === undefined ? this._expect : checkExpect(init.expect)
@@ -899,6 +899,14 @@ export function originHost(baseUrl: string): string {
     )
   }
   return url.host
+}
+
+/** A header record's fields; refuses anything else, such as a `Headers`, whose fields it would not see. */
+function recordEntries(headers: Record<string, string>): [string, string][] {
+  if (typeof headers !== "object" || Symbol.iterator in headers) {
+    fail("invalid_request", "request headers must be a plain record or [name, value] pairs")
+  }
+  return Object.entries(headers)
 }
 
 /** Return the request headers with exactly one Host field: the caller's, or `host` appended. */
