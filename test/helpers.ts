@@ -184,7 +184,7 @@ export async function buildLBBundle(
     routeDigest?: Uint8Array
     leaf?: { leafPem: string; leafKeyPem: string }
   } = {},
-): Promise<{ bundle: AttestationBundle; meshCaPem: string }> {
+): Promise<{ bundle: AttestationBundle; meshCaPem: string; transcript: Uint8Array }> {
   const fixtures = await loadFixtures()
   const frontDoorMode = opts.frontDoorMode ?? "acme"
   const leafPem = opts.leaf?.leafPem ?? fixtures.leafPem
@@ -209,6 +209,7 @@ export async function buildLBBundle(
   return {
     bundle,
     meshCaPem: fixtures.meshCaPem,
+    transcript: minted.transcript,
   }
 }
 
