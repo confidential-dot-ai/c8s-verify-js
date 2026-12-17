@@ -1,7 +1,7 @@
 // Shared sessions: Session.share() and the holder entry point against a stub
 // router built on the server end of the tunnel.
 
-import { test } from "node:test"
+import { test, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 
 import { Session } from "../src/index.js"
@@ -586,17 +586,41 @@ test("an untouched shareable session overwrites its raw request secret at the de
   assert.ok(erased(s.raw))
 })
 
+/** Count the timers the mocked setTimeout arms, and the calls to their unref. */
+function countTimers(t: TestContext): { armed: number; unrefed: number } {
+  const counts = {
+    armed: 0,
+    unrefed: 0,
+  }
+  const arm = globalThis.setTimeout
+  t.mock.method(globalThis, "setTimeout", (callback: () => void, ms?: number) => {
+    counts.armed++
+    const timer = arm(callback, ms)
+    const unref = timer.unref.bind(timer)
+    timer.unref = () => {
+      counts.unrefed++
+      return unref()
+    }
+    return timer
+  })
+  return counts
+}
+
 test("a shareable session whose deadline timer fires early waits for the time left", async (t) => {
   t.mock.timers.enable({
     apis: ["setTimeout"],
   })
+  const timers = countTimers(t)
   const s = await setup()
   s.clock.now = NOW + MAX_AGE - 0.001
   t.mock.timers.tick(MAX_AGE * 1000)
   assert.equal(s.session.ended, undefined)
+  assert.equal(timers.armed, 2, "armed again once")
   s.clock.now = NOW + MAX_AGE
   t.mock.timers.tick(1000)
   assert.ok(erased(s.raw))
+  assert.equal(timers.armed, 2, "not armed after the session ended")
+  assert.equal(timers.unrefed, 2)
 })
 
 test("a shareable session clears its deadline timer when it is closed or the router ends it", async (t) => {
