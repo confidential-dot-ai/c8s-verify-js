@@ -1,0 +1,22 @@
+{
+  "schema_version": "1",
+  "tee": "sev-snp",
+  "measurements": [
+    {
+      "name": "ta-v0.140.0-smp2",
+      "measurement": "0bc90a1ad69820f1cc3a144db1ed91d8b53e4ff16e3766b06c33297e117d6df4a863de634e2b887f4efe3429ceb6eb8e"
+    },
+    {
+      "name": "ta-v0.140.0-smp4",
+      "measurement": "a7ede118c7084b9aa506f5016dde8f2e847f57019ab001ef5f7106b122d17ec12f6c9dde07a62c046b49ece7ce20d771"
+    },
+    {
+      "name": "ta-v0.140.0-smp8",
+      "measurement": "81ebafa4f817d14ada8721066d0e5e4e95fbe73888b33870ff11564419b7ef1884cacbf30b4216ec0c66d8cca5029c82"
+    },
+    {
+      "name": "ta-v0.140.0-smp16",
+      "measurement": "ce088f7e48b4ff422407c4a96a67d5b112e6668139586e24a47794d01bc77fae3796d0eb51163e0e99f8223082ca6e67"
+    }
+  ]
+}

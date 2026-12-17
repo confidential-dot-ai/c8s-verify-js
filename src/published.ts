@@ -16,8 +16,8 @@ import { parse as parseYaml } from "yaml"
 import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "./base64.js"
 import { subtle } from "./crypto-env.js"
 import { C8sVerifyError, fail } from "./errors.js"
-import { CANONICAL_REGISTER_HEX } from "./formats.js"
 import type { TdxImage } from "./manifest.js"
+import { readMeasurements, tdxImages, type ImagePin } from "./measurements.js"
 import { encodePEM } from "./pem.js"
 import { launchSeed } from "./pins.js"
 import {
@@ -63,20 +63,10 @@ const CURVE_BYTES: Record<string, number> = {
   "P-521": 66,
 }
 
+export type { ImagePin } from "./measurements.js"
+
 /** An accepted Trust Authority image: its guest registers and launch file pinned (CheckPins). */
 export type TAImage = ImagePin & { rtmr1: string; rtmr2: string; launchFile: string }
-
-/** One TDX image of a measurements document (attestation-go refvalues). */
-export interface ImagePin {
-  name: string
-  mrtd: string
-  rtmr1?: string
-  rtmr2?: string
-  /** The launch binding: at most one is set. */
-  approverKey?: string
-  launchFile?: string
-  launchFileDigest?: string
-}
 
 interface Key {
   spki: Uint8Array
@@ -113,96 +103,9 @@ export interface PublishedPolicy {
   allowlist: Uint8Array
 }
 
-const BINDINGS = ["approver_key", "launch_file", "launch_file_digest", "launch_file_field"]
-
-/** Parse a TDX measurements document as attestation-go refvalues.Parse does. */
+/** Read a measurements document the published flow takes as TDX images. */
 export function parseImages(doc: string | Uint8Array, at: string): ImagePin[] {
-  return decoding(at, () => {
-    const top = object(parseStrictJson(typeof doc === "string" ? utf8ToBytes(doc) : doc), at, [
-      "schema_version",
-      "tee",
-      "measurements",
-    ])
-    const version = str(top("schema_version"), "schema_version")
-    if (!["1", "2", "3"].includes(version)) {
-      throw new Error(`schema_version ${version}`)
-    }
-    if (str(top("tee"), "tee") !== "tdx") {
-      fail("unsupported", `${at}: only a tdx measurements document is supported`)
-    }
-    const list = top("measurements")
-    if (list?.kind !== "array" || list.items.length === 0) {
-      throw new Error("measurements must name at least one image")
-    }
-    const names = new Set<string>()
-    return list.items.map((item, i) => {
-      const where = `measurements[${i}]`
-      const m = members(item, where, ["name", "mrtd"], ["rtmr", ...BINDINGS])
-      const image: ImagePin = {
-        name: str(m.get("name"), `${where}.name`),
-        mrtd: "",
-      }
-      if (image.name.trim() === "" || names.has(image.name)) {
-        throw new Error(`${where}: a name is required and unique`)
-      }
-      names.add(image.name)
-      image.mrtd = register(m.get("mrtd"), `${where}.mrtd`)
-      const rtmr = m.get("rtmr")
-      if (rtmr !== undefined) {
-        if (rtmr.kind !== "array" || rtmr.items.length > 4) {
-          throw new Error(`${where}.rtmr: at most 4 registers`)
-        }
-        rtmr.items.forEach((v, r) => {
-          if (v.kind === "literal" && v.value === null) {
-            return
-          }
-          if (r === 0) {
-            throw new Error(`${where}.rtmr[0] must be null`)
-          }
-          if (r === 3) {
-            fail("unsupported", `${at}: ${where} pins RTMR[3], which is not supported`)
-          }
-          const value = v.kind === "string" && v.value === "" ? "0".repeat(96) : undefined
-          image[r === 1 ? "rtmr1" : "rtmr2"] = value ?? register(v, `${where}.rtmr[${r}]`)
-        })
-      }
-      const bindings = BINDINGS.filter((b) => m.has(b))
-      if (bindings.length > 1) {
-        throw new Error(`${where}: at most one launch binding`)
-      }
-      if (bindings[0] === "launch_file_field") {
-        fail("unsupported", `${at}: ${where}.launch_file_field is not supported`)
-      }
-      if (bindings.length > 0 && bindings[0] !== "approver_key" && version === "1") {
-        throw new Error(`${bindings[0]} requires schema_version 2 or 3`)
-      }
-      const value = bindings.length > 0 ? str(m.get(bindings[0]), bindings[0]) : undefined
-      if (bindings[0] === "approver_key") {
-        image.approverKey = value
-      }
-      if (bindings[0] === "launch_file") {
-        image.launchFile = value
-      }
-      if (bindings[0] === "launch_file_digest") {
-        image.launchFileDigest = register(
-          m.get("launch_file_digest"),
-          `${where}.launch_file_digest`,
-        )
-      }
-      if (value === "") {
-        throw new Error(`${where}.${bindings[0]} is empty`)
-      }
-      return image
-    })
-  })
-}
-
-function register(value: JsonValue | undefined, at: string): string {
-  const s = str(value, at)
-  if (!CANONICAL_REGISTER_HEX.test(s)) {
-    throw new Error(`${at}: must be 96 lowercase hex characters`)
-  }
-  return s
+  return tdxImages(readMeasurements(doc, at), at)
 }
 
 /** The RTMR[3] seed of an image's launch binding, or undefined when it binds none. */
