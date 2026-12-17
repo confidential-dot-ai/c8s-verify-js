@@ -1,4 +1,4 @@
-# Cloudflare Worker integration (`attest-lb` + KV + streaming `fetch`)
+# Cloudflare Worker integration
 
 This example verifies a C8s cluster from a Cloudflare Worker and only sends
 traffic to it while the verification is fresh:
