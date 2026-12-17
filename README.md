@@ -521,8 +521,10 @@ again otherwise:
 ```js
 import { routerDigest } from "@confidential.ai/c8s-verify";
 
+const hex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+
 const digest = await routerDigest(err.details.taCertPem, meshCaPem);
-if (!acceptedAllowlistDigests.has(toHex(digest))) {
+if (!acceptedAllowlistDigests.has(hex(digest))) {
   throw err; // connect again: the handshake applies the full policy
 }
 holder.expect = {
