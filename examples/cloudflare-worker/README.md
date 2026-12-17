@@ -209,16 +209,18 @@ Each run of `refresh-session.ts` acts on what KV holds (the decisions are in
   must head the operator-signed allowlist chain, which only the full policy
   checks; `routerDigest` alone proves only that the leaf comes from the mesh
   CA.
-- A session the router retired: it deletes the record, then runs a new
-  handshake. Until a handshake succeeds, the Worker answers
-  `session_missing`: while the refresher fails, the Worker serves nothing.
+- A session the router retired, or one the Worker cannot open: it deletes
+  the record, then runs a new handshake. Until a handshake succeeds, the
+  Worker answers `session_missing`: while the refresher fails, the Worker
+  serves nothing.
 
-The Worker reports a digest refusal through KV key `c8s:signal` and an ended
-session through `c8s:retired`, writing each only when its content changes. It
-answers 503 with:
+The Worker reports a digest refusal through KV key `c8s:signal`, and a
+session that ended or that it cannot open through `c8s:retired`, writing each
+only when its content changes. It answers 503 with:
 
 - `session_missing` before the first refresh;
-- `session_invalid` when the record is not a live shared session;
+- `session_invalid` when the record is not a live shared session. It reports
+  this, so the refresher replaces the session;
 - `route_digest_changed` or `router_digest_changed` when the router refused
   the request under a digest not yet verified. The session stays live: once
   the refresher publishes the new digest, the Worker sends under it;
@@ -243,7 +245,9 @@ cannot send, returns `502 {"error":"tunnel_failed"}`.
   anyone who can write it can point the Worker at a session they hold.
 - **Clocks.** Every holder stamps requests with its own clock, and the router
   refuses a request 120 seconds or more behind the newest it accepted on the
-  session. Holders' clocks must agree within 120 seconds.
+  session. Holders' clocks must agree within 120 seconds. The refresher's
+  clock must agree with Workers' too: a Worker cannot open a session
+  established more than 120 seconds ahead of its own clock.
 - **Idle sessions.** The router retires a session unused for its idle TTL
   (`session_idle_ttl`, 5 minutes by default), and only the router enforces
   it. The first request after that gets `session_ended` and reports it, so an

@@ -231,3 +231,17 @@ test("a retired session gets a handshake even with a route digest signal pending
   assert.equal(kv.has(RETIRED_KEY), false)
   assert.equal(kv.has(SIGNAL_KEY), false)
 })
+
+test("refresh replaces a session the Worker cannot open", async () => {
+  const { r, kv, calls } = refresher({
+    [SESSION_KEY]: record(),
+    [RETIRED_KEY]: {
+      sessionId: "s1",
+      code: "session_invalid",
+    },
+  })
+  assert.equal(await refresh(r), "handshake")
+  assert.equal(calls.handshakes, 1)
+  assert.equal(kv.has(SESSION_KEY), false)
+  assert.equal(kv.has(RETIRED_KEY), false)
+})
