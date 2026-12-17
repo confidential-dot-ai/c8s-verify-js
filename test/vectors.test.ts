@@ -446,7 +446,7 @@ test("a session of one kind authenticates nothing of the other kind's vectors", 
   const failed = (e: unknown) =>
     e instanceof C8sVerifyError &&
     e.code === "channel_error" &&
-    /failed authentication/.test(e.message)
+    e.message.includes("failed authentication")
 
   await assert.rejects(
     new TunnelServer(sessionId, strict).openRequest(hexToBytes(f.request_body_hex)),
