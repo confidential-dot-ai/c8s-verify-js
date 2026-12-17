@@ -373,7 +373,7 @@ export interface AttestationBundle {
   /**
    * attest-pq: seconds after the handshake at which the router retires the
    * session. Unauthenticated: used for scheduling and as the erasure
-   * deadline, at most 24 hours.
+   * deadline, at most 5 hours.
    */
   session_max_age?: number
 }

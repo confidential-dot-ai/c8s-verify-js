@@ -244,9 +244,9 @@ The bundle states the session's idle TTL and maximum age;
 router enforces the idle TTL: schedule a request or a new handshake before
 it lapses. The `Session` erases its secret on `session.close()`, and on its
 first use (a request or `session.ended`) `maxAgeSeconds` or more after the
-handshake: the bundle's `session_max_age`, at most 24 hours, else 5 hours.
-A session connected with `shareable: true` also erases it at that deadline,
-unused.
+handshake: the bundle's `session_max_age` when shorter than 5 hours, else 5
+hours. A session connected with `shareable: true` also erases it at that
+deadline, unused.
 Both the deadline and request timestamps read the client's `now` option (Unix
 seconds), which defaults to the system clock.
 

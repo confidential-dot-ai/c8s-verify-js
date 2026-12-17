@@ -852,8 +852,9 @@ A tunnel request on an unknown or expired session returns HTTP 401
 A holder erases its request secret when it is closed, when the session ended
 (below), and no later than the session's maximum age after it received the
 session; for the client that ran the handshake, that period starts at the
-handshake. The maximum age is the bundle's `session_max_age`, at most 24
-hours, else 5 hours (`Session.maxAgeSeconds`). The deadline is enforced on
+handshake. The maximum age is the bundle's `session_max_age` when it is
+shorter than 5 hours, else 5 hours (`Session.maxAgeSeconds`): the
+unauthenticated value may only shorten the default. The deadline is enforced on
 use: past it, a request fails without being sent. A client connected with
 `shareable: true` also erases its raw request secret at the deadline. A
 response whose key is already derived may complete.

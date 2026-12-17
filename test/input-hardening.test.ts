@@ -625,7 +625,7 @@ test("connect keys the session to the session_id it verified", async () => {
   assert.deepEqual(headers, [verified])
 })
 
-test("connect takes the session lifetimes from the bundle, capping the maximum age", async () => {
+test("connect takes the session lifetimes from the bundle, capping the maximum age at 5 hours", async () => {
   const connectWith = async (lifetimes: Record<string, unknown>) => {
     const fetch: typeof globalThis.fetch = async (_input, init) => {
       const { nonce, xwing_ek } = JSON.parse(init?.body as string)
@@ -653,7 +653,7 @@ test("connect takes the session lifetimes from the bundle, capping the maximum a
     await connectWith({
       session_max_age: 10 * 86400,
     }),
-    [86400, undefined],
+    [5 * 60 * 60, undefined],
   )
   assert.deepEqual(
     await connectWith({

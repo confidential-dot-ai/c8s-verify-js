@@ -30,7 +30,6 @@ import {
 } from "./verify.js"
 import { deriveSession, generateXWingKeyPair, xwingDecapsulate } from "./keyagreement.js"
 import {
-  SESSION_MAX_AGE_LIMIT_SECONDS,
   DEFAULT_PREFIX,
   SESSION_MAX_AGE_SECONDS,
   Tunnel,
@@ -879,8 +878,7 @@ export class Session {
   readonly exporter: Uint8Array
   /**
    * Seconds after the handshake at which the session's secret is erased: the
-   * bundle's `session_max_age`, at most 24 hours, else the router's default
-   * of 5 hours.
+   * bundle's `session_max_age` when shorter than 5 hours, else 5 hours.
    */
   readonly maxAgeSeconds: number
   /**
@@ -897,9 +895,10 @@ export class Session {
   constructor(o: SessionOptions) {
     const now = o.now ?? (() => Date.now() / 1000)
     const routes = o.routes
+    // INVARIANT: the bundle's unauthenticated maximum age may only shorten the default.
     this.maxAgeSeconds = Math.min(
       o.maxAgeSeconds ?? SESSION_MAX_AGE_SECONDS,
-      SESSION_MAX_AGE_LIMIT_SECONDS,
+      SESSION_MAX_AGE_SECONDS,
     )
     this.idleTtlSeconds = o.idleTtlSeconds
     this.establishedAt = o.establishedAt ?? now()
