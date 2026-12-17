@@ -198,7 +198,9 @@ Each run of `refresh-session.ts` acts on what KV holds (the decisions are in
   `session_max_age`, 5 hours by default): it verifies the router with
   `createPublishedClient(...).connect({ shareable: true })` and stores a new
   record that expires with the session. Rotating early leaves the Worker a
-  live session while the next handshake runs.
+  live session while the next handshake runs. When a handshake fails, the
+  Worker's signals stay as they were and the next run tries again; the
+  Worker keeps a session not yet retired until it reaches its maximum age.
 - A route digest change the Worker reported: it verifies the new digest and
   adds it to the record, so the session carries on without a handshake. The
   digest must be that of the manifest the router publishes at
