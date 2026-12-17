@@ -59,8 +59,6 @@ proves the cluster is theirs and not another deployment of the same software.
 |---|---|---|
 | `VERDICTS` | KV namespace | where the cron stores the verdict (key `c8s:verdict`) |
 | `UPSTREAM_BASE_URL` | text | the cluster's public URL, e.g. `https://api.example.com` |
-| `FMSPC` | text | the cluster's Intel TDX FMSPC, e.g. `70a06d070000` |
-| `PCK_CA` | text | `platform` or `processor`: the CA that issued the hosts' PCK certificates |
 | `VERDICT_TTL_SECONDS` | text, optional | how old a verdict may be before requests are refused; default `300` |
 
 Plus a Cron Trigger `* * * * *`, `compatibility_flags = ["nodejs_compat"]`,
@@ -79,22 +77,22 @@ above the Free plan's 10 ms.
   "triggers": { "crons": ["* * * * *"] },
   "vars": {
     "UPSTREAM_BASE_URL": "https://api.example.com",
-    "FMSPC": "70a06d070000",
-    "PCK_CA": "platform",
     "VERDICT_TTL_SECONDS": "300"
   },
   "kv_namespaces": [{ "binding": "VERDICTS", "id": "<your-kv-namespace-id>" }]
 }
 ```
 
-The cluster's operator gives you `FMSPC` and `PCK_CA` along with the pins.
+There is no per-cluster Intel setting: the cron fetches the Intel collateral
+the verifier asks for, whose URLs come from the quotes themselves.
 
 ## 4. Add it to your Worker
 
 `worker.ts` has two pieces. To add them to an existing Worker:
 
-1. **The cron.** Copy `fetchIntelTdxCollateral`, `ensureWasm` and the
-   `scheduled` handler from `worker.ts` into your Worker's default export. It
+1. **The cron.** Copy `ensureWasm`, `fetchIntelCollateral`,
+   `missingCollateral`, `attest` and the `scheduled` handler from `worker.ts`
+   into your Worker. It
    writes KV only on a verified verdict, so a failed run leaves the last good
    verdict in place until it expires.
 2. **The gate.** Copy `verdict.ts`, and in your `fetch` handler, before you
@@ -144,11 +142,16 @@ the cluster stops verifying. Fractions such as `"0.5"` are allowed.
 
 ## Collateral notes
 
-`createPublishedClient` defaults to TDX and reuses `tdxCollateral` for both the
-router and the Trust Authority. If your Trust Authority runs on a different
-FMSPC than your router, pass `taCollateral: { tdxCollateral: taTdxCollateral }`
-alongside `tdxCollateral`; supplying collateral for the wrong FMSPC fails with
-`collateral_required`.
+The first run in an isolate calls `attestLB()` without collateral. The verifier
+refuses with `collateral_required` and lists the Intel PCS URLs it needs (TCB
+info for the quote's FMSPC, the QE identity, the PCK CRL of the quote's CA and
+the root CA CRL). `attest` fetches them and tries again, and the isolate keeps
+the list, so later runs fetch the collateral up front.
+
+`createPublishedClient` uses the same `tdxCollateral` for the router and the
+Trust Authority, which holds when both run on the same platform. If the Trust
+Authority runs on a platform with another FMSPC, pass its collateral as
+`taCollateral: { tdxCollateral: taTdxCollateral }`.
 
 ## Security scope
 

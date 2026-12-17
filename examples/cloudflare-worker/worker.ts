@@ -1,5 +1,5 @@
 import wasm from "@confidential.ai/c8s-verify/wasm/attestation_wasm_bg.wasm";
-import { createPublishedClient, initVerifier, type TdxCollateral } from "@confidential.ai/c8s-verify";
+import { C8sVerifyError, createPublishedClient, initVerifier, type TdxCollateral } from "@confidential.ai/c8s-verify";
 import { OPERATOR_KEYS_PEM, TA_IMAGES_JSON } from "./pins";
 import { type CachedVerdict, validateCachedVerdict } from "./verdict"
 
@@ -7,8 +7,6 @@ export interface Env {
   VERDICTS: KVNamespace;
   UPSTREAM_BASE_URL: string;   // e.g. "https://api.confidential.ai"
   VERDICT_TTL_SECONDS?: string // e.g. "300"; absent means 300
-  FMSPC: string;               // e.g. "70a06d070000"
-  PCK_CA?: string;             // "platform" or "processor" (default "platform")
 }
 
 const KV_KEY = "c8s:verdict";
@@ -18,32 +16,65 @@ function ensureWasm(): Promise<void> {
   return (wasmReady ??= initVerifier(wasm));
 }
 
-async function fetchIntelTdxCollateral(fmspc: string, pckCa: string): Promise<TdxCollateral> {
-  const ca = pckCa === "processor" ? "processor" : "platform";
-  const [tcbRes, qeRes, pckCrlRes, rootCrlRes] = await Promise.all([
-    fetch(`https://api.trustedservices.intel.com/tdx/certification/v4/tcb?fmspc=${fmspc}`),
-    fetch("https://api.trustedservices.intel.com/tdx/certification/v4/qe/identity"),
-    fetch(`https://api.trustedservices.intel.com/sgx/certification/v4/pckcrl?ca=${ca}&encoding=der`),
-    fetch("https://certificates.trustedservices.intel.com/IntelSGXRootCA.der"),
-  ]);
-  for (const res of [tcbRes, qeRes, pckCrlRes, rootCrlRes]) {
-    if (!res.ok) throw new Error(`Intel PCS fetch failed: HTTP ${res.status}`);
+// Intel collateral for the URLs the verifier asked for (the FMSPC and the PCK
+// CA come from the quote itself, so nothing here is configured per cluster).
+async function fetchIntelCollateral(urls: string[]): Promise<TdxCollateral> {
+  const c: Partial<TdxCollateral> = {};
+  for (const url of urls) {
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`Intel PCS fetch failed: ${url}: HTTP ${res.status}`);
+    const body = new Uint8Array(await res.arrayBuffer());
+    const chain = (name: string) => decodeURIComponent(res.headers.get(name) ?? "");
+    if (url.includes("/tdx/certification/v4/tcb?")) {
+      c.tcbInfo = new TextDecoder().decode(body);
+      c.tcbInfoIssuerChain = chain("TCB-Info-Issuer-Chain");
+    } else if (url.endsWith("/tdx/certification/v4/qe/identity")) {
+      c.qeIdentity = new TextDecoder().decode(body);
+      c.qeIdentityIssuerChain = chain("SGX-Enclave-Identity-Issuer-Chain");
+    } else if (url.includes("/sgx/certification/v4/pckcrl?")) {
+      c.pckCrl = body;
+      c.pckCrlIssuerChain = chain("SGX-PCK-CRL-Issuer-Chain");
+    } else if (url.endsWith("/IntelSGXRootCA.der")) {
+      c.rootCaCrl = body;
+    } else {
+      throw new Error(`unexpected collateral URL ${url}`);
+    }
   }
-  const [tcbInfo, qeIdentity, pckCrlBuf, rootCrlBuf] = await Promise.all([
-    tcbRes.text(),
-    qeRes.text(),
-    pckCrlRes.arrayBuffer(),
-    rootCrlRes.arrayBuffer(),
-  ]);
-  return {
-    tcbInfo,
-    tcbInfoIssuerChain: decodeURIComponent(tcbRes.headers.get("TCB-Info-Issuer-Chain") ?? ""),
-    qeIdentity,
-    qeIdentityIssuerChain: decodeURIComponent(qeRes.headers.get("SGX-Enclave-Identity-Issuer-Chain") ?? ""),
-    pckCrl: new Uint8Array(pckCrlBuf),
-    pckCrlIssuerChain: decodeURIComponent(pckCrlRes.headers.get("SGX-PCK-CRL-Issuer-Chain") ?? ""),
-    rootCaCrl: new Uint8Array(rootCrlBuf),
-  };
+  return c as TdxCollateral;
+}
+
+// The URLs a collateral_required error lists, wherever it sits in the cause
+// chain (the Trust Authority's check wraps it).
+function missingCollateral(err: unknown): string[] | undefined {
+  for (let e = err; e instanceof Error; e = e.cause) {
+    if (e instanceof C8sVerifyError && e.code === "collateral_required") {
+      const missing = (e.details as { missing?: unknown } | undefined)?.missing;
+      if (Array.isArray(missing)) return missing.map(String);
+    }
+  }
+  return undefined;
+}
+
+// The collateral URLs this isolate learned, so later runs fetch them up front.
+let collateralUrls: string[] = [];
+
+async function attest(env: Env) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const tdxCollateral = collateralUrls.length > 0 ? await fetchIntelCollateral(collateralUrls) : undefined;
+    try {
+      return await createPublishedClient({
+        baseUrl: env.UPSTREAM_BASE_URL,
+        taImages: TA_IMAGES_JSON,
+        operatorKeys: OPERATOR_KEYS_PEM,
+        ...(tdxCollateral ? { tdxCollateral } : {}),
+      }).attestLB();
+    } catch (err) {
+      const missing = missingCollateral(err);
+      if (missing === undefined) throw err;
+      collateralUrls = [...new Set([...collateralUrls, ...missing])];
+    }
+  }
+  throw new Error("the verifier kept asking for collateral");
 }
 
 export default {
@@ -54,13 +85,7 @@ export default {
     ctx.waitUntil(
       (async () => {
         await ensureWasm();
-        const tdxCollateral = await fetchIntelTdxCollateral(env.FMSPC, env.PCK_CA ?? "platform");
-        const v = await createPublishedClient({
-          baseUrl: env.UPSTREAM_BASE_URL,
-          taImages: TA_IMAGES_JSON,
-          operatorKeys: OPERATOR_KEYS_PEM,
-          tdxCollateral,
-        }).attestLB();
+        const v = await attest(env);
 
         if (v.verdict !== "verified" || !v.servingLeafSha256) {
           throw new Error(`unexpected verdict: ${v.verdict}`);
