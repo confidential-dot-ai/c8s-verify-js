@@ -620,6 +620,30 @@ test("a connection below the floor is retried once, and succeeds once the replic
   assert.deepEqual(client.routeFloor, floor)
 })
 
+test("a connection retried below the floor sends a fresh X-Wing key", async () => {
+  const v = await shared()
+  const [r12, r13] = v.valid
+  const server: RouteServer = routeServer(
+    () => (server.attestCalls() <= 1 ? r12.route_digest : r13.route_digest),
+    [ok(r12.envelope), ok(r13.envelope)],
+  )
+  const keys: string[] = []
+  const f: typeof fetch = async (input, init) => {
+    const url = input instanceof Request ? input.url : String(input)
+    if (url.endsWith("/attest-pq")) {
+      keys.push((JSON.parse(init?.body as string) as { xwing_ek: string }).xwing_ek)
+    }
+    return server.fetch(input, init)
+  }
+  const client = await routeClient(f, v.operator_public_key_pem, {
+    revision: 13,
+    digest: r13.route_digest,
+  })
+  await client.connect()
+  assert.equal(keys.length, 2)
+  assert.notEqual(keys[0], keys[1])
+})
+
 test("a revision conflict with the floor is not retried", async () => {
   const v = await shared()
   const [r12, r13] = v.valid
