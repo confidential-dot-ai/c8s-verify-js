@@ -14,13 +14,13 @@ import {
 } from "../src/index.js"
 import { C8sVerifyError } from "../src/errors.js"
 import { base64UrlToBytes } from "../src/base64.js"
-import { parseImages, publishedPolicy, type PublishedCache } from "../src/published.js"
+import { parseImages, type PublishedCache, type PublishedFamily } from "../src/published.js"
 import { injectVerifiers, verifiersOf, verifyAttestation, type Verifiers } from "../src/verify.js"
 import { extendRegister } from "../src/rtmr3.js"
 import { launchSeed } from "../src/pins.js"
 import { hexToBytes } from "../src/base64.js"
 import type { XWingKeyPair } from "../src/keyagreement.js"
-import { buildBundle, loadFixtures, quoting } from "./helpers.js"
+import { buildBundle, loadFixtures, publishedPolicy, quoting } from "./helpers.js"
 import {
   DEC_2026,
   fixtureCollateral,
@@ -1134,5 +1134,81 @@ test("a signed accepted entry is judged on the next derivation, while the kept e
     c.add("accepted", accepted(build))
     await assert.rejects(derived(c, kept), refused)
     assert.equal(kept.evidence, evidence)
+  }
+})
+
+test("the check derived with a policy judges the result verified under it, on the route_denied retry too", async (t) => {
+  pinClock(OCT_2026, t)
+  const c = await syntheticCluster()
+  c.add("nodes", {
+    nodes: c.image({
+      launch_file_digest: NODE_LAUNCH,
+    }),
+  })
+  c.routes("m1")
+  c.attesting(() => c.routes("m2"))
+  const client = new C8sClient({
+    baseUrl: "https://router.test",
+    taImages: c.image({}),
+    operatorKeys: c.operatorPem,
+    fetch: c.fetch,
+    allowPartial: true,
+    ...SYNTHETIC,
+  })
+  const held = client as unknown as { family: PublishedFamily }
+  const family = held.family
+  const checked: number[] = []
+  let derivations = 0
+  held.family = {
+    ...family,
+    routerCheck: (nodes, history) => {
+      const derivation = ++derivations
+      return {
+        pins: family.routerCheck(nodes, history).pins,
+        check: () => {
+          checked.push(derivation)
+          throw new C8sVerifyError("verification_failed", "the family refuses this router")
+        },
+      }
+    },
+  }
+  await assert.rejects(injectVerifiers(client, c.verifiers).connect(), /the family refuses/)
+  // The retry's derivation, which read the routes entry the first check refused.
+  assert.deepEqual(checked, [2])
+  assert.equal(c.urls.at(-1), "/log?from=4")
+})
+
+test("the TDX router pins need one node image that pins RTMR[1] and RTMR[2]", async (t) => {
+  pinClock(OCT_2026, t)
+  const node = (name: string, rtmr?: (string | null)[]) => ({
+    name,
+    mrtd: TD.mrtd,
+    rtmr,
+    launch_file_digest: NODE_LAUNCH,
+  })
+  const nodes = (...images: ReturnType<typeof node>[]) =>
+    JSON.stringify({
+      schema_version: "2",
+      tee: "tdx",
+      measurements: images,
+    })
+  const registers = [null, TD.rtmr1, TD.rtmr2, null]
+  const cases: [string, (e: unknown) => boolean][] = [
+    [
+      nodes(node("a", registers), node("b", registers)),
+      (e) =>
+        e instanceof C8sVerifyError &&
+        e.code === "unsupported" &&
+        e.message === "the chain pins 2 node images; one is supported",
+    ],
+    [nodes(node("a")), deniedWith(/node image "a" leaves RTMR\[1\] or RTMR\[2\] unpinned/)],
+  ]
+  for (const [doc, refused] of cases) {
+    const c = await syntheticCluster()
+    c.add("nodes", {
+      nodes: doc,
+    })
+    c.routes("m1")
+    await assert.rejects(derived(c), refused)
   }
 })
