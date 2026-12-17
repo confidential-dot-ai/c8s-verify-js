@@ -818,6 +818,11 @@ whose `error` is empty, is malformed. The codes:
 | 503 | `route_digest_changed` | `route_digest`: 32 bytes | another route manifest is applied |
 | 503 | `router_digest_changed` | `ta_cert_pem`: the mesh leaf and CA | the router's leaf renewed under another allowlist digest |
 
+A code's members are required: `time` is an unsigned integer, `route_digest`
+a 32-byte byte string and `ta_cert_pem` a non-empty text string. A refusal
+that lacks a member its code requires, or carries one of these members with
+another type, is malformed.
+
 `Session.fetch` surfaces a refusal as `channel_error` with
 `details.sealed: true`, `details.status`, `details.code` and, by code,
 `details.time`, `details.routeDigest` or `details.taCertPem`.
@@ -853,8 +858,11 @@ A holder erases its request secret when it is closed, when the session ended
 (below), and no later than the session's maximum age after it received the
 session; for the client that ran the handshake, that period starts at the
 handshake. The maximum age is the bundle's `session_max_age` when it is
-shorter than 5 hours, else 5 hours (`Session.maxAgeSeconds`): the
-unauthenticated value may only shorten the default. The deadline is enforced on
+shorter than 5 hours, else 5 hours (`Session.maxAgeSeconds`); a client also
+uses 5 hours when the value is absent or is not a positive integer. Since the
+value is outside the transcript, it may only shorten the default, which
+bounds what a forged one can do, and the router retires the session on its
+own limit. The deadline is enforced on
 use: past it, a request fails without being sent. A client connected with
 `shareable: true` also erases its raw request secret at the deadline. A
 response whose key is already derived may complete.
@@ -881,14 +889,19 @@ a reader, which refuses any other field, length or version. The
 client keeps the raw request secret only when connected with
 `shareable: true`, and overwrites it when the session ends.
 
+`openHolder` returns a `Holder`. Its `fetch`, `prepare`, `expect`, `ended`
+and `close` behave as on a `Session`, without route admission; it has no
+exporter. `sessionId`, `maxAgeSeconds` and `idleTtlSeconds` expose the
+session ID and its lifetimes.
+
 - **Who may hold what.** A holder runs no attestation: it relies on the
   verdict of the party that shared the session. Every holder can read and
   forge all of the session's traffic, including other holders'.
 - **Erasure deadline.** A holder's deadline is the maximum age after
   `establishedAt`, and never later than the maximum age after it received the
-  session. The maximum age is the object's `maxAgeSeconds`, else 5 hours, at
-  most 24 hours; a holder may shorten it. `openHolder` refuses a session past
-  it.
+  session. The maximum age is the object's `maxAgeSeconds`, else the holder's
+  `maxAgeSeconds` option, else 5 hours, at most 24 hours; the option may only
+  shorten a stated one. `openHolder` refuses a session past it.
 - **Digest changes.** A holder names verified digests in `expect_route` and
   `expect_router` as the client does. Verifying them needs the full client:
   `routerDigest(taCertPem, meshCaPem)` of the main entry point checks a
@@ -965,7 +978,9 @@ neither the pin nor the pin extended by a prefix of `measured_policies`, that
 list is malformed, or RTMR[3] is not the `rtmr3Binding` pin's), `invalid_cert` /
 `cert_chain` (mesh leaf does not chain to the selected CA or is expired),
 `identity_binding` (including a missing or malformed `route_digest`),
-`key_binding`, and `route_denied` (the bound route digest is not in the
+`key_binding` (a key exchange value of the wrong size or not echoed, a
+low-order X25519 value, or a failed X-Wing operation, whose error is the
+`cause`), and `route_denied` (the bound route digest is not in the
 `routeDigests` pin set, or is not the operator-signed published manifest's).
 With `routeOperatorKeys`, `route_manifest_unavailable` (the publication fetch
 failed or returned a status other than 200), `route_manifest_invalid` (the body

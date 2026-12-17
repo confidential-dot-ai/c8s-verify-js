@@ -223,7 +223,9 @@ The Worker reports a digest refusal through KV key `c8s:signal`, and a
 session that ended or that it cannot open through `c8s:retired`, writing each
 only when its content changes. It answers 503 with:
 
-- `session_missing` before the first refresh;
+- `session_unavailable` when the Worker could not read KV;
+- `session_missing` while KV holds no session: before the first refresh, and
+  after the refresher deleted a retired one until a handshake succeeds;
 - `session_invalid` when the record is not a live shared session. It reports
   this, so the refresher replaces the session;
 - `route_digest_changed` or `router_digest_changed` when the router refused

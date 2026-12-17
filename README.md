@@ -245,8 +245,8 @@ router enforces the idle TTL: schedule a request or a new handshake before
 it lapses. The `Session` erases its secret on `session.close()`, and on its
 first use (a request or `session.ended`) `maxAgeSeconds` or more after the
 handshake: the bundle's `session_max_age` when shorter than 5 hours, else 5
-hours. A session connected with `shareable: true` also erases it at that
-deadline, unused.
+hours (also when the value is not a positive integer). A session connected
+with `shareable: true` also erases it at that deadline, unused.
 Both the deadline and request timestamps read the client's `now` option (Unix
 seconds), which defaults to the system clock.
 
@@ -521,11 +521,16 @@ again otherwise:
 ```js
 import { routerDigest } from "@confidential.ai/c8s-verify";
 
+const hex = (bytes) => Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+
 const digest = await routerDigest(err.details.taCertPem, meshCaPem);
-if (!acceptedAllowlistDigests.has(toHex(digest))) {
+if (!acceptedAllowlistDigests.has(hex(digest))) {
   throw err; // connect again: the handshake applies the full policy
 }
-holder.expect = { router: [digest] };
+holder.expect = {
+  ...holder.expect,
+  router: [digest],
+};
 ```
 
 Know what you hand out:
