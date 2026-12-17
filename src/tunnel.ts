@@ -626,6 +626,24 @@ export class Tunnel {
     return this.secret
   }
 
+  /** The request secret, for the response to a request the router may have run. */
+  private liveAfterSend(): CryptoKey {
+    const ended = this.ended
+    if (ended !== undefined || this.secret === undefined) {
+      fail(
+        "channel_error",
+        `the session ended (${ended}) after the request was sent: its outcome is unknown`,
+        {
+          details: {
+            ended,
+            sent: true,
+          },
+        },
+      )
+    }
+    return this.secret
+  }
+
   /** Seal and send one request; see `Session.fetch`. */
   async fetch(path: string, init: RequestInit = {}): Promise<TunnelResponse> {
     try {
@@ -710,7 +728,8 @@ export class Tunnel {
     const opened = await openResponse(ByteReader.of(res), {
       sessionId: this.sessionIdBytes,
       requestId,
-      responseKey: (responseId) => deriveResponseKey(this.live(), requestId, timestamp, responseId),
+      responseKey: (responseId) =>
+        deriveResponseKey(this.liveAfterSend(), requestId, timestamp, responseId),
       signal,
     })
     let head: ReturnType<typeof decodeResponseHead>

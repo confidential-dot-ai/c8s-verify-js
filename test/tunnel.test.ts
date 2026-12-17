@@ -706,6 +706,34 @@ test("a response that arrives after the session ended is not opened", async () =
   await assert.rejects(h.tunnel.fetch("/"), channelError)
 })
 
+test("a request in flight when the session ends fails as sent, unlike one never sent", async () => {
+  let now = NOW
+  const h = await harness(
+    async (writer) => {
+      now = NOW + 10
+      return whole("x")(writer, {} as OpenedRequest)
+    },
+    {
+      expiresAt: NOW + 10,
+      now: () => now,
+    },
+  )
+  const inFlight = await h.tunnel.fetch("/").catch((e: unknown) => e)
+  const neverSent = await h.tunnel.fetch("/").catch((e: unknown) => e)
+  assert.ok(inFlight instanceof C8sVerifyError && neverSent instanceof C8sVerifyError)
+  assert.equal(inFlight.code, "channel_error")
+  assert.equal(neverSent.code, "channel_error")
+  assert.deepEqual(inFlight.details, {
+    ended: "expired",
+    sent: true,
+  })
+  assert.deepEqual(neverSent.details, {
+    ended: "expired",
+  })
+  assert.notEqual(inFlight.message, neverSent.message)
+  assert.equal(h.sent.length, 1)
+})
+
 test("a response that arrives past the deadline is not opened", async () => {
   let now = NOW
   const h = await harness(

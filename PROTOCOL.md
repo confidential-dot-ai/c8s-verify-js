@@ -938,6 +938,10 @@ What a holder may conclude about a request it sent:
 - `request_replayed` means an earlier copy was accepted and its response is
   lost. Accepted is not run: a copy refused for a digest was accepted too.
 - `request_expired` says nothing about an earlier copy.
+- A response that arrives after the session ended is not opened, but the
+  router may have run the request: it fails with `channel_error`,
+  `details.ended` and `details.sent: true`. A request that fails before it is
+  sent carries `details.ended` alone.
 - After a sealed digest refusal the router recorded the request and will not
   route it, so sealing it again is safe.
 - A sealed `clock_skew` or `tunnel_busy` refusal records nothing: a copy of

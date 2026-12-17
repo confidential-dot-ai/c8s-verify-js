@@ -262,6 +262,8 @@ router authenticated it:
 Only 401 `channel_error`, sealed or not, ends the session: the `Session`
 erases its request secret, `session.ended` names the code, and later requests
 fail without being sent, so the embedding app re-runs `client.connect()`.
+A request whose response arrives after the session ended fails with
+`details.sent: true`: the router may have run it.
 
 The router runs one request ID at most once. To retry a request that must
 not run twice, prepare it once and send the same bytes again:
