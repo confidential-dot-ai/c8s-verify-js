@@ -404,6 +404,49 @@ test("a session erases its secret 5 hours after the handshake, and on close", as
   assert.equal(sent.length, 1)
 })
 
+test("a prepared request sends under its prepare() signal unless send() names one", async () => {
+  const { requestSecret, exporter } = await deriveSession(
+    new Uint8Array(32).fill(0x07),
+    new Uint8Array(48).fill(0x33),
+  )
+  const signals: (AbortSignal | null | undefined)[] = []
+  const untilAborted = (_input: RequestInfo | URL, init?: RequestInit) => {
+    const signal = init?.signal
+    signals.push(signal)
+    return new Promise<Response>((_resolve, reject) => {
+      if (!signal) {
+        reject(new Error("sent without a signal"))
+        return
+      }
+      signal.addEventListener("abort", () => reject(signal.reason as Error))
+    })
+  }
+  const session = new Session({
+    baseUrl: "https://lb.test",
+    prefix: "/.well-known/c8s",
+    fetch: untilAborted,
+    sessionId: new Uint8Array(16).fill(0x0f),
+    requestSecret,
+    exporter,
+    attestation: {} as AttestationResult,
+  })
+  const prepared = new AbortController()
+  const other = new AbortController()
+  const request = await session.prepare("/", {
+    signal: prepared.signal,
+  })
+
+  const sent = request.send()
+  prepared.abort(new Error("prepared"))
+  await assert.rejects(sent, /prepared/)
+  const overridden = request.send({
+    signal: other.signal,
+  })
+  other.abort(new Error("other"))
+  await assert.rejects(overridden, /other/)
+  assert.deepEqual(signals, [prepared.signal, other.signal])
+})
+
 const hosts = (envelope: SentEnvelope) =>
   envelope.headers.filter(([name]) => name.toLowerCase() === "host").map(([, value]) => value)
 
