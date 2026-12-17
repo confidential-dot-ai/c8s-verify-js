@@ -1,13 +1,14 @@
 // Cross-language interoperability vectors, shared verbatim with c8s
 // pkg/overenc/testdata (regenerated there with `go test -update`), copied
 // byte for byte from c8s branch feat/tunnel-shared-sessions:
-// tunnel_v2_vectors.json from commit 07446131e4a4403fdf26c0e7c9ba6af3086b8c77,
+// tunnel_v2_vectors.json from commit 37d5ff9d1b61468dceb40e1b07b8cff91e99dbcd,
 // attest_pq_handshake_vectors.json from commit
 // dc405d2a614725a03bc068934c31df0bcf2104fb. Everything downstream of the recorded
 // X-Wing ciphertext is deterministic, so these tests reproduce the handshake —
 // seed-expanded keypair, decapsulation, identity transcript (route digest
 // included), session secrets — and the v2 record layer — request key, sealed
-// request, response frames — byte for byte against the Go implementation.
+// request, response frames, a following session's — byte for byte against the
+// Go implementation.
 
 import { test } from "node:test"
 import assert from "node:assert/strict"
@@ -133,6 +134,19 @@ interface TunnelVectors {
     response_body_hex?: string
     want: "authentication_failed" | "malformed" | "malformed_envelope"
   }[]
+  following_session: {
+    request_secret_hex: string
+    request_id_hex: string
+    timestamp: number
+    request_key_hex: string
+    request_plaintext_hex: string
+    request_body_hex: string
+    response_id_hex: string
+    response_key_hex: string
+    head_plaintext_hex: string
+    body_plaintext_hex: string
+    response_body_hex: string
+  }
 }
 
 const tunnelVectors = async () =>
@@ -368,6 +382,98 @@ test("record layer v2 invalid cases fail as the Go implementation's", async () =
       assert.throws(() => decodeRequest(opened.plaintext), fails, c.name)
     }
   }
+})
+
+test("a following session's golden vectors match the Go implementation byte for byte", async () => {
+  const v = await tunnelVectors()
+  const f = v.following_session
+  const sessionId = hexToBytes(v.session_id_hex)
+  const requestId = hexToBytes(f.request_id_hex)
+  const responseId = hexToBytes(f.response_id_hex)
+  const timestamp = BigInt(f.timestamp)
+
+  const secrets = await deriveSessionSecrets(
+    hexToBytes(v.shared_secret_hex),
+    hexToBytes(v.transcript_hash_hex),
+    true,
+  )
+  assert.equal(bytesToHex(secrets.requestSecret), f.request_secret_hex, "request secret")
+  assert.notEqual(f.request_secret_hex, v.request_secret_hex, "the kinds share a request secret")
+  assert.equal(bytesToHex(secrets.exporter), v.exporter_hex, "the exporter depends on the kind")
+  const secret = await importRequestSecret(secrets.requestSecret)
+  assert.equal(
+    await rawKey(await deriveRequestKey(secret, requestId, timestamp, true)),
+    f.request_key_hex,
+  )
+  assert.equal(
+    await rawKey(await deriveResponseKey(secret, requestId, timestamp, responseId, true)),
+    f.response_key_hex,
+  )
+  const plaintext = hexToBytes(f.request_plaintext_hex)
+  const body = await sealRequest(secret, sessionId, plaintext, requestId, timestamp)
+  assert.equal(bytesToHex(body), f.request_body_hex, "request body")
+
+  const server = new TunnelServer(sessionId, secret)
+  const opened = await server.openRequest(body)
+  assert.equal(bytesToHex(opened.plaintext), f.request_plaintext_hex)
+
+  const response = await openResponse(
+    ByteReader.of(new Response(hexToBytes(f.response_body_hex))),
+    {
+      sessionId,
+      requestId,
+      responseKey: (id) => deriveResponseKey(secret, requestId, timestamp, id),
+    },
+  )
+  assert.equal(bytesToHex(response.head), f.head_plaintext_hex, "frame 0")
+  assert.equal(bytesToHex(await readAll(response.body)), f.body_plaintext_hex, "body")
+
+  const writer = await server.respond(opened, responseId)
+  const sealed = concatBytes(
+    await writer.head(hexToBytes(f.head_plaintext_hex)),
+    await writer.write(hexToBytes(f.body_plaintext_hex)),
+    await writer.finish(),
+  )
+  assert.equal(bytesToHex(sealed), f.response_body_hex, "sealed response")
+})
+
+test("a session of one kind authenticates nothing of the other kind's vectors", async () => {
+  const v = await tunnelVectors()
+  const f = v.following_session
+  const sessionId = hexToBytes(v.session_id_hex)
+  const strict = await importRequestSecret(hexToBytes(v.request_secret_hex))
+  const following = await importRequestSecret(hexToBytes(f.request_secret_hex))
+  const failed = (e: unknown) =>
+    e instanceof C8sVerifyError &&
+    e.code === "channel_error" &&
+    /failed authentication/.test(e.message)
+
+  await assert.rejects(
+    new TunnelServer(sessionId, strict).openRequest(hexToBytes(f.request_body_hex)),
+    failed,
+    "a strict router opened a following request",
+  )
+  await assert.rejects(
+    new TunnelServer(sessionId, following).openRequest(hexToBytes(v.request_body_hex)),
+    failed,
+    "a following router opened a strict request",
+  )
+  const requestId = hexToBytes(f.request_id_hex)
+  const timestamp = BigInt(f.timestamp)
+  await assert.rejects(
+    openResponse(ByteReader.of(new Response(hexToBytes(f.response_body_hex))), {
+      sessionId,
+      requestId,
+      responseKey: (id) => deriveResponseKey(strict, requestId, timestamp, id),
+    }),
+    failed,
+    "a strict holder opened a following response",
+  )
+  await assert.rejects(
+    openVectorResponse(v, following, v.response_body_hex),
+    failed,
+    "a following holder opened a strict response",
+  )
 })
 
 interface LBTranscriptVector {

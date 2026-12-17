@@ -25,12 +25,19 @@ export const EXPORTER_BYTES = 32
 const SS_BYTES = 32
 
 const INFO_REQUEST_SECRET = utf8ToBytes("c8s-verify/v2/request")
+// A following session's own label: a host that flips the session kind in
+// transit leaves no request authenticating.
+const INFO_FOLLOWING_REQUEST_SECRET = utf8ToBytes("c8s-verify/v2/request-follow")
 const INFO_EXPORTER = utf8ToBytes("c8s-verify/v1/exporter")
 
-/** The raw session secrets; the golden vectors compare these bytes. */
+/**
+ * The raw session secrets; the golden vectors compare these bytes.
+ * `followDigests` selects a following session's request secret.
+ */
 export async function deriveSessionSecrets(
   sharedSecret: Uint8Array,
   identityTranscript: Uint8Array,
+  followDigests = false,
 ): Promise<{ requestSecret: Uint8Array; exporter: Uint8Array }> {
   assertTranscriptLength(identityTranscript)
   if (sharedSecret.length !== SS_BYTES) {
@@ -54,7 +61,10 @@ export async function deriveSessionSecrets(
       ),
     )
   return {
-    requestSecret: await expand(INFO_REQUEST_SECRET, REQUEST_SECRET_BYTES),
+    requestSecret: await expand(
+      followDigests ? INFO_FOLLOWING_REQUEST_SECRET : INFO_REQUEST_SECRET,
+      REQUEST_SECRET_BYTES,
+    ),
     exporter: await expand(INFO_EXPORTER, EXPORTER_BYTES),
   }
 }
@@ -63,6 +73,8 @@ export async function deriveSessionSecrets(
  * Derive a session's secrets: the request secret as a non-extractable HKDF
  * key, and the exporter. The raw request secret is overwritten unless
  * `shareable`, which returns it as `rawRequestSecret` for the caller to erase.
+ * `followDigests` derives a following session's request secret: pass the
+ * kind the client asked for, never the one the bundle states.
  *
  * @param sharedSecret 32-byte X-Wing shared secret
  * @param identityTranscript verified 48-byte identity transcript hash (salt)
@@ -71,8 +83,13 @@ export async function deriveSession(
   sharedSecret: Uint8Array,
   identityTranscript: Uint8Array,
   shareable = false,
+  followDigests = false,
 ): Promise<{ requestSecret: CryptoKey; exporter: Uint8Array; rawRequestSecret?: Uint8Array }> {
-  const { requestSecret, exporter } = await deriveSessionSecrets(sharedSecret, identityTranscript)
+  const { requestSecret, exporter } = await deriveSessionSecrets(
+    sharedSecret,
+    identityTranscript,
+    followDigests,
+  )
   try {
     return {
       requestSecret: await importRequestSecret(requestSecret),
