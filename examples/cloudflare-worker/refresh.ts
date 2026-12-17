@@ -74,6 +74,7 @@ function aboutSession(record: SessionRecord | undefined, signal: Signal | undefi
  * checks.
  */
 async function verified(r: Refresher, record: SessionRecord, signal: Signal): Promise<SessionRecord["expect"]> {
+  // INVARIANT: this session's router sent the digest; it refuses older revisions, and a restart ends the session.
   if (signal.code !== "route_digest_changed" || signal.routeDigest === undefined) {
     return undefined;
   }

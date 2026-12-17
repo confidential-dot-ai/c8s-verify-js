@@ -206,7 +206,9 @@ Each run of `refresh-session.ts` acts on what KV holds (the decisions are in
   digest must be that of the manifest the router publishes at
   `/.well-known/c8s/routes` (at most 4 MiB) under your operator's keys. A
   digest it cannot verify triggers a new handshake, which applies the full
-  policy.
+  policy. The digest comes from the session's own router, which refuses a
+  manifest older than the one it applies; a router restart ends the session
+  and forces a handshake.
 - A router digest change the Worker reported: a new handshake. The new stamp
   must name the allowlist of the Trust Authority's chain, which your operator
   signs (see "Verifying from what the router publishes" in the main README).
