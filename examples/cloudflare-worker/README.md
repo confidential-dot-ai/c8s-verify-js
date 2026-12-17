@@ -60,6 +60,8 @@ proves the cluster is theirs and not another deployment of the same software.
 | `VERDICTS` | KV namespace | where the cron stores the verdict (key `c8s:verdict`) |
 | `UPSTREAM_BASE_URL` | text | the cluster's public URL, e.g. `https://api.example.com` |
 | `VERDICT_TTL_SECONDS` | text, optional | how old a verdict may be before requests are refused; default `300` |
+| `FMSPC` | text, optional | the cluster's Intel TDX FMSPC; default `70a06d070000`, the platform of `api.confidential.ai` |
+| `PCK_CA` | text, optional | `platform` or `processor`, the CA of the hosts' PCK certificates; default `platform` |
 
 Plus a Cron Trigger `* * * * *`, `compatibility_flags = ["nodejs_compat"]`,
 and a **Workers Paid** plan: one `attestLB()` run uses about 1-2 s of CPU,
@@ -83,16 +85,14 @@ above the Free plan's 10 ms.
 }
 ```
 
-There is no per-cluster Intel setting: the cron fetches the Intel collateral
-the verifier asks for, whose URLs come from the quotes themselves.
+For `api.confidential.ai`, leave `FMSPC` and `PCK_CA` unset.
 
 ## 4. Add it to your Worker
 
 `worker.ts` has two pieces. To add them to an existing Worker:
 
-1. **The cron.** Copy `ensureWasm`, `fetchIntelCollateral`,
-   `missingCollateral`, `attest` and the `scheduled` handler from `worker.ts`
-   into your Worker. It
+1. **The cron.** Copy `ensureWasm`, `fetchIntelTdxCollateral` and the
+   `scheduled` handler from `worker.ts` into your Worker. It
    writes KV only on a verified verdict, so a failed run leaves the last good
    verdict in place until it expires.
 2. **The gate.** Copy `verdict.ts`, and in your `fetch` handler, before you
@@ -142,11 +142,9 @@ the cluster stops verifying. Fractions such as `"0.5"` are allowed.
 
 ## Collateral notes
 
-The first run in an isolate calls `attestLB()` without collateral. The verifier
-refuses with `collateral_required` and lists the Intel PCS URLs it needs (TCB
-info for the quote's FMSPC, the QE identity, the PCK CRL of the quote's CA and
-the root CA CRL). `attest` fetches them and tries again, and the isolate keeps
-the list, so later runs fetch the collateral up front.
+The cron fetches Intel's collateral for `FMSPC` and `PCK_CA` on every run. If
+they don't match the cluster's quotes, verification fails and the cron logs
+the error; KV is not updated.
 
 `createPublishedClient` uses the same `tdxCollateral` for the router and the
 Trust Authority, which holds when both run on the same platform. If the Trust
