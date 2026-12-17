@@ -226,17 +226,19 @@ only when its content changes. It answers 503 with:
 - `route_digest_changed` or `router_digest_changed` when the router refused
   the request under a digest not yet verified. The session stays live: once
   the refresher publishes the new digest, the Worker sends under it;
-- `session_ended` once the router retired the session (HTTP 401
-  `channel_error`) or the session passed its maximum age. The Worker fails
-  closed on that session until the refresher stores a new one.
+- `session_ended` for a request not sent because the session had ended: the
+  router retired it (HTTP 401 `channel_error`) or it passed its maximum age.
+  The Worker fails closed on that session until the refresher stores a new
+  one.
 
 An upload over 7.75 MiB returns `413 {"error":"upload_too_large"}` unsent: the
 router's 8 MiB limit also covers the headers and the envelope. Any other
 failure inside the tunnel, including a status or header the Workers runtime
 cannot send, returns `502 {"error":"tunnel_failed"}`. A 502 does not say
 whether the router ran the request: it covers a sealed `tunnel_busy`
-refusal, which records nothing, and failures after the backend answered.
-Retry a 502 only when the request may run twice.
+refusal, which records nothing, the 401 `channel_error` that retires the
+session, a request in flight when the session ended, and failures after the
+request was sent. Retry a 502 only when the request may run twice.
 
 ### Limits
 
@@ -255,9 +257,9 @@ Retry a 502 only when the request may run twice.
   established more than 120 seconds ahead of its own clock.
 - **Idle sessions.** The router retires a session unused for its idle TTL
   (`session_idle_ttl`, 5 minutes by default), and only the router enforces
-  it. The first request after that gets `session_ended` and reports it, so an
-  idle Worker fails closed for about one refresh interval plus KV
-  propagation.
+  it. The first request after that gets 502 and reports it, and later ones
+  get `session_ended`, so an idle Worker fails closed for about one refresh
+  interval plus KV propagation.
 - **Digest changes.** Requests refused under a new digest fail with 503
   until the refresher publishes it: about one refresh interval plus KV
   propagation.

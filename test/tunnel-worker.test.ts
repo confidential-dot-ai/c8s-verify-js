@@ -22,6 +22,8 @@ const NOW = 1_800_000_000
 interface Backend {
   /** Refuse every request with this sealed refusal instead. */
   refuse?: Refusal
+  /** Called once the router opened a request, before it answers. */
+  onOpen?: () => void
   status: number
   headers?: [string, string][]
   body?: Uint8Array
@@ -34,8 +36,13 @@ interface Stub {
   cancelled: boolean
 }
 
-/** A holder whose router answers every request with `backend`. */
-async function holder(backend: Backend) {
+/** A holder on `clock` whose router answers every request with `backend`. */
+async function holder(
+  backend: Backend,
+  clock = {
+    now: NOW,
+  },
+) {
   const sessionId = crypto.getRandomValues(new Uint8Array(16))
   const { requestSecret, rawRequestSecret } = await deriveSession(
     crypto.getRandomValues(new Uint8Array(32)),
@@ -56,10 +63,11 @@ async function holder(backend: Backend) {
     },
     {
       baseUrl: "https://lb.test",
-      now: () => NOW,
+      now: () => clock.now,
       fetch: async (_input, init) => {
         const opened = await server.openRequest(init?.body as Uint8Array)
         stub.bodies.push((cborDecode(opened.plaintext) as { body: Uint8Array }).body)
+        backend.onOpen?.()
         const writer = await server.respond(opened)
         if (backend.refuse !== undefined) {
           return new Response(await writer.refuse(backend.refuse))
@@ -226,6 +234,51 @@ test("forward answers 502 on other sealed refusals and reports nothing", async (
   const res = await forward(new Request("https://worker.test/"), h, (r) => reported.push(r))
   assert.deepEqual(await errorOf(res), [502, "tunnel_failed"])
   assert.deepEqual(reported, [])
+})
+
+test("forward answers 502 for a request in flight when the session ends, and 503 after", async () => {
+  const clock = {
+    now: NOW,
+  }
+  const { h } = await holder(
+    {
+      status: 204,
+      onOpen: () => {
+        clock.now = NOW + 5 * 60 * 60
+      },
+    },
+    clock,
+  )
+  assert.deepEqual(await errorOf(await forward(new Request("https://worker.test/"), h)), [
+    502,
+    "tunnel_failed",
+  ])
+  assert.equal(h.ended, "expired")
+  assert.deepEqual(await errorOf(await forward(new Request("https://worker.test/"), h)), [
+    503,
+    "session_ended",
+  ])
+})
+
+test("forward answers 502 for a transport failure after sending, even once the session has ended", async () => {
+  const clock = {
+    now: NOW,
+  }
+  const { h } = await holder(
+    {
+      status: 204,
+      onOpen: () => {
+        clock.now = NOW + 5 * 60 * 60
+        throw new TypeError("connection reset")
+      },
+    },
+    clock,
+  )
+  assert.deepEqual(await errorOf(await forward(new Request("https://worker.test/"), h)), [
+    502,
+    "tunnel_failed",
+  ])
+  assert.equal(h.ended, "expired")
 })
 
 test("the session record's digests become the holder's expect", () => {
