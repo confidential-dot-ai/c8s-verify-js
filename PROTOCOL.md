@@ -550,6 +550,8 @@ the `snpVceks` entry stored under exactly that URL, and the Intel pieces from
 `tdxCollateral` as `collateralJson`,
 `[{ "url", "body" (base64), "issuer_chain" (PEM, URL-decoded header) }]`, and
 fails with `collateral_required` before calling `verify` when one is missing.
+A VCEK URL is built from the report before the report is verified, so a
+caller should limit how many such URLs it fetches.
 
 `policiesJson` holds the params of the one accepted platform, in the
 attestation-rs `Policies` shape. The JS layer sends:
