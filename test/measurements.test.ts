@@ -5,7 +5,9 @@ import { fileURLToPath } from "node:url"
 import { dirname, join } from "node:path"
 
 import { C8sVerifyError } from "../src/errors.js"
-import { readMeasurements, tdxImages, type SnpImagePin } from "../src/measurements.js"
+import { readMeasurements } from "../src/measurements.js"
+import type { SnpImagePin } from "../src/measurements-snp.js"
+import { tdxImages } from "../src/measurements-tdx.js"
 
 // `c8s measurements derive --tee sev-snp` of the v0.140.0 Trust Authority manifest.
 const SAMPLE = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "ta-images-sev-snp.json")

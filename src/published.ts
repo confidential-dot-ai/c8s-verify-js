@@ -17,13 +17,9 @@ import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "./base64.js"
 import { subtle } from "./crypto-env.js"
 import { C8sVerifyError, fail } from "./errors.js"
 import type { TdxImage } from "./manifest.js"
-import {
-  readMeasurements,
-  tdxImages,
-  type ImagePin,
-  type LaunchFileBinding,
-  type TdxRegisters,
-} from "./measurements.js"
+import { readMeasurements } from "./measurements.js"
+import type { LaunchFileBinding } from "./measurements-entry.js"
+import { tdxImages, type ImagePin, type TdxRegisters } from "./measurements-tdx.js"
 import { encodePEM } from "./pem.js"
 import { launchSeed } from "./pins.js"
 import {
@@ -69,7 +65,7 @@ const CURVE_BYTES: Record<string, number> = {
   "P-521": 66,
 }
 
-export type { ImagePin } from "./measurements.js"
+export type { ImagePin } from "./measurements-tdx.js"
 
 /** An accepted Trust Authority image: its guest registers and launch file pinned (CheckPins). */
 export type TAImage = TdxRegisters & { rtmr1: string; rtmr2: string } & LaunchFileBinding
