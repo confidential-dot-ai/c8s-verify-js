@@ -6,6 +6,7 @@ import { dirname, join } from "node:path"
 
 import { C8sClient as Client, C8sVerifyError, type C8sClientOptions } from "../src/index.js"
 import { openHolder } from "../src/holder.js"
+import { hexToBytes } from "../src/base64.js"
 import { DEMO_MEASUREMENTS, DEMO_REQUIRE_FRESHNESS, DEMO_ROUTE_DIGEST } from "../demo/config.js"
 import { loadFixtures } from "./helpers.js"
 import { fixtureCollateral, OCT_2026, pinClock } from "./collateral.js"
@@ -270,6 +271,34 @@ test("end-to-end: strict and following sessions, and a host that flips the kind"
       assert.equal(holder.followDigests, followDigests)
       assert.equal((await holder.fetch("/v1/echo")).status, 200)
     }
+
+    // A holder told that a strict session is following names digests: the
+    // router refuses the request sealed, and the session stays.
+    const strict = await client().connect({
+      shareable: true,
+    })
+    const misled = await openHolder(
+      {
+        ...JSON.parse(JSON.stringify(strict.share())),
+        followDigests: true,
+      },
+      {
+        baseUrl: `http://localhost:${port}`,
+      },
+    )
+    await assert.rejects(
+      misled.fetch("/v1/echo", {
+        expect: {
+          route: [hexToBytes(DEMO_ROUTE_DIGEST)],
+        },
+      }),
+      (e: unknown) =>
+        e instanceof C8sVerifyError &&
+        e.details.sealed === true &&
+        e.details.status === 400 &&
+        e.details.code === "channel_error",
+    )
+    assert.equal((await strict.fetch("/v1/echo")).status, 200)
 
     // A host that flips the request's member fails the bundle check.
     const bundleCheck = (message: RegExp) => (e: unknown) =>

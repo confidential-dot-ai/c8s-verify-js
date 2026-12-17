@@ -354,8 +354,21 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         return res.end(admission.refused)
       }
       const { request: env, writer } = admission
+      // A strict session's request that names digests is refused, never
+      // routed with them dropped.
+      if (!entry.followDigests && env.expect !== undefined) {
+        res.writeHead(200, {
+          "content-type": "application/octet-stream",
+        })
+        return res.end(
+          await writer.refuse({
+            status: 400,
+            code: "channel_error",
+          }),
+        )
+      }
       // A following session's request naming route digests is refused under
-      // any other manifest; a strict session's are ignored.
+      // any other manifest.
       const routeDigest = hexToBytes(DEMO_ROUTE_DIGEST)
       if (
         entry.followDigests &&

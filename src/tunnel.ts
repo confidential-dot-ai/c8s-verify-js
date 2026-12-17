@@ -616,7 +616,7 @@ export class Tunnel {
     this._expect = this.checkExpect(expect)
   }
 
-  /** Validate expected digests; a strict session takes none, because the router would ignore them. */
+  /** Validate expected digests; a strict session takes none, because the router refuses them. */
   private checkExpect(expect: Expect | undefined): Expect | undefined {
     if (expect !== undefined && !this.followDigests) {
       fail(

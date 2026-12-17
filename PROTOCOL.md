@@ -821,10 +821,10 @@ fields (`Set-Cookie`) and field order survive the tunnel.
 (allowlist) digests the request may be routed under, in place of those the
 handshake bound; an empty router digest names the empty digest. They let a
 holder keep a session across a route manifest or allowlist change it has
-verified. Only a following session uses them: the router routes a strict
-session's requests by the digests its handshake bound, whatever they name, so
-a strict `Session` or `Holder` refuses `expect` (`invalid_request`) before
-sealing. `Session.fetch` validates them before sealing (`invalid_request`).
+verified. Only a following session uses them: the router refuses a strict
+session's request that names any (sealed 400 `channel_error`) and never routes
+it with them dropped, so a strict `Session` or `Holder` refuses `expect`
+(`invalid_request`) before sealing. `Session.fetch` validates them before sealing (`invalid_request`).
 
 **Refusals.** Once a request authenticates, the router refuses it with a
 sealed response: one final frame 0 with `status` and `error`, and no
@@ -833,7 +833,7 @@ whose `error` is empty, is malformed. The codes:
 
 | Status | `error` | Members | Meaning |
 |---|---|---|---|
-| 400 | `channel_error` | | the plaintext is not a well-formed envelope |
+| 400 | `channel_error` | | the plaintext is not a well-formed envelope, or names digests on a strict session |
 | 401 | `channel_error` | | the session is retired |
 | 400 | `request_replayed` | | an earlier copy of this request was accepted; its response is lost |
 | 400 | `request_expired` | | the timestamp is behind the replay window; says nothing about an earlier copy |

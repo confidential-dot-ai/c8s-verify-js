@@ -306,7 +306,7 @@ A session is strict or following, fixed at the handshake. A **strict**
 session, the default, holds to the route and router digests its handshake
 bound: after `route_digest_changed` or `router_digest_changed` it has ended,
 and you connect again, which applies your full policy to the new digests. It
-refuses `expect` with `invalid_request`, because the router would ignore it.
+refuses `expect` with `invalid_request`, because the router would refuse it.
 To continue across a digest change instead, ask for a **following** session:
 
 ```ts
