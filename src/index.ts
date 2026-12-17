@@ -25,6 +25,7 @@ import {
   type AttestationBundle,
   type AttestationResult,
   type LBAttestationResult,
+  type EvidenceResult,
   type SnpMinTcb,
   type VerifyPolicy,
 } from "./verify.js"
@@ -45,15 +46,16 @@ import { C8sVerifyError, fail } from "./errors.js"
 import type { TdxImage } from "./manifest.js"
 import type { RtmrPins } from "./pins.js"
 import type { BindingPin, Rtmr3Binding } from "./binding.js"
-import { validateCollateral, type TdxCollateral } from "./collateral.js"
-import { validateTdxTcbPolicy, type TdxTcbStatus } from "./tdx-tcb.js"
+import type { TdxCollateral } from "./collateral.js"
+import type { TdxTcbStatus } from "./tdx-tcb.js"
 import {
+  derivePublishedPolicy,
   parseImages,
-  publishedPolicy,
-  type CollateralPolicy,
-  type ImagePin,
   type PublishedCache,
+  type PublishedFamily,
+  type RouterCheck,
 } from "./published.js"
+import { tdxFamily, type CollateralPolicy } from "./published-tdx.js"
 import {
   MAX_ROUTE_PUBLICATION_BYTES,
   checkRouteFloor,
@@ -129,7 +131,7 @@ export type { MatchedWorkload, AllowlistDocument, AllowlistWorkload } from "./wo
 export { parseImageManifest } from "./manifest.js"
 export type { TdxImage } from "./manifest.js"
 export type { TdxCollateral } from "./collateral.js"
-export type { CollateralPolicy } from "./published.js"
+export type { CollateralPolicy } from "./published-tdx.js"
 export type { TdxTcbResult, TdxTcbStatus } from "./tdx-tcb.js"
 // Signed route manifests: verify a /.well-known/c8s/routes body yourself.
 export { verifyPublishedRoutes } from "./routes.js"
@@ -395,10 +397,9 @@ export class C8sClient {
   readonly policy: VerifyPolicy
   private readonly routeKeys?: Promise<CryptoKey[]>
   private readonly allowPartial: boolean
-  private readonly taImages?: ImagePin[]
+  private readonly family?: PublishedFamily
   private readonly published: PublishedCache = {}
   private readonly operatorKeys: string = ""
-  private readonly taCollateral?: CollateralPolicy
   private readonly now: () => number
   private floor?: RouteFloor
 
@@ -414,7 +415,7 @@ export class C8sClient {
           `${given.join(", ")} cannot be combined with taImages, which derives them from the cluster`,
         )
       }
-      this.taImages = parseImages(opts.taImages, "taImages")
+      this.family = publishedFamily(opts.taImages, opts)
       if (opts.operatorKeys === undefined) {
         fail(
           "invalid_request",
@@ -427,21 +428,8 @@ export class C8sClient {
       fail("invalid_request", "operatorKeys requires taImages")
     }
     const tdxTcbStatuses = copyList(opts.tdxTcbStatuses)
-    if (opts.taCollateral !== undefined) {
-      if (this.taImages === undefined) {
-        fail("invalid_request", "taCollateral requires taImages")
-      }
-      if (opts.taCollateral === null || typeof opts.taCollateral !== "object") {
-        fail("invalid_request", "taCollateral must be an object")
-      }
-      const { tdxCollateral } = opts.taCollateral
-      const taTcbStatuses = copyList(opts.taCollateral.tdxTcbStatuses)
-      validateCollateral(false, true, "tdx", { tdxCollateral })
-      validateTdxTcbPolicy(true, "tdx", taTcbStatuses)
-      this.taCollateral = {
-        tdxCollateral: tdxCollateral ?? opts.tdxCollateral,
-        tdxTcbStatuses: taTcbStatuses ?? tdxTcbStatuses,
-      }
+    if (opts.taCollateral !== undefined && this.family === undefined) {
+      fail("invalid_request", "taCollateral requires taImages")
     }
     // At least one anchor: a pinned mesh CA (specific-cluster), pinned
     // canonical allowlist bytes enforced against the workload stamp
@@ -450,7 +438,7 @@ export class C8sClient {
     // at construction, not at the first connection.
     const hasPem = typeof opts.meshCaPem === "string" && opts.meshCaPem.trim() !== ""
     const hasAllowlist = opts.allowlist !== undefined && opts.allowlist.length > 0
-    if (!hasPem && !hasAllowlist && this.taImages === undefined) {
+    if (!hasPem && !hasAllowlist && this.family === undefined) {
       throw new C8sVerifyError(
         "invalid_request",
         "verification requires an anchor: pass meshCaPem to pin the mesh CA out of band " +
@@ -518,9 +506,9 @@ export class C8sClient {
       tdxTcbStatuses,
       routeDigests,
     }
-    const platform = this.policy.platform ?? (this.taImages === undefined ? "snp" : "tdx")
+    const platform = this.policy.platform ?? this.family?.platform ?? "snp"
     validatePlatform(platform)
-    if (this.taImages === undefined) {
+    if (this.family === undefined) {
       validatePins(this.policy)
     }
     this.policy.minTcb = validateCollateralPolicy(platform, this.policy).minTcb
@@ -791,10 +779,29 @@ export class C8sClient {
     return attempt()
   }
 
+  /** The router check's policy and check, with what the family derives from what the router publishes. */
+  private async publishedCheck(family: PublishedFamily): Promise<RouterCheck<VerifyPolicy>> {
+    const { pins, check } = await derivePublishedPolicy(
+      family,
+      verifiersOf(this),
+      this.fetch,
+      this._url(this.prefix),
+      this.operatorKeys,
+      this.policy,
+      this.published,
+    )
+    return {
+      pins: {
+        ...this.policy,
+        platform: this.policy.platform ?? family.platform,
+        ...pins,
+      },
+      check,
+    }
+  }
+
   /** The policy and route steps both handshakes share. */
-  private async attestOnce<
-    R extends Pick<AttestationResult, "routeDigest" | "verdict" | "notProven">,
-  >(
+  private async attestOnce<R extends EvidenceResult & Pick<AttestationResult, "routeDigest">>(
     fetchBundle: (nonce: Uint8Array) => Promise<AttestationBundle>,
     verify: (bundle: AttestationBundle, nonce: Uint8Array, policy: VerifyPolicy) => Promise<R>,
   ): Promise<{ attestation: R; routes?: PublishedRoutes }> {
@@ -806,36 +813,24 @@ export class C8sClient {
     // Awaited after the transcript verifies; a failed handshake must not
     // leave its rejection unhandled.
     void published?.catch(() => undefined)
-    const taImages = this.taImages
-    const derivePolicy = async (): Promise<VerifyPolicy> =>
-      taImages === undefined
-        ? this.policy
-        : {
-            ...this.policy,
-            platform: this.policy.platform ?? "tdx",
-            ...(await publishedPolicy(
-              verifiersOf(this),
-              this.fetch,
-              this._url(this.prefix),
-              taImages,
-              this.operatorKeys,
-              this.taCollateral ?? this.policy,
-              this.published,
-            )),
-          }
-    const policy = await derivePolicy()
+    const family = this.family
+    const derive = async (): Promise<RouterCheck<VerifyPolicy>> =>
+      family === undefined ? pinnedCheck(this.policy) : this.publishedCheck(family)
+    const derived = await derive()
     const nonce = generateNonce()
     const bundle = await fetchBundle(nonce)
+    const verified = async ({ pins, check }: RouterCheck<VerifyPolicy>): Promise<R> =>
+      check(await verify(bundle, nonce, pins))
     let attestation: R
     try {
-      attestation = await verify(bundle, nonce, policy)
+      attestation = await verified(derived)
     } catch (e) {
       // The router may have applied a routes entry after the chain was read:
       // read the new entries and check the same evidence once more.
-      if (taImages === undefined || !(e instanceof C8sVerifyError) || e.code !== "route_denied") {
+      if (family === undefined || !(e instanceof C8sVerifyError) || e.code !== "route_denied") {
         throw e
       }
-      attestation = await verify(bundle, nonce, await derivePolicy())
+      attestation = await verified(await derive())
     }
     if (!this.allowPartial) {
       requireVerified(attestation)
@@ -851,6 +846,19 @@ export class C8sClient {
       this.raiseRouteFloor(routes)
     }
     return { attestation, routes }
+  }
+}
+
+/** The published flow's TEE family, chosen by the caller's Trust Authority images document. */
+function publishedFamily(taImages: string | Uint8Array, opts: C8sClientOptions): PublishedFamily {
+  return tdxFamily(parseImages(taImages, "taImages"), opts.taCollateral)
+}
+
+/** A pinned client's router check: its own policy, and no check of the verified result. */
+function pinnedCheck(policy: VerifyPolicy): RouterCheck<VerifyPolicy> {
+  return {
+    pins: policy,
+    check: (result) => result,
   }
 }
 

@@ -1,15 +1,13 @@
 // The Trust Authority's evidence over the mesh CA key (c8s published.CAEvidence),
-// held to a verified chain and to the Trust Authority images the caller accepts.
+// held to a verified chain.
 
 import { sha256, sha384 } from "@noble/hashes/sha2.js"
 import { readTLV } from "./asn1.js"
-import { bytesToHex, concatBytes, constantTimeEqual, hexToBytes, utf8ToBytes } from "./base64.js"
+import { concatBytes, constantTimeEqual, hexToBytes, utf8ToBytes } from "./base64.js"
 import { C8sVerifyError } from "./errors.js"
 import type { Evidence } from "./hcl.js"
 import { decodeOnePEM } from "./pem.js"
-import { launchSeed } from "./pins.js"
-import { tdxImages, type ImagePin } from "./measurements-tdx.js"
-import type { CollateralPolicy, State, TAImage } from "./published.js"
+import type { State } from "./published.js"
 import {
   base64,
   decoding,
@@ -20,7 +18,6 @@ import {
   stringValue as str,
 } from "./published-wire.js"
 import { parseStrictJson } from "./strict-json.js"
-import { verifyEvidenceWith, type Verifiers } from "./verify.js"
 import { assertsCA, parseCertificate } from "./x509.js"
 
 /** The oldest evidence accepted, and how far ahead of this clock, in seconds. */
@@ -151,70 +148,4 @@ export function checkEvidence(
     ca: der,
     reportData,
   }
-}
-
-/**
- * The accepted Trust Authority builds whose image is one of taImages: equal
- * MRTD, RTMR[1] and RTMR[2] (published.AcceptedImages), and the launch file
- * where taImages pins one. Refuses accepted builds of another family, or none.
- */
-export function acceptedTAImages(state: State, taImages: ImagePin[]): TAImage[] {
-  const same = (build: TAImage, image: ImagePin) =>
-    build.mrtd === image.mrtd &&
-    build.rtmr1 === image.rtmr1 &&
-    build.rtmr2 === image.rtmr2 &&
-    (image.launchFile === undefined || image.launchFile === build.launchFile) &&
-    (image.launchFileDigest === undefined ||
-      image.launchFileDigest === bytesToHex(sha384(utf8ToBytes(build.launchFile))))
-  const accepted = tdxImages(state.accepted, "the chain's accepted builds").filter((b) =>
-    taImages.some((image) => same(b, image)),
-  )
-  if (accepted.length === 0) {
-    denied("no Trust Authority build the chain accepts runs an image taImages names")
-  }
-  return accepted
-}
-
-/**
- * Require the evidence to verify, binding reportData, against one of the
- * accepted builds, with RTMR[3] its launch file.
- */
-export async function verifyTAEvidence(
-  verifiers: Verifiers,
-  accepted: TAImage[],
-  e: CAEvidence,
-  reportData: Uint8Array,
-  collateral: CollateralPolicy,
-): Promise<void> {
-  let last: unknown
-  for (const image of accepted) {
-    try {
-      await verifyEvidenceWith(verifiers, e.evidence, {
-        tdxCollateral: collateral.tdxCollateral,
-        tdxTcbStatuses: collateral.tdxTcbStatuses,
-        platform: e.platform,
-        tdxImage: {
-          mrtd: image.mrtd,
-          rtmr1: image.rtmr1,
-          rtmr2: image.rtmr2,
-        },
-        expectedRtmr3: launchSeed(sha384(utf8ToBytes(image.launchFile))),
-        expectedReportData: reportData,
-      })
-      return
-    } catch (err) {
-      last = err
-      const code = err instanceof C8sVerifyError ? err.code : undefined
-      if (code !== "measurement_denied" && code !== "rtmr_denied" && code !== "rtmr3_denied") {
-        break
-      }
-    }
-  }
-  throw new C8sVerifyError(
-    "published_denied",
-    `the Trust Authority's evidence: ${(last as Error).message}`,
-    {
-      cause: last,
-    },
-  )
 }

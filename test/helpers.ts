@@ -15,6 +15,9 @@ import {
 } from "../src/base64.js"
 import { DEMO_ROUTE_DIGEST } from "../demo/config.js"
 import type { AttestationBundle, Verifiers } from "../src/verify.js"
+import type { ImagePin } from "../src/measurements-tdx.js"
+import { derivePublishedPolicy, type PublishedCache } from "../src/published.js"
+import { tdxFamily, type CollateralPolicy } from "../src/published-tdx.js"
 import { collateralNeeded, verifyEnvelope } from "../src/wasm-loader.js"
 import type { Evidence } from "../src/hcl.js"
 import { decodePEM } from "../src/pem.js"
@@ -248,4 +251,29 @@ export function quoting(q: Quoted): Verifiers {
       return JSON.stringify(out)
     },
   }
+}
+
+/** The published router pins over TDX Trust Authority images, one collateral judging both quotes. */
+export async function publishedPolicy(
+  verifiers: Verifiers,
+  f: typeof fetch,
+  url: string,
+  taImages: ImagePin[],
+  operatorKeys: string,
+  collateral: CollateralPolicy = {},
+  kept: PublishedCache = {},
+  now = new Date(),
+) {
+  const family = tdxFamily(taImages)
+  const derived = await derivePublishedPolicy(
+    family,
+    verifiers,
+    f,
+    url,
+    operatorKeys,
+    collateral,
+    kept,
+    now,
+  )
+  return derived.pins
 }

@@ -2,7 +2,7 @@
 // from the operator, read as c8s pkg/published reads it: the Trust
 // Authority's chain from its genesis, held to the rules replicas hold it to
 // (c8s pkg/cdschain), and that Trust Authority's evidence over the mesh CA
-// key. `publishedPolicy` verifies both and returns the pins of the router
+// key. `derivePublishedPolicy` verifies both and returns the pins of the router
 // check `c8s verify --ta-images` then runs.
 //
 // The walker decodes only the payloads the client reads. It does not
@@ -11,12 +11,11 @@
 // form whenever the bytes are canonical, as replicas and `c8s ta` write them;
 // other bytes fail the policy history check rather than pass it.
 
-import { sha256, sha384 } from "@noble/hashes/sha2.js"
+import { sha256 } from "@noble/hashes/sha2.js"
 import { parse as parseYaml } from "yaml"
-import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "./base64.js"
+import { bytesToHex, concatBytes, utf8ToBytes } from "./base64.js"
 import { subtle } from "./crypto-env.js"
-import { C8sVerifyError, fail } from "./errors.js"
-import type { TdxImage } from "./manifest.js"
+import { C8sVerifyError } from "./errors.js"
 import { readMeasurements, type Measurements } from "./measurements.js"
 import {
   bindsLaunch,
@@ -27,14 +26,9 @@ import {
   type NonEmpty,
 } from "./measurements-entry.js"
 import type { SnpImagePin, SnpMeasurements } from "./measurements-snp.js"
-import {
-  tdxImages,
-  type ImagePin,
-  type TdxMeasurements,
-  type TdxRegisters,
-} from "./measurements-tdx.js"
+import { tdxImages, type ImagePin, type TdxMeasurements } from "./measurements-tdx.js"
 import { encodePEM } from "./pem.js"
-import { launchSeed } from "./pins.js"
+import type { TAImage } from "./published-tdx.js"
 import {
   base64,
   decoding,
@@ -50,15 +44,8 @@ import {
 } from "./published-wire.js"
 import { importRouteOperatorKeys, parseRouteOperatorKeys } from "./routes.js"
 import { parseStrictJson, type JsonValue } from "./strict-json.js"
-import {
-  acceptedTAImages,
-  checkEvidence,
-  MAX_AGE,
-  readEvidence,
-  verifyTAEvidence,
-  type CAEvidence,
-} from "./ta-evidence.js"
-import type { Verifiers, VerifyEvidenceOptions } from "./verify.js"
+import { checkEvidence, MAX_AGE, readEvidence, type CAEvidence } from "./ta-evidence.js"
+import type { EvidenceResult, Verifiers, VerifyEvidenceOptions, VerifyPolicy } from "./verify.js"
 import { allowlistDigestHex, parseAllowlist } from "./workload.js"
 import { ecdsaDerToRaw } from "./x509.js"
 
@@ -78,11 +65,6 @@ const CURVE_BYTES: Record<string, number> = {
   "P-384": 48,
   "P-521": 66,
 }
-
-export type { ImagePin } from "./measurements-tdx.js"
-
-/** An accepted Trust Authority image: its guest registers and launch file pinned (CheckPins). */
-export type TAImage = TdxRegisters & { rtmr1: string; rtmr2: string } & LaunchFileBinding
 
 /** An accepted SEV-SNP Trust Authority image: its launch file pinned (CheckPins). */
 export type SnpTAImage = { name: string; measurement: string } & LaunchFileBinding
@@ -113,34 +95,47 @@ export interface State {
   secrets: Set<string>
 }
 
+/** The router check's pins a family derives from the chain's nodes entry. */
+export type RouterPins = Partial<VerifyPolicy>
+
 /** The pins of the router check, derived from what the router publishes. */
-export interface PublishedPolicy {
+export type PublishedPolicy<Pins extends RouterPins = RouterPins> = Pins & {
   meshCaPem: string
-  tdxImage: TdxImage
-  expectedRtmr3: string
-  /** The Trust Authority's seed allowlist and every allowlist of the chain. */
-  pinPolicies: string[]
   routeDigests: string[]
   allowlist: Uint8Array
+}
+
+/** The router check one derivation gives: its pins, and the check of the result verified under them. */
+export interface RouterCheck<Pins extends RouterPins = RouterPins> {
+  pins: Pins
+  /** Runs on each result verified under `pins`, before the verdict is gated. */
+  check: <R extends EvidenceResult>(result: R) => R
+}
+
+/** Verify the Trust Authority's evidence, binding reportData, against the builds it was derived for. */
+export type TrustAuthorityCheck = (
+  verifiers: Verifiers,
+  evidence: CAEvidence,
+  reportData: Uint8Array,
+  router: VerifyEvidenceOptions,
+) => Promise<void>
+
+/** What the published flow does by TEE family, chosen once from the caller's TA images. */
+export interface PublishedFamily<Pins extends RouterPins = RouterPins> {
+  /** The router's platform when the caller pins none. */
+  readonly platform: string
+  /**
+   * The chain's accepted builds the caller's TA images name, refused when of
+   * another family or none, and the check of the evidence against them.
+   */
+  trustAuthority(state: State): TrustAuthorityCheck
+  /** The router check from the nodes entry and the chain's allowlist history. */
+  routerCheck(nodes: Measurements, history: string[]): RouterCheck<Pins>
 }
 
 /** Read a measurements document the published flow takes as TDX images. */
 export function parseImages(doc: string | Uint8Array, at: string): ImagePin[] {
   return tdxImages(readMeasurements(doc, at), at)
-}
-
-/** The RTMR[3] seed of an image's launch binding, or undefined when it binds none. */
-function seedOf(image: ImagePin): string | undefined {
-  if (image.launchFileDigest !== undefined) {
-    return launchSeed(hexToBytes(image.launchFileDigest))
-  }
-  if (image.launchFile !== undefined) {
-    return launchSeed(sha384(utf8ToBytes(image.launchFile)))
-  }
-  if (image.approverKey !== undefined) {
-    return launchSeed(sha384(utf8ToBytes(image.approverKey)))
-  }
-  return undefined
 }
 
 async function parseKeys(pem: string, at: string): Promise<Key[]> {
@@ -663,75 +658,77 @@ export interface PublishedCache {
   evidence?: CAEvidence
 }
 
-/** The Trust Authority quote's collateral policy, as the router check's. */
-export type CollateralPolicy = Pick<VerifyEvidenceOptions, "tdxCollateral" | "tdxTcbStatuses">
-
 /**
  * Verify the router's chain and its Trust Authority's evidence over the mesh
- * CA key against the Trust Authority images the caller accepts, then derive
- * the router check's pins (c8s verify --ta-images): the evidence's mesh CA,
- * the chain's node image and allowlist history, its allowlist and its route
- * digest. `url` is the router's /.well-known/c8s prefix.
+ * CA key against the Trust Authority images the family accepts, then derive
+ * the router check (c8s verify --ta-images): pins of the evidence's mesh CA,
+ * the family's pins from the nodes entry and allowlist history, the chain's
+ * allowlist and its route digest, and the family's check of the verified
+ * result. `url` is the router's /.well-known/c8s prefix; `router` is the
+ * router check's collateral.
  */
-export async function publishedPolicy(
+export async function derivePublishedPolicy<Pins extends RouterPins>(
+  family: PublishedFamily<Pins>,
   verifiers: Verifiers,
   f: typeof fetch,
   url: string,
-  taImages: ImagePin[],
   operatorKeys: string,
-  collateral: CollateralPolicy = {},
+  router: VerifyEvidenceOptions,
   kept: PublishedCache = {},
   now = new Date(),
-): Promise<PublishedPolicy> {
+): Promise<RouterCheck<PublishedPolicy<Pins>>> {
   const chain = await readChain(f, url, kept.chain)
-  // A genesis may name any keys, but only their holder can sign it: this
-  // signature ties the chain to your operator. A kept chain keeps its genesis.
   if (kept.chain === undefined) {
-    const keys = await parseKeys(operatorKeys, "operatorKeys")
-    if (!(await signedBy(keys, chain.genesis))) {
-      denied("the chain's genesis is signed by none of the operator keys you trust")
-    }
+    await requireOperatorGenesis(chain, operatorKeys)
   }
   const { state, policies } = (kept.chain = chain)
   // INVARIANT: the accepted builds are judged on every derivation, kept evidence or not.
-  const accepted = acceptedTAImages(state, taImages)
+  const verifyTrustAuthority = family.trustAuthority(state)
   // Evidence age is judged on this clock.
   let evidence = kept.evidence
   if (evidence === undefined || now.getTime() / 1000 - evidence.issuedAt > REVERIFY_AGE) {
     evidence = readEvidence(await getBytes(f, `${url}/ca-evidence`))
     const { reportData } = checkEvidence(state, evidence, now)
-    await verifyTAEvidence(verifiers, accepted, evidence, reportData, collateral)
+    await verifyTrustAuthority(verifiers, evidence, reportData, router)
     kept.evidence = evidence
   }
   // Kept evidence skips the quote check, but must still bind to this chain and stay fresh.
   const { ca } = checkEvidence(state, evidence, now)
+  return routerPolicy(family, state, policies, ca)
+}
+
+// A genesis may name any keys, but only their holder can sign it: this
+// signature ties the chain to your operator. A kept chain keeps its genesis.
+async function requireOperatorGenesis(chain: Chain, operatorKeys: string): Promise<void> {
+  const keys = await parseKeys(operatorKeys, "operatorKeys")
+  if (!(await signedBy(keys, chain.genesis))) {
+    denied("the chain's genesis is signed by none of the operator keys you trust")
+  }
+}
+
+async function routerPolicy<Pins extends RouterPins>(
+  family: PublishedFamily<Pins>,
+  state: State,
+  policies: string[],
+  ca: Uint8Array,
+): Promise<RouterCheck<PublishedPolicy<Pins>>> {
   if (state.nodes === undefined) {
     denied("the chain holds no nodes entry: no node image is pinned by it")
   }
   if (state.manifest === undefined) {
     denied("the chain holds no routes entry: no route digest is pinned by it")
   }
-  const nodes = tdxImages(state.nodes, "the chain's nodes entry")
-  if (nodes.length !== 1) {
-    fail("unsupported", `the chain pins ${nodes.length} node images; one is supported`)
-  }
-  const node = nodes[0]
-  const nodeSeed = seedOf(node)
-  if (node.rtmr1 === undefined || node.rtmr2 === undefined || nodeSeed === undefined) {
-    denied(`node image ${JSON.stringify(node.name)} leaves RTMR[1] or RTMR[2] unpinned`)
-  }
   const seed = seedAllowlist(state)
+  const history = [`sha256:${await allowlistDigestHex(seed)}`, ...policies]
+  const { pins, check } = family.routerCheck(state.nodes, history)
   return {
-    meshCaPem: encodePEM(ca),
-    tdxImage: {
-      mrtd: node.mrtd,
-      rtmr1: node.rtmr1,
-      rtmr2: node.rtmr2,
+    pins: {
+      ...pins,
+      meshCaPem: encodePEM(ca),
+      routeDigests: [bytesToHex(sha256(state.manifest))],
+      // The allowlist the cluster serves now: the newest policy entry's, or the seed.
+      allowlist: state.policy ?? seed,
     },
-    expectedRtmr3: nodeSeed,
-    pinPolicies: [`sha256:${await allowlistDigestHex(seed)}`, ...policies],
-    routeDigests: [bytesToHex(sha256(state.manifest))],
-    // The allowlist the cluster serves now: the newest policy entry's, or the seed.
-    allowlist: state.policy ?? seed,
+    check,
   }
 }
