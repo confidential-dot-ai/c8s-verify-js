@@ -17,10 +17,12 @@ import {
   C8sClient,
   createPublishedClient,
   createPublishedSnpClient,
+  type C8sClientOptions,
   type PublishedSnpClientOptions,
+  type TdxCollateral,
 } from "../src/index.js"
 import { C8sVerifyError } from "../src/errors.js"
-import { base64ToBytes, base64UrlToBytes } from "../src/base64.js"
+import { base64ToBytes, base64UrlToBytes, bytesToHex } from "../src/base64.js"
 import type { Evidence, SnpEvidence } from "../src/hcl.js"
 import type { XWingKeyPair } from "../src/keyagreement.js"
 import { readMeasurements, type Measurements } from "../src/measurements.js"
@@ -90,22 +92,41 @@ const snp = (...entries: [string, string?][]) =>
   )
 const TA_IMAGES = snp([M])
 
-/** The WASM verifier, standing in for the report-data and HOST_DATA matches the report cannot satisfy. */
-const STAND_IN: Verifiers = {
-  collateralNeeded,
-  async verify(envelope, policiesJson, collateral) {
-    const policies = JSON.parse(policiesJson) as Record<string, Record<string, unknown>>
-    const [platform] = Object.keys(policies)
-    const { report_data, host_data, ...params } = policies[platform]
-    const only = {
-      [platform]: params,
-    }
-    const out = JSON.parse(await verifyEnvelope(envelope, JSON.stringify(only), collateral))
-    out.report_data_match = report_data === undefined ? null : true
-    out.host_data_match = host_data === undefined ? null : true
-    return JSON.stringify(out)
-  },
+/** HOST_DATA and report data (hex) the stand-in's reports carry. */
+interface Carried {
+  hostData: Set<string>
+  reportData: Set<string>
 }
+
+/**
+ * The WASM verifier, deciding the report-data and HOST_DATA matches the
+ * report cannot satisfy against what `carried` says the reports carry.
+ */
+function standIn(carried: Carried): Verifiers {
+  const holds = (values: Set<string>, param: unknown) =>
+    param === undefined ? null : values.has(bytesToHex(base64ToBytes(param as string)))
+  return {
+    collateralNeeded,
+    async verify(envelope, policiesJson, collateral) {
+      const policies = JSON.parse(policiesJson) as Record<string, Record<string, unknown>>
+      const [platform] = Object.keys(policies)
+      const { report_data, host_data, ...params } = policies[platform]
+      const only = {
+        [platform]: params,
+      }
+      const out = JSON.parse(await verifyEnvelope(envelope, JSON.stringify(only), collateral))
+      out.report_data_match = holds(carried.reportData, report_data)
+      out.host_data_match = holds(carried.hostData, host_data)
+      return JSON.stringify(out)
+    },
+  }
+}
+
+/** The family-level Trust Authority's: HOST_DATA of TA_LAUNCH, and the report data verifyTA passes. */
+const STAND_IN = standIn({
+  hostData: new Set([sha256hex(TA_LAUNCH)]),
+  reportData: new Set(["00".repeat(64)]),
+})
 
 /** Verify the Trust Authority's evidence as the shared flow does, on a chain accepting one build. */
 async function verifyTA(
@@ -363,17 +384,42 @@ async function snpCluster(
       extensions: [stamp],
     })
   }
+  const carried: Carried = {
+    hostData: new Set([sha256hex(SEED)]),
+    reportData: new Set(),
+  }
+  const caSpki = new X509Certificate(meshCaPem).publicKey.export({
+    type: "spki",
+    format: "der",
+  })
+  const u64 = (n: number) => {
+    const out = Buffer.alloc(8)
+    out.writeBigUInt64BE(BigInt(n))
+    return out
+  }
+  // The report data the client computes for the Trust Authority, by the published layout.
+  const taReportData = (issuedAt: number) =>
+    createHash("sha384")
+      .update(Buffer.from("c8s-mesh-ca/v1\0\x03syn"))
+      .update(createHash("sha256").update(caSpki).digest())
+      .update(Buffer.from(hashes[0], "hex"))
+      .update(u64(entries.length - 1))
+      .update(Buffer.from(hashes.at(-1)!, "hex"))
+      .update(u64(issuedAt))
+      .digest("hex")
   const caEvidence = () => {
     const envelope = JSON.stringify({
       platform: "snp",
       evidence: served.taEvidence,
     })
+    const issuedAt = Math.floor(Date.now() / 1000)
+    carried.reportData.add(taReportData(issuedAt))
     return {
       cluster: "syn",
       ca_cert: meshCaPem,
       genesis: hashes[0],
       head: head(),
-      issued_at: Math.floor(Date.now() / 1000),
+      issued_at: issuedAt,
       evidence: Buffer.from(envelope).toString("base64"),
     }
   }
@@ -388,6 +434,7 @@ async function snpCluster(
         routeDigest,
         leaf: leaf(),
       })
+      carried.reportData.add(bytesToHex(lb.transcript))
       return lb.bundle
     }
     const { nonce, xwing_ek } = JSON.parse(init?.body as string) as Record<string, string>
@@ -401,7 +448,9 @@ async function snpCluster(
       leaf: leaf(),
       clientKeyPair,
     }
-    return (await buildBundle(base64UrlToBytes(nonce), opts)).bundle
+    const built = await buildBundle(base64UrlToBytes(nonce), opts)
+    carried.reportData.add(bytesToHex(built.transcript))
+    return built.bundle
   }
   const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = (input as string).slice(PREFIX.length)
@@ -422,6 +471,7 @@ async function snpCluster(
   return {
     served,
     fetch,
+    verifiers: standIn(carried),
     operatorPem: operator.publicKey.export(spki).toString(),
   }
 }
@@ -440,7 +490,7 @@ function snpClient(c: Cluster, options: Partial<PublishedSnpClientOptions> = {})
     minTcb: REPORT_TCB,
     ...options,
   })
-  return injectVerifiers(client, STAND_IN)
+  return injectVerifiers(client, c.verifiers)
 }
 
 test("a SEV-SNP client connects and attests the leaf only as partial: the policy history is not measured", async () => {
@@ -588,4 +638,104 @@ test("the published factories each take one family, and a SEV-SNP client require
       }),
     is("invalid_request"),
   )
+})
+
+test("the Trust Authority's launch file decides its HOST_DATA, and taImages may pin it", async () => {
+  const otherFile = doc("sev-snp", {
+    measurement: M,
+    launch_file: "workloads: '[]'\n",
+  })
+  await assert.rejects(
+    verifyTA(TA_IMAGES, ROUTER, undefined, otherFile),
+    is("published_denied", "init_data_denied"),
+  )
+  // The same document as taImages pins a launch file no accepted build runs.
+  await assert.rejects(verifyTA(otherFile), (e: unknown) => {
+    assert.ok(is("published_denied")(e), String(e))
+    assert.match((e as Error).message, /no Trust Authority build the chain accepts/)
+    return true
+  })
+})
+
+test("a SEV-SNP client built directly refuses TDX options and the pins the chain derives", async () => {
+  const c = await snpCluster()
+  const options = {
+    baseUrl: PREFIX,
+    taImages: json("sev-snp", {
+      measurement: M,
+    }),
+    operatorKeys: c.operatorPem,
+    snpCrl: snpCrl("genoa"),
+    minTcb: REPORT_TCB,
+  }
+  const refused: Partial<C8sClientOptions>[] = [
+    {
+      platform: "tdx",
+    },
+    {
+      tdxCollateral: {} as TdxCollateral,
+    },
+    {
+      initDataHash: ZERO,
+    },
+    {
+      hostDataBinding: {
+        anchorDigest: ZERO,
+      },
+    },
+  ]
+  for (const extra of refused) {
+    assert.throws(
+      () => new C8sClient({ ...options, ...extra }),
+      is("invalid_request"),
+      Object.keys(extra)[0],
+    )
+  }
+})
+
+test("a SEV-SNP client takes snpCrl or snpVlekCrl, and refuses neither", async () => {
+  const c = await snpCluster()
+  const options = {
+    baseUrl: PREFIX,
+    taImages: json("sev-snp", {
+      measurement: M,
+    }),
+    operatorKeys: c.operatorPem,
+    minTcb: REPORT_TCB,
+  }
+  const vlek = createPublishedSnpClient({
+    ...options,
+    snpVlekCrl: snpCrl("genoa"),
+  })
+  assert.ok(vlek instanceof C8sClient)
+  // @ts-expect-error A SEV-SNP published client requires snpCrl or snpVlekCrl.
+  assert.throws(() => createPublishedSnpClient(options), is("invalid_request"))
+})
+
+test("an SEV-SNP family pins platform snp and requires its own collateral", () => {
+  const refused = [
+    {
+      snpCrl: ROUTER.snpCrl,
+    },
+    {
+      minTcb: REPORT_TCB,
+    },
+    {
+      ...ROUTER,
+      platform: "az-snp",
+    },
+    {
+      ...ROUTER,
+      taCollateral: {},
+    },
+  ]
+  for (const options of refused) {
+    assert.throws(() => snpFamily([], options), is("invalid_request"), JSON.stringify(options))
+  }
+  assert.equal(snpFamily([], ROUTER).platform, "snp")
+  const vlekOnly = {
+    minTcb: REPORT_TCB,
+    snpVlekCrl: ROUTER.snpCrl,
+  }
+  assert.equal(snpFamily([], vlekOnly).platform, "snp")
 })
