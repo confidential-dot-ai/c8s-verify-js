@@ -525,7 +525,10 @@ const digest = await routerDigest(err.details.taCertPem, meshCaPem);
 if (!acceptedAllowlistDigests.has(toHex(digest))) {
   throw err; // connect again: the handshake applies the full policy
 }
-holder.expect = { router: [digest] };
+holder.expect = {
+  ...holder.expect,
+  router: [digest],
+};
 ```
 
 Know what you hand out:
