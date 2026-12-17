@@ -689,7 +689,8 @@ HKDF is HKDF-SHA256.
 
 **Per-request keys.** Each request gets a fresh 16-byte random request ID and
 the holder's clock at sealing, in whole Unix seconds (`timestamp`, uint64),
-corrected by the offset a `clock_skew` refusal taught it (see Clock below).
+corrected by the offset a `clock_skew` refusal taught it (see Replay and
+clock below).
 The router picks a fresh 16-byte random response ID for each response.
 
 | Key (AES-256-GCM) | HKDF `ikm` | `salt` | `info` (exact ASCII) |
@@ -845,7 +846,8 @@ per-request re-attestation. Two independent limits retire it, and the bundle
 states both:
 
 - **Idle TTL** (`session_idle_ttl`), refreshed on use. Only the router
-  enforces it; `Session.idleTtlSeconds` exposes it for scheduling.
+  enforces it; `Session.idleTtlSeconds` exposes it for scheduling, and is
+  undefined when the bundle states no positive integer.
 - **Absolute max age** (`session_max_age`, default 5 hours), never
   refreshed: however busy a session is, its keys retire this long after
   establishment. Without it, whoever keeps requests flowing could keep one
@@ -899,9 +901,9 @@ session ID and its lifetimes.
   forge all of the session's traffic, including other holders'.
 - **Erasure deadline.** A holder's deadline is the maximum age after
   `establishedAt`, and never later than the maximum age after it received the
-  session. The maximum age is the object's `maxAgeSeconds`, else the holder's
-  `maxAgeSeconds` option, else 5 hours, at most 24 hours; the option may only
-  shorten a stated one. `openHolder` refuses a session past it.
+  session. The maximum age is the smallest of the object's `maxAgeSeconds`,
+  the holder's `maxAgeSeconds` option and 5 hours, the client's cap.
+  `openHolder` refuses a session past it.
 - **Digest changes.** A holder names verified digests in `expect_route` and
   `expect_router` as the client does. Verifying them needs the full client:
   `routerDigest(taCertPem, meshCaPem)` of the main entry point checks a

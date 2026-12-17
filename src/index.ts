@@ -891,6 +891,7 @@ export class Session {
   private readonly establishedAt: number
   private readonly shareable: boolean
   private shareableSecret?: Uint8Array
+  private deadlineTimer?: ReturnType<typeof setTimeout>
 
   constructor(o: SessionOptions) {
     const now = o.now ?? (() => Date.now() / 1000)
@@ -915,6 +916,7 @@ export class Session {
       onEnd: () => {
         this.shareableSecret?.fill(0)
         this.shareableSecret = undefined
+        clearTimeout(this.deadlineTimer)
       },
       admit:
         routes &&
@@ -941,7 +943,7 @@ export class Session {
   /** End the session at its deadline, waiting again for the time left when the timer fires early. */
   private endAtDeadline(now: () => number): void {
     const secondsLeft = this.establishedAt + this.maxAgeSeconds - now()
-    const timer = setTimeout(
+    this.deadlineTimer = setTimeout(
       () => {
         this.tunnel.endIfExpired()
         if (this.ended === undefined) {
@@ -951,7 +953,7 @@ export class Session {
       Math.max(0, secondsLeft) * 1000,
     )
     // INVARIANT: a pending deadline does not keep a Node process alive.
-    timer.unref?.()
+    this.deadlineTimer.unref?.()
   }
 
   /**

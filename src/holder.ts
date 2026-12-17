@@ -12,7 +12,6 @@ import {
   DEFAULT_PREFIX,
   REQUEST_SECRET_BYTES,
   SESSION_ID_BYTES,
-  SESSION_MAX_AGE_LIMIT_SECONDS,
   SESSION_MAX_AGE_SECONDS,
   Tunnel,
   importRequestSecret,
@@ -59,9 +58,8 @@ export interface HolderOptions {
   prefix?: string
   fetch?: typeof fetch
   /**
-   * The session's maximum age in seconds when the shared object states none
-   * (default 5 hours, the router's default); a shorter value shortens it.
-   * At most 24 hours either way.
+   * The session's maximum age in seconds: the smallest of this, the shared
+   * object's and 5 hours (the router's default and the client's cap) applies.
    */
   maxAgeSeconds?: number
   /** The clock, in Unix seconds: request timestamps and the erasure deadline. */
@@ -92,8 +90,11 @@ export async function openHolder(shared: unknown, options: HolderOptions): Promi
     requestSecret.fill(0)
     fail("invalid_request", "maxAgeSeconds must be a positive number")
   }
-  const stated = parsed.maxAgeSeconds ?? option ?? SESSION_MAX_AGE_SECONDS
-  const maxAge = Math.min(stated, option ?? stated, SESSION_MAX_AGE_LIMIT_SECONDS)
+  const maxAge = Math.min(
+    parsed.maxAgeSeconds ?? Infinity,
+    option ?? Infinity,
+    SESSION_MAX_AGE_SECONDS,
+  )
   const now = options.now ?? (() => Date.now() / 1000)
   const at = now()
   if (establishedAt > at + CLOCK_SKEW_SECONDS) {
@@ -154,7 +155,7 @@ export class Holder {
 
   /** @internal Use {@link openHolder}. */
   constructor(
-    /** Seconds after the handshake at which this holder erases the session, at most 24 hours. */
+    /** Seconds after the handshake at which this holder erases the session, at most 5 hours. */
     readonly maxAgeSeconds: number,
     /** The bundle's `session_idle_ttl`, when the shared object carries it; only the router enforces it. */
     readonly idleTtlSeconds: number | undefined,

@@ -240,7 +240,9 @@ abort the request: the request, or a body still being read, rejects with the
 signal's reason. Cancelling `res.body` cancels the outer response.
 
 The bundle states the session's idle TTL and maximum age;
-`session.idleTtlSeconds` and `session.maxAgeSeconds` expose them. Only the
+`session.idleTtlSeconds` and `session.maxAgeSeconds` expose them
+(`idleTtlSeconds` is undefined when the bundle states no positive
+integer). Only the
 router enforces the idle TTL: schedule a request or a new handshake before
 it lapses. The `Session` erases its secret on `session.close()`, and on its
 first use (a request or `session.ended`) `maxAgeSeconds` or more after the
@@ -264,6 +266,8 @@ router authenticated it:
 Only 401 `channel_error`, sealed or not, ends the session: the `Session`
 erases its request secret, `session.ended` names the code, and later requests
 fail without being sent, so the embedding app re-runs `client.connect()`.
+`session.ended` is `channel_error` then, `closed` after `session.close()`,
+`expired` past the maximum age, and undefined while the session is live.
 A request whose response arrives after the session ended fails with
 `details.sent: true`: the router may have run it.
 
@@ -282,6 +286,9 @@ try {
   res = await request.send(); // the same sealed bytes
 }
 ```
+
+`request.send({ signal })` aborts that send with its own signal; without
+one, it uses the signal passed to `prepare`.
 
 A `request_replayed` refusal of the repeat means an earlier copy was
 accepted, not that it ran, and its response is lost; `request_expired` says
@@ -504,9 +511,8 @@ const res = await holder.fetch("/v1/chat", { method: "POST", body: prompt });
 `Session`, refusal details included, except that the holder checks no route
 manifest. `holder.maxAgeSeconds` and `holder.idleTtlSeconds` expose the
 lifetimes. Options: `prefix`, `fetch`, `maxAgeSeconds` and `now`. The maximum
-age is the shared object's `maxAgeSeconds`, else the option, else 5 hours (the
-router's default); the option can only shorten a stated one, and neither
-exceeds 24 hours. `openHolder` validates the object strictly and refuses,
+age is the smallest of the shared object's `maxAgeSeconds`, the option and 5
+hours (the router's default and the client's cap). `openHolder` validates the object strictly and refuses,
 with `channel_error`, a session past its deadline: the maximum age after the
 handshake, and never later than the maximum age after the holder opened it.
 
