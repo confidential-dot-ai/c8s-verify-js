@@ -8,7 +8,8 @@ a minute, and keep the result in Cloudflare KV:
   Forwarded traffic relies on Web PKI.
 - `tunnel-worker.ts` (`tunnel.config.ts`) sends every request through a shared
   attest-pq session with the holder entry point; `refresh-session.ts` runs
-  `connect({ shareable: true })` outside Workers and stores the session in KV.
+  `connect({ shareable: true, followDigests: true })` outside Workers and
+  stores the session in KV.
   Forwarded traffic is sealed to the router's TEE. See
   [Shared session Worker](#shared-session-worker).
 
