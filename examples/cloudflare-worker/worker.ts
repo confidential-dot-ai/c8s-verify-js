@@ -7,11 +7,13 @@ export interface Env {
   VERDICTS: KVNamespace;
   UPSTREAM_BASE_URL: string;   // e.g. "https://api.confidential.ai"
   VERDICT_TTL_SECONDS?: string // e.g. "300"; absent means 300
-  FMSPC: string;               // e.g. "70a06d070000"
-  PCK_CA?: string;             // "platform" or "processor" (default "platform")
+  FMSPC?: string;              // default DEFAULT_FMSPC
+  PCK_CA?: string;             // "platform" or "processor"; default "platform"
 }
 
 const KV_KEY = "c8s:verdict";
+// The Intel TDX platform of api.confidential.ai. Set FMSPC for another cluster.
+const DEFAULT_FMSPC = "70a06d070000";
 let wasmReady: Promise<void> | undefined;
 
 function ensureWasm(): Promise<void> {
@@ -54,7 +56,7 @@ export default {
     ctx.waitUntil(
       (async () => {
         await ensureWasm();
-        const tdxCollateral = await fetchIntelTdxCollateral(env.FMSPC, env.PCK_CA ?? "platform");
+        const tdxCollateral = await fetchIntelTdxCollateral(env.FMSPC ?? DEFAULT_FMSPC, env.PCK_CA ?? "platform");
         const v = await createPublishedClient({
           baseUrl: env.UPSTREAM_BASE_URL,
           taImages: TA_IMAGES_JSON,

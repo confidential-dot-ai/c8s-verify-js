@@ -50,6 +50,7 @@ export default [
       "**/fixtures/**",
       "scripts/**",
       "examples/**",
+      "standalone/**",
     ],
   },
   {
