@@ -168,9 +168,10 @@ npm install @confidential.ai/c8s-verify
 Choose how to establish trust:
 
 - `createPinnedClient` takes a mesh CA, an allowlist, or both. The default platform is SNP.
-- [`createPublishedClient`](#verifying-from-what-the-router-publishes) takes Trust Authority images and operator keys. The default platform is TDX.
+- [`createPublishedClient`](#verifying-from-what-the-router-publishes) takes TDX Trust Authority images and operator keys. The default platform is TDX.
+- [`createPublishedSnpClient`](#on-sev-snp) takes SEV-SNP Trust Authority images, operator keys, `snpCrl` or `snpVlekCrl`, and `minTcb`. The platform is SNP.
 
-Both return a `C8sClient` with `connect()` and `attestLB()`. Existing calls to `new C8sClient(options)` still work.
+All return a `C8sClient` with `connect()` and `attestLB()`. Existing calls to `new C8sClient(options)` still work.
 
 ```js
 import { createPinnedClient, parseImageManifest } from "@confidential.ai/c8s-verify";
@@ -622,10 +623,59 @@ minutes old, and never uses it past 30 minutes, judged on the local clock.
 When the router binds a route digest other than the chain's, `connect` reads
 the new entries once and checks the same evidence again.
 
-Limits: TDX only; the chain must pin exactly one node image; allowlist digests
+Limits: on TDX the chain must pin exactly one node image; allowlist digests
 are taken over the bytes as published, which match c8s's canonical digests
 when the bytes are canonical, as `c8s ta` writes them. A browser needs the router's TLS
 certificate to be publicly trusted and CORS on `/.well-known/c8s/`.
+
+### On SEV-SNP
+
+`createPublishedSnpClient` takes a SEV-SNP measurements document as
+`taImages`, as `c8s measurements derive --tee sev-snp` writes it, with one
+launch measurement per vCPU count:
+
+```js
+import { createPublishedSnpClient } from "@confidential.ai/c8s-verify";
+
+const client = createPublishedSnpClient({
+  baseUrl: "https://lb.example.com",
+  taImages: taImagesJson, // a sev-snp measurements document naming the Trust Authority images
+  operatorKeys: operatorKeysPem,
+  snpCrl, // snpCrl or snpVlekCrl required: see Revocation collateral
+  minTcb, // required: the TCB floor for the Trust Authority and the router
+  snpVceks, // VCEKs for evidence without a chain, the Trust Authority's chip included
+  allowPartial: true, // required: see below
+});
+const session = await client.connect();
+```
+
+The chain's accepted builds and nodes entry must be SEV-SNP too; a document of
+the other family is refused with `unsupported`, and each factory refuses the
+other's `taImages`, naming the factory that takes it. The client refuses
+`platform` other than `snp`, `taCollateral` and every TDX option.
+
+The Trust Authority's evidence must be bare `snp` and verify with the launch
+measurement of an accepted build that `taImages` names (and its launch file,
+where `taImages` pins one) and HOST_DATA the SHA-256 of that launch file,
+under the client's `snpCrl`, `snpVlekCrl`, `snpVceks`, `minTcb` and
+`generation`. When its evidence carries no certificate chain and `snpVceks`
+lacks its VCEK, `connect` fails with `collateral_required`, and
+`details.missing` names the VCEK URL to fetch.
+
+`minTcb` is the floor both the Trust Authority and the router must meet. Set
+it to the TCB your hosts report: an all-zero floor accepts any firmware level.
+
+The nodes entry may hold several entries, one per image and vCPU count. The
+router check pins their launch measurements, so another image fails with
+`measurement_denied`, and then requires the router's launch measurement and
+HOST_DATA to equal one entry together (`init_data_denied`). An entry's
+HOST_DATA is its `launch_file_digest`, or the SHA-256 of its `launch_file` or
+`approver_key`.
+
+SEV-SNP does not measure the node's runtime policy history, so only the leaf's
+current allowlist stamp is checked against the chain's allowlist. The verdict
+is `partial`, with that in `notProven`: `connect` and `attestLB` fail with
+`policy_history_unproven` unless you pass `allowPartial: true`.
 
 ## Attesting a TLS connection (attest-lb)
 

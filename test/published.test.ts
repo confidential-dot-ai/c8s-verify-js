@@ -14,13 +14,13 @@ import {
 } from "../src/index.js"
 import { C8sVerifyError } from "../src/errors.js"
 import { base64UrlToBytes } from "../src/base64.js"
-import { parseImages, type PublishedCache, type PublishedFamily } from "../src/published.js"
+import type { PublishedCache, PublishedFamily } from "../src/published.js"
 import { injectVerifiers, verifiersOf, verifyAttestation, type Verifiers } from "../src/verify.js"
 import { extendRegister } from "../src/rtmr3.js"
 import { launchSeed } from "../src/pins.js"
 import { hexToBytes } from "../src/base64.js"
 import type { XWingKeyPair } from "../src/keyagreement.js"
-import { buildBundle, loadFixtures, publishedPolicy, quoting } from "./helpers.js"
+import { buildBundle, loadFixtures, parseImages, publishedPolicy, quoting } from "./helpers.js"
 import {
   DEC_2026,
   fixtureCollateral,
@@ -1047,12 +1047,16 @@ test("a SEV-SNP measurements document is refused by name where the flow needs TD
   const operatorKeys = await read("operator-keys.pem")
   assert.throws(
     () =>
-      new C8sClient({
+      createPublishedClient({
         baseUrl: PREFIX,
         taImages,
         operatorKeys,
       }),
-    unsupported("taImages"),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "unsupported" &&
+      e.message ===
+        "taImages: a sev-snp measurements document is for createPublishedSnpClient, not createPublishedClient",
   )
   const build = await syntheticCluster()
   build.add("accepted", accepted(snpImages(TA_LAUNCH)))

@@ -15,7 +15,8 @@ import {
 } from "../src/base64.js"
 import { DEMO_ROUTE_DIGEST } from "../demo/config.js"
 import type { AttestationBundle, Verifiers } from "../src/verify.js"
-import type { ImagePin } from "../src/measurements-tdx.js"
+import { readMeasurements } from "../src/measurements.js"
+import { tdxImages, type ImagePin } from "../src/measurements-tdx.js"
 import { derivePublishedPolicy, type PublishedCache } from "../src/published.js"
 import { tdxFamily, type CollateralPolicy } from "../src/published-tdx.js"
 import { collateralNeeded, verifyEnvelope } from "../src/wasm-loader.js"
@@ -181,18 +182,20 @@ export async function buildLBBundle(
     frontDoorMode?: string
     signedServingLeafSha256?: Uint8Array
     routeDigest?: Uint8Array
+    leaf?: { leafPem: string; leafKeyPem: string }
   } = {},
 ): Promise<{ bundle: AttestationBundle; meshCaPem: string }> {
   const fixtures = await loadFixtures()
   const frontDoorMode = opts.frontDoorMode ?? "acme"
+  const leafPem = opts.leaf?.leafPem ?? fixtures.leafPem
   const minted = await mintLBIdentityProof(
     frontDoorMode,
     nonce,
     opts.signedServingLeafSha256 ?? servingLeafSha256,
-    fixtures.leafDer,
+    decodePEM(leafPem, "CERTIFICATE")[0],
     fixtures.caDer,
     opts.routeDigest ?? TEST_ROUTE_DIGEST,
-    fixtures.leafKeyPem,
+    opts.leaf?.leafKeyPem ?? fixtures.leafKeyPem,
   )
   const bundle: AttestationBundle = {
     ...minted.bundleFields,
@@ -200,7 +203,7 @@ export async function buildLBBundle(
     generation: "genoa",
     nonce: bytesToBase64Url(nonce),
     evidence: JSON.parse(JSON.stringify(opts.evidence ?? fixtures.snpEvidence)) as Evidence,
-    ta_cert_pem: fixtures.leafPem.trim() + "\n" + fixtures.meshCaPem.trim() + "\n",
+    ta_cert_pem: leafPem.trim() + "\n" + fixtures.meshCaPem.trim() + "\n",
     serving_leaf_sha256: bytesToBase64Url(servingLeafSha256),
   }
   return {
@@ -251,6 +254,11 @@ export function quoting(q: Quoted): Verifiers {
       return JSON.stringify(out)
     },
   }
+}
+
+/** A measurements document read as TDX images. */
+export function parseImages(doc: string | Uint8Array, at: string): ImagePin[] {
+  return tdxImages(readMeasurements(doc, at), at)
 }
 
 /** The published router pins over TDX Trust Authority images, one collateral judging both quotes. */
