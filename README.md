@@ -283,8 +283,10 @@ A `request_replayed` refusal of the repeat means an earlier copy was
 accepted, not that it ran, and its response is lost; `request_expired` says
 nothing about an earlier copy. After `clock_skew` the session stamps later
 requests with the router's clock. A `clock_skew` or 503 `tunnel_busy`
-refusal records nothing, so a copy held on the path can still run later:
-seal such a request again only when it may run twice, and otherwise send the
+refusal records nothing, so a copy held on the path can still run later,
+until the session accepts a request stamped 120 seconds or more after it or
+ends; after `clock_skew` it runs once the router's clock catches up. Seal
+such a request again only when it may run twice, and otherwise send the
 same prepared request again after backing off. Pass `repeatable: true` to
 `session.fetch` to have it seal the request again once after `clock_skew`.
 

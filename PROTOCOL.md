@@ -895,7 +895,10 @@ What a holder may conclude about a request it sent:
 - After a sealed digest refusal the router recorded the request and will not
   route it, so sealing it again is safe.
 - A sealed `clock_skew` or `tunnel_busy` refusal records nothing: a copy of
-  the same bytes held on the path can still be accepted later. Seal the
+  the same bytes held on the path can still be accepted later, until the
+  session accepts a request stamped 120 seconds or more after it or ends. A
+  copy refused with `clock_skew` becomes acceptable once the router's clock
+  catches up with its timestamp. Seal the
   request again only when it may run twice; otherwise send the same prepared
   request again later. `Session.fetch` with `repeatable: true` seals it again
   once after `clock_skew`; without it, the error reaches the caller.
