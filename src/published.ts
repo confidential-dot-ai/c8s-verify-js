@@ -17,9 +17,22 @@ import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "./base64.js"
 import { subtle } from "./crypto-env.js"
 import { C8sVerifyError, fail } from "./errors.js"
 import type { TdxImage } from "./manifest.js"
-import { readMeasurements } from "./measurements.js"
-import type { LaunchFileBinding } from "./measurements-entry.js"
-import { tdxImages, type ImagePin, type TdxRegisters } from "./measurements-tdx.js"
+import { readMeasurements, type Measurements } from "./measurements.js"
+import {
+  bindsLaunch,
+  isNonEmpty,
+  mapNonEmpty,
+  type LaunchBinding,
+  type LaunchFileBinding,
+  type NonEmpty,
+} from "./measurements-entry.js"
+import type { SnpImagePin, SnpMeasurements } from "./measurements-snp.js"
+import {
+  tdxImages,
+  type ImagePin,
+  type TdxMeasurements,
+  type TdxRegisters,
+} from "./measurements-tdx.js"
 import { encodePEM } from "./pem.js"
 import { launchSeed } from "./pins.js"
 import {
@@ -38,6 +51,7 @@ import {
 import { importRouteOperatorKeys, parseRouteOperatorKeys } from "./routes.js"
 import { parseStrictJson, type JsonValue } from "./strict-json.js"
 import {
+  acceptedTAImages,
   checkEvidence,
   MAX_AGE,
   readEvidence,
@@ -70,6 +84,12 @@ export type { ImagePin } from "./measurements-tdx.js"
 /** An accepted Trust Authority image: its guest registers and launch file pinned (CheckPins). */
 export type TAImage = TdxRegisters & { rtmr1: string; rtmr2: string } & LaunchFileBinding
 
+/** An accepted SEV-SNP Trust Authority image: its launch file pinned (CheckPins). */
+export type SnpTAImage = { name: string; measurement: string } & LaunchFileBinding
+
+/** The images of every accepted build, all of one TEE family. */
+export type AcceptedImages = TdxMeasurements<TAImage> | SnpMeasurements<SnpTAImage>
+
 interface Key {
   spki: Uint8Array
   curve: string
@@ -85,11 +105,10 @@ export interface State {
   members: string[]
   operatorKeys: Key[]
   caKey: Uint8Array
-  /** The images of every accepted build. */
-  accepted: TAImage[]
+  accepted: AcceptedImages
   policy?: Uint8Array
   policySeq?: number
-  nodes?: ImagePin[]
+  nodes?: Measurements
   manifest?: Uint8Array
   secrets: Set<string>
 }
@@ -209,7 +228,6 @@ async function apply(state: State | undefined, entry: SignedEntry): Promise<Stat
   const at = `entry ${b.seq} (${b.type})`
   const payload = (names: string[]) => decoding(at, () => object(b.payload, at, names))
   const entryHash = bytesToHex(sha256(concatBytes(ENTRY_DOMAIN, entry.body)))
-  let next: State
   if (state === undefined) {
     if (b.seq !== 0 || b.prev !== "0".repeat(64) || b.type !== "genesis") {
       denied("entry 0 must be a genesis at seq 0")
@@ -232,7 +250,7 @@ async function apply(state: State | undefined, entry: SignedEntry): Promise<Stat
     if (memberKeys.length !== endpoints.length) {
       denied(`genesis names ${memberKeys.length} members for ${endpoints.length} endpoints`)
     }
-    next = {
+    const genesis = {
       cluster: b.cluster,
       hashes: [entryHash],
       seq: 0,
@@ -240,14 +258,15 @@ async function apply(state: State | undefined, entry: SignedEntry): Promise<Stat
       members: [],
       operatorKeys,
       caKey: (await parseKey(caPem, "genesis CA key")).spki,
-      accepted: [],
-      secrets: new Set(),
+      secrets: new Set<string>(),
     }
     for (const [slot, key] of memberKeys.entries()) {
-      await setMember(next, slot, key)
+      await setMember(genesis, slot, key)
     }
-    next.accepted = acceptedImages(get("accepted"), at)
-    return next
+    return {
+      ...genesis,
+      accepted: acceptedImages(get("accepted"), at),
+    }
   }
   if (b.cluster !== state.cluster) {
     denied(`entry of cluster ${b.cluster}, not ${state.cluster}`)
@@ -263,7 +282,7 @@ async function apply(state: State | undefined, entry: SignedEntry): Promise<Stat
   if (!(await signedBy(signers, entry))) {
     denied(`entry ${b.seq}: signature does not verify`)
   }
-  next = {
+  const next: State = {
     ...state,
     hashes: [...state.hashes, entryHash],
     members: [...state.members],
@@ -313,18 +332,9 @@ async function apply(state: State | undefined, entry: SignedEntry): Promise<Stat
     case "accepted":
       next.accepted = acceptedImages(payload(["accepted"])("accepted"), at)
       break
-    case "nodes": {
-      const nodes = parseImages(
-        decoding(at, () => str(payload(["nodes"])("nodes"), "nodes")),
-        at,
-      )
-      const unbound = nodes.find((image) => seedOf(image) === undefined)
-      if (unbound !== undefined) {
-        denied(`${at}: entry ${JSON.stringify(unbound.name)} binds no launch`)
-      }
-      next.nodes = nodes
+    case "nodes":
+      next.nodes = readNodes(payload(["nodes"])("nodes"), at)
       break
-    }
     case "secret": {
       const m = decoding(at, () => members(b.payload, at, ["path"], ["sealed"]))
       const path = decoding(at, () => str(m.get("path"), "path"))
@@ -386,8 +396,25 @@ function canonicalSecretPath(p: string): boolean {
   )
 }
 
+/** A nodes entry's images, every one binding a launch (cdschain CheckNodes). */
+function readNodes(value: JsonValue | undefined, at: string): Measurements {
+  const nodes = readMeasurements(
+    decoding(at, () => str(value, "nodes")),
+    at,
+  )
+  const unbound = nodes.images.find((image) => !bindsLaunch(image))
+  if (unbound !== undefined) {
+    denied(`${at}: entry ${JSON.stringify(unbound.name)} binds no launch`)
+  }
+  return nodes
+}
+
 /** Name key for slot; a key holds at most one slot (cdschain setMember). */
-async function setMember(state: State, slot: number, key: string): Promise<void> {
+async function setMember(
+  state: Pick<State, "endpoints" | "members">,
+  slot: number,
+  key: string,
+): Promise<void> {
   if (slot < 0 || slot >= state.endpoints) {
     denied(`member slot ${slot} outside the ${state.endpoints} endpoints`)
   }
@@ -399,13 +426,27 @@ async function setMember(state: State, slot: number, key: string): Promise<void>
   state.members[slot] = key
 }
 
+interface Build {
+  measurements: string
+  version: string
+}
+
 /** The images of a set of accepted builds (cdschain setAccepted). */
-function acceptedImages(value: JsonValue | undefined, at: string): TAImage[] {
-  const builds = decoding(at, () => {
-    if (value?.kind !== "array" || value.items.length === 0) {
+function acceptedImages(value: JsonValue | undefined, at: string): AcceptedImages {
+  const builds = readBuilds(value, at)
+  refuseRepeatedBuilds(builds, at)
+  const sets = mapNonEmpty(builds, (b) => buildImages(b, at))
+  requireOneFamily(sets, at)
+  requireOneLaunchFile(sets, builds, at)
+  return joinBuilds(sets)
+}
+
+function readBuilds(value: JsonValue | undefined, at: string): NonEmpty<Build> {
+  return decoding(at, () => {
+    if (value?.kind !== "array" || !isNonEmpty(value.items)) {
       throw new Error("no accepted build pins an image")
     }
-    return value.items.map((v, i) => {
+    return mapNonEmpty(value.items, (v, i) => {
       const get = object(v, `accepted[${i}]`, ["measurements", "version"])
       return {
         measurements: str(get("measurements"), "measurements"),
@@ -413,38 +454,103 @@ function acceptedImages(value: JsonValue | undefined, at: string): TAImage[] {
       }
     })
   })
+}
+
+function refuseRepeatedBuilds(builds: Build[], at: string): void {
   const seen = new Set<string>()
-  const images: TAImage[] = []
   for (const b of builds) {
-    if (!SEMVER.test(b.version)) {
-      denied(`${at}: build version ${b.version} is not a semantic version`)
-    }
-    const pins = parseImages(b.measurements, `${at}: build ${b.version}`)
-    // taidentity.CheckPins: a Trust Authority is pinned to its image and the
-    // configuration it runs on.
-    const bound = (image: ImagePin): image is TAImage =>
-      image.rtmr1 !== undefined &&
-      image.rtmr2 !== undefined &&
-      !!image.launchFile &&
-      image.launchFile === pins[0].launchFile
-    if (!pins.every(bound)) {
-      const name = pins.find((image) => !bound(image))?.name
-      denied(
-        `${at}: build ${b.version} entry ${name} leaves RTMR[1] or RTMR[2] unpinned, or binds no launch file or another one`,
-      )
-    }
-    if (images.length > 0 && pins[0].launchFile !== images[0].launchFile) {
-      denied(
-        `${at}: build ${b.version} binds another configuration than build ${builds[0].version}`,
-      )
-    }
     if (seen.has(b.measurements)) {
       denied(`${at}: build ${b.version} is listed twice`)
     }
     seen.add(b.measurements)
-    images.push(...pins)
   }
-  return images
+}
+
+function buildImages(b: Build, at: string): AcceptedImages {
+  if (!SEMVER.test(b.version)) {
+    denied(`${at}: build version ${b.version} is not a semantic version`)
+  }
+  const where = `${at}: build ${b.version}`
+  return trustAuthorityImages(readMeasurements(b.measurements, where), where)
+}
+
+// taidentity.CheckPins: a Trust Authority is pinned to its image and the
+// configuration it runs on.
+function trustAuthorityImages(doc: Measurements, where: string): AcceptedImages {
+  const launchFile = doc.images[0].launchFile
+  if (doc.tee === "tdx") {
+    return {
+      tee: "tdx",
+      images: mapNonEmpty(doc.images, (image) => tdxTAImage(image, launchFile, where)),
+    }
+  }
+  return {
+    tee: "sev-snp",
+    images: mapNonEmpty(doc.images, (image) => snpTAImage(image, launchFile, where)),
+  }
+}
+
+function tdxTAImage(image: ImagePin, launchFile: string | undefined, where: string): TAImage {
+  const { rtmr1, rtmr2 } = image
+  if (rtmr1 === undefined || rtmr2 === undefined || !runsLaunchFile(image, launchFile)) {
+    denied(
+      `${where} entry ${image.name} leaves RTMR[1] or RTMR[2] unpinned, or binds no launch file or another one`,
+    )
+  }
+  return {
+    ...image,
+    rtmr1,
+    rtmr2,
+  }
+}
+
+function snpTAImage(image: SnpImagePin, launchFile: string | undefined, where: string): SnpTAImage {
+  if (!runsLaunchFile(image, launchFile)) {
+    denied(`${where} entry ${image.name} binds no launch file or another one`)
+  }
+  return image
+}
+
+function runsLaunchFile<T extends LaunchBinding>(
+  image: T,
+  launchFile: string | undefined,
+): image is Extract<T, LaunchFileBinding> {
+  return image.launchFile !== undefined && image.launchFile === launchFile
+}
+
+function requireOneFamily(sets: NonEmpty<AcceptedImages>, at: string): void {
+  const other = sets.find((set) => set.tee !== sets[0].tee)
+  if (other !== undefined) {
+    denied(`${at}: accepted builds use different TEE families: ${sets[0].tee} and ${other.tee}`)
+  }
+}
+
+function requireOneLaunchFile(
+  sets: NonEmpty<AcceptedImages>,
+  builds: NonEmpty<Build>,
+  at: string,
+): void {
+  const launchFile = sets[0].images[0].launchFile
+  const other = sets.findIndex((set) => set.images[0].launchFile !== launchFile)
+  if (other >= 0) {
+    denied(
+      `${at}: build ${builds[other].version} binds another configuration than build ${builds[0].version}`,
+    )
+  }
+}
+
+/** Every build's images, as one set of the first build's family. */
+function joinBuilds([first, ...rest]: NonEmpty<AcceptedImages>): AcceptedImages {
+  if (first.tee === "tdx") {
+    return {
+      tee: "tdx",
+      images: [...first.images, ...rest.flatMap((set) => (set.tee === "tdx" ? set.images : []))],
+    }
+  }
+  return {
+    tee: "sev-snp",
+    images: [...first.images, ...rest.flatMap((set) => (set.tee === "sev-snp" ? set.images : []))],
+  }
 }
 
 async function getBytes(f: typeof fetch, url: string): Promise<Uint8Array> {
@@ -533,7 +639,7 @@ function seedAllowlist(state: State): Uint8Array {
   // CheckPins holds every accepted image to one launch file.
   let workloads: unknown
   try {
-    workloads = (parseYaml(state.accepted[0].launchFile) as { workloads?: unknown } | null)
+    workloads = (parseYaml(state.accepted.images[0].launchFile) as { workloads?: unknown } | null)
       ?.workloads
   } catch (e) {
     throw new C8sVerifyError("published_denied", "the Trust Authority's launch file is not YAML", {
@@ -587,12 +693,14 @@ export async function publishedPolicy(
     }
   }
   const { state, policies } = (kept.chain = chain)
+  // INVARIANT: the accepted builds are judged on every derivation, kept evidence or not.
+  const accepted = acceptedTAImages(state, taImages)
   // Evidence age is judged on this clock.
   let evidence = kept.evidence
   if (evidence === undefined || now.getTime() / 1000 - evidence.issuedAt > REVERIFY_AGE) {
     evidence = readEvidence(await getBytes(f, `${url}/ca-evidence`))
     const { reportData } = checkEvidence(state, evidence, now)
-    await verifyTAEvidence(verifiers, state, taImages, evidence, reportData, collateral)
+    await verifyTAEvidence(verifiers, accepted, evidence, reportData, collateral)
     kept.evidence = evidence
   }
   // Kept evidence skips the quote check, but must still bind to this chain and stay fresh.
@@ -603,10 +711,11 @@ export async function publishedPolicy(
   if (state.manifest === undefined) {
     denied("the chain holds no routes entry: no route digest is pinned by it")
   }
-  if (state.nodes.length !== 1) {
-    fail("unsupported", `the chain pins ${state.nodes.length} node images; one is supported`)
+  const nodes = tdxImages(state.nodes, "the chain's nodes entry")
+  if (nodes.length !== 1) {
+    fail("unsupported", `the chain pins ${nodes.length} node images; one is supported`)
   }
-  const node = state.nodes[0]
+  const node = nodes[0]
   const nodeSeed = seedOf(node)
   if (node.rtmr1 === undefined || node.rtmr2 === undefined || nodeSeed === undefined) {
     denied(`node image ${JSON.stringify(node.name)} leaves RTMR[1] or RTMR[2] unpinned`)
