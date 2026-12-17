@@ -53,6 +53,12 @@ function failedBeforeResponse(e: unknown): Response {
   return endedBeforeSending(e) ? unavailable("session_ended") : tunnelFailed();
 }
 
+/** Whether the backend gets the client's header `name`: not Host, nor a claim about the client's address or proxies. */
+function passesToBackend(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower !== "host" && lower !== "forwarded" && lower !== "x-real-ip" && !lower.startsWith("x-forwarded-");
+}
+
 /** The request body, or undefined when it exceeds `max` bytes. */
 async function readUpload(request: Request, max: number): Promise<Uint8Array | undefined> {
   if (Number(request.headers.get("content-length") ?? 0) > max) {
@@ -102,7 +108,7 @@ export async function forward(
     }
   }
   const url = new URL(request.url);
-  const headers = [...request.headers].filter(([name]) => name.toLowerCase() !== "host");
+  const headers = [...request.headers].filter(([name]) => passesToBackend(name));
   let res;
   try {
     res = await h.fetch(url.pathname + url.search, { method: request.method, headers, body });

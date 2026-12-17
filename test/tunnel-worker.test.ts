@@ -32,6 +32,8 @@ interface Backend {
 interface Stub {
   /** Bodies of the requests the router opened, in order. */
   bodies: Uint8Array[]
+  /** Headers of the requests the router opened, in order. */
+  headers: [string, string][][]
   /** Set once the Worker cancelled the outer response. */
   cancelled: boolean
 }
@@ -52,6 +54,7 @@ async function holder(
   const server = new TunnelServer(sessionId, requestSecret)
   const stub: Stub = {
     bodies: [],
+    headers: [],
     cancelled: false,
   }
   const h = await openHolder(
@@ -66,7 +69,12 @@ async function holder(
       now: () => clock.now,
       fetch: async (_input, init) => {
         const opened = await server.openRequest(init?.body as Uint8Array)
-        stub.bodies.push((cborDecode(opened.plaintext) as { body: Uint8Array }).body)
+        const sealed = cborDecode(opened.plaintext) as {
+          headers?: [string, string][]
+          body: Uint8Array
+        }
+        stub.bodies.push(sealed.body)
+        stub.headers.push(sealed.headers ?? [])
         backend.onOpen?.()
         const writer = await server.respond(opened)
         if (backend.refuse !== undefined) {
@@ -170,6 +178,26 @@ test("forward seals an upload at the limit with large headers", async () => {
   const res = await forward(request, h)
   assert.equal(res.status, 204)
   assert.equal(stub.bodies[0].length, MAX_UPLOAD_BYTES)
+})
+
+test("forward drops the client's forwarding headers", async () => {
+  const { h, stub } = await holder({
+    status: 204,
+  })
+  const request = new Request("https://worker.test/", {
+    headers: [
+      ["forwarded", "for=192.0.2.1"],
+      ["x-forwarded-for", "192.0.2.1"],
+      ["x-forwarded-proto", "http"],
+      ["x-real-ip", "192.0.2.1"],
+      ["x-a", "1"],
+    ],
+  })
+  assert.equal((await forward(request, h)).status, 204)
+  assert.deepEqual(stub.headers[0], [
+    ["x-a", "1"],
+    ["Host", "lb.test"],
+  ])
 })
 
 test("forward answers 413 for an upload over the limit without sending it", async () => {
