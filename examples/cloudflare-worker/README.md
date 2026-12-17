@@ -276,6 +276,10 @@ request was sent. Retry a 502 only when the request may run twice.
 - **Digest changes.** Requests refused under a new digest fail with 503
   until the refresher publishes it: about one refresh interval plus KV
   propagation.
+- **Upgrade order.** The refresher asks for a following session, which a
+  router without following sessions refuses at the handshake, and its shared
+  object carries `followDigests`, which an older Worker refuses as an unknown
+  field. Upgrade the router first, then the Worker, then the refresher.
 
 *(`examples/` is excluded from the root repo's `tsc`/`eslint` and is compiled
 by the Worker's own toolchain on deploy.)*

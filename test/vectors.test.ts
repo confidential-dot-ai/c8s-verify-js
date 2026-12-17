@@ -1,9 +1,10 @@
 // Cross-language interoperability vectors, shared verbatim with c8s
 // pkg/overenc/testdata (regenerated there with `go test -update`), copied
-// byte for byte from c8s branch feat/tunnel-shared-sessions:
-// tunnel_v2_vectors.json from commit 37d5ff9d1b61468dceb40e1b07b8cff91e99dbcd,
-// attest_pq_handshake_vectors.json from commit
-// dc405d2a614725a03bc068934c31df0bcf2104fb. Everything downstream of the recorded
+// byte for byte from c8s: tunnel_v2_vectors.json from commit
+// 37d5ff9d1b61468dceb40e1b07b8cff91e99dbcd of branch
+// feat/tunnel-following-sessions, attest_pq_handshake_vectors.json from commit
+// dc405d2a614725a03bc068934c31df0bcf2104fb of branch
+// feat/tunnel-shared-sessions. Everything downstream of the recorded
 // X-Wing ciphertext is deterministic, so these tests reproduce the handshake —
 // seed-expanded keypair, decapsulation, identity transcript (route digest
 // included), session secrets — and the v2 record layer — request key, sealed
