@@ -56,7 +56,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the GitHub release
-      id-token: write # npm --provenance attestation
+      id-token: write # npm --provenance attestation and the standalone files' attestation
+      attestations: write # attest the standalone files
     steps:
       - uses: actions/checkout@v4
       # The WASM verifier built and tested in the test workflow (same run) —
@@ -74,6 +75,14 @@ jobs:
       - run: npm run build
       - name: Pack release tarball
         run: npm pack
+      # The same build as one module plus the .wasm, for users who cannot take
+      # an npm dependency (README, "Without npm").
+      - run: npm run build:standalone
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            standalone/c8s-verify-*.mjs
+            standalone/attestation_wasm_bg.wasm
       - name: Publish to npm
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -96,4 +105,6 @@ jobs:
           case "$version" in
             *-*) args+=(--prerelease) ;;
           esac
-          gh release create "$GITHUB_REF_NAME" "confidential.ai-c8s-verify-$version.tgz" "${args[@]}"
+          gh release create "$GITHUB_REF_NAME" "confidential.ai-c8s-verify-$version.tgz" \
+            "standalone/c8s-verify-$version.mjs" standalone/attestation_wasm_bg.wasm standalone/SHA256SUMS \
+            "${args[@]}"

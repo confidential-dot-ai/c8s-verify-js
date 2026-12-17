@@ -47,6 +47,7 @@ out/
 /src/wasm/*.wasm
 /src/wasm/*.js
 /src/wasm/*.d.ts
+/standalone/
 
 # Environment / secrets
 .env

@@ -627,6 +627,55 @@ The lower-level pieces (`parseMatchedWorkload`, `parseAllowlist`,
 for callers that obtain certificates through their own transport; the stamp is
 CA-vouched, so parse it only off a chain-verified leaf.
 
+## Without npm
+
+Each release also attaches the library as files you can copy into your own
+repository, for runtimes or review processes that cannot take an npm
+dependency:
+
+- `c8s-verify-<version>.mjs`: the published build as one ES module, with every
+  dependency inlined. It imports nothing at runtime (Node's `node:fs` only when
+  `initVerifier` is called without a module on Node).
+- `attestation_wasm_bg.wasm`: the WASM verifier the release's tests ran
+  against.
+- `SHA256SUMS`: the SHA-256 of both.
+
+The release workflow builds both files from the tagged commit and attests
+them with GitHub's build provenance, so you can check that a copy came from
+this repository's release workflow before you vendor it:
+
+```sh
+v=X.Y.Z   # the release you vendor
+gh release download "v$v" --repo confidential-dot-ai/c8s-verify-js \
+  -p "c8s-verify-$v.mjs" -p attestation_wasm_bg.wasm -p SHA256SUMS
+sha256sum -c SHA256SUMS
+gh attestation verify "c8s-verify-$v.mjs" --repo confidential-dot-ai/c8s-verify-js
+gh attestation verify attestation_wasm_bg.wasm --repo confidential-dot-ai/c8s-verify-js
+```
+
+Then import the module and pass the `.wasm` to `initVerifier` yourself. On
+Cloudflare Workers, a `.wasm` import is a compiled `WebAssembly.Module`:
+
+```js
+import wasm from "./vendor/attestation_wasm_bg.wasm";
+import { createPublishedClient, initVerifier } from "./vendor/c8s-verify-X.Y.Z.mjs";
+
+await initVerifier(wasm);
+const verdict = await createPublishedClient({
+  baseUrl: "https://lb.example.com",
+  taImages: taImagesJson,
+  operatorKeys: operatorKeysPem,
+  tdxCollateral,
+}).attestLB();
+```
+
+In a browser, pass the `.wasm` URL (`new URL("./attestation_wasm_bg.wasm",
+import.meta.url)`); in Node, its bytes. The module has the same exports as the
+npm package, so everything else in this README applies unchanged.
+[`examples/cloudflare-worker`](./examples/cloudflare-worker) uses the npm
+package; swap its two imports for the lines above to run it from vendored
+files. `npm run build:standalone` builds the same files from a checkout.
+
 ## Demo
 
 A self-contained mock LB lets you run the whole flow offline:
