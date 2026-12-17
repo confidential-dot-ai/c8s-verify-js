@@ -667,7 +667,8 @@ incompatible X-Wing revision MUST NOT reuse this protocol's identifiers.
 
 The client keeps neither `ss` nor the decapsulation key once the secrets are
 derived, overwriting the byte arrays it owns. It imports `request_secret` as
-a non-extractable WebCrypto HKDF key, overwrites the raw bytes, and derives
+a non-extractable WebCrypto HKDF key, overwrites the raw bytes (unless the
+session is shareable, see Shared sessions below), and derives
 every request and response key from it as a non-extractable AES-GCM key,
 dropped once its request or response ended.
 
@@ -855,6 +856,51 @@ handshake. The maximum age is the bundle's `session_max_age`, at most 24
 hours, else 5 hours (`Session.maxAgeSeconds`). The deadline is enforced on
 use: past it, a request fails without being sent. A response whose key is
 already derived may complete.
+
+**Shared sessions.** The client that ran the handshake may hand the session
+to other holders. Only that client holds the exporter, the X-Wing shared
+secret and the decapsulation key, and it never shares them; a holder gets the
+session ID, the request secret, the handshake time and the bundle's
+lifetimes, as this JSON object
+(`Session.share()` writes it, `openHolder` of
+`@confidential.ai/c8s-verify/holder` reads it):
+
+```json
+{ "version": 1, "sessionId": "<b64url, 16 bytes>",
+  "requestSecret": "<b64url, 32 bytes>", "establishedAt": 1800000000,
+  "maxAgeSeconds": 18000, "idleTtlSeconds": 300 }
+```
+
+Both strings are unpadded canonical base64url; `establishedAt` is whole Unix
+seconds, and `maxAgeSeconds` and `idleTtlSeconds` are positive whole seconds.
+`maxAgeSeconds` is the maximum age the sharing client applied;
+`idleTtlSeconds` is present when the bundle stated it. Both are optional for
+a reader, which refuses any other field, length or version. The
+client keeps the raw request secret only when connected with
+`shareable: true`, and overwrites it when the session ends.
+
+- **Who may hold what.** A holder runs no attestation: it relies on the
+  verdict of the party that shared the session. Every holder can read and
+  forge all of the session's traffic, including other holders'.
+- **Erasure deadline.** A holder's deadline is the maximum age after
+  `establishedAt`, and never later than the maximum age after it received the
+  session. The maximum age is the object's `maxAgeSeconds`, else 5 hours, at
+  most 24 hours; a holder may shorten it. `openHolder` refuses a session past
+  it.
+- **Digest changes.** A holder names verified digests in `expect_route` and
+  `expect_router` as the client does. Verifying them needs the full client:
+  `routerDigest(taCertPem, meshCaPem)` of the main entry point checks a
+  `router_digest_changed` leaf against the mesh CA the handshake trusted and
+  returns its allowlist digest, which must still be one the policy accepts
+  (an empty digest names an unstamped leaf), and a route digest is checked
+  against the route manifest the operator signed.
+- **Stop on error.** Each holder applies the stop rule of
+  [Failure handling](#failure-handling) on its own: closing one holder leaves
+  the others live, and each learns that the router ended the session from its
+  own next request.
+- **Clocks.** Holders share no counter, so the replay window runs on their
+  timestamps: their clocks must agree within 120 seconds. `openHolder` refuses
+  an `establishedAt` more than 120 seconds ahead of its clock.
 
 **Termination and forwarding.** The router's `c8s ta-attest` sidecar opens the
 request inside the TEE. It forwards the HTTP request according to the applied

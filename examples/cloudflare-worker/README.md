@@ -1,7 +1,18 @@
-# Cloudflare Worker integration
+# Cloudflare Worker examples (`attest-lb` or a shared `attest-pq` session)
 
-This example verifies a C8s cluster from a Cloudflare Worker and only sends
-traffic to it while the verification is fresh:
+Two reference Cloudflare Workers verify a C8s cluster in the background, once
+a minute, and keep the result in Cloudflare KV:
+
+- `worker.ts` (`cloudflare.config.ts`) runs `attestLB()` on a Cron Trigger,
+  caches the verdict, and gates plain `fetch()` requests on its TTL.
+  Forwarded traffic relies on Web PKI.
+- `tunnel-worker.ts` (`tunnel.config.ts`) sends every request through a shared
+  attest-pq session with the holder entry point; `refresh-session.ts` runs
+  `connect({ shareable: true })` outside Workers and stores the session in KV.
+  Forwarded traffic is sealed to the router's TEE. See
+  [Shared session Worker](#shared-session-worker).
+
+`worker.ts` sends traffic to the cluster only while the verification is fresh:
 
 - A Cron Trigger runs `createPublishedClient(...).attestLB()` every minute and,
   only when the cluster verifies, writes the verdict to Workers KV.
@@ -91,8 +102,8 @@ For `api.confidential.ai`, leave `FMSPC` and `PCK_CA` unset.
 
 `worker.ts` has two pieces. To add them to an existing Worker:
 
-1. **The cron.** Copy `ensureWasm`, `fetchIntelTdxCollateral` and the
-   `scheduled` handler from `worker.ts` into your Worker. It
+1. **The cron.** Copy `collateral.ts`, and `ensureWasm` and the `scheduled`
+   handler from `worker.ts`, into your Worker. It
    writes KV only on a verified verdict, so a failed run leaves the last good
    verdict in place until it expires.
 2. **The gate.** Copy `verdict.ts`, and in your `fetch` handler, before you
@@ -160,6 +171,85 @@ application traffic therefore relies on Web PKI for the HTTPS leg and is not
 fail-closed against a TLS-terminating MITM. Callers that need a
 cryptographically bound channel over `fetch()` should use `attest-pq`
 (`connect()`).
+
+## Shared session Worker
+
+`tunnel-worker.ts` closes the gap above: Workers `fetch()` hides the peer
+certificate, so instead of pinning the TLS leaf it seals each request into an
+attest-pq session that `refresh-session.ts` verified.
+
+1. Create a second KV namespace and put its ID in `tunnel.config.ts`, with
+   `UPSTREAM_BASE_URL`.
+2. Deploy the Worker from `tunnel.config.ts`. It loads no WASM.
+3. Next to the same `pins.ts`, run `refresh-session.ts` once a minute from a
+   scheduler of yours (cron, a systemd timer) on Node 20.19 or later, with
+   `UPSTREAM_BASE_URL`, `FMSPC`, `PCK_CA`, `CF_ACCOUNT_ID`, `KV_NAMESPACE_ID`
+   and `CF_API_TOKEN` (a token allowed to read and write that namespace) set.
+
+KV key `c8s:session` holds one record: `session.share()` and the digests
+the refresher verified since the handshake (hex). The Worker reads it, opens the session with
+`openHolder` from `@confidential.ai/c8s-verify/holder`, names the record's
+digests in `holder.expect`, and streams the decrypted response back.
+
+Each run of `refresh-session.ts` acts on what KV holds (the decisions are in
+`refresh.ts`):
+
+- No readable session, or one at 0.8 of its maximum age (the bundle's
+  `session_max_age`, 5 hours by default): it verifies the router with
+  `createPublishedClient(...).connect({ shareable: true })` and stores a new
+  record that expires with the session. Rotating early leaves the Worker a
+  live session while the next handshake runs.
+- A route digest change the Worker reported: it verifies the new digest and
+  adds it to the record, so the session carries on without a handshake. The
+  digest must be that of the manifest the router publishes at
+  `/.well-known/c8s/routes` (at most 4 MiB) under your operator's keys. A
+  digest it cannot verify triggers a new handshake, which applies the full
+  policy.
+- A router digest change the Worker reported: a new handshake. The new stamp
+  must head the operator-signed allowlist chain, which only the full policy
+  checks; `routerDigest` alone proves only that the leaf comes from the mesh
+  CA.
+- A session the router retired: a new handshake.
+
+The Worker reports through KV key `c8s:signal`, writing it only when its
+content changes. It answers 503 with:
+
+- `session_missing` before the first refresh;
+- `session_invalid` when the record is not a live shared session;
+- `route_digest_changed` or `router_digest_changed` when the router refused
+  the request under a digest not yet verified. The session stays live: once
+  the refresher publishes the new digest, the Worker sends under it;
+- `session_ended` once the router retired the session (HTTP 401
+  `channel_error`) or the session passed its maximum age. The Worker fails
+  closed on that session until the refresher stores a new one.
+
+An upload over 7.75 MiB returns `413 {"error":"upload_too_large"}` unsent: the
+router's 8 MiB limit also covers the headers and the envelope. Any other
+failure inside the tunnel, including a status or header the Workers runtime
+cannot send, returns `502 {"error":"tunnel_failed"}`.
+
+### Limits
+
+- **Where the handshake runs.** `connect()` needs ML-KEM and the WASM
+  verifier. The ML-KEM package compiles its WASM at runtime, which Workers
+  forbid, so the handshake runs in Node. The Worker uses only the holder
+  entry point, which needs nothing but `fetch`, WebCrypto and streams.
+- **The KV namespace holds a secret.** The shared session's request secret
+  decrypts and forges all of the session's traffic until the session ends.
+  Bind the namespace to this Worker only, scope the API token to it, and keep
+  both out of logs. The Worker trusts the verdict of whoever wrote the key:
+  anyone who can write it can point the Worker at a session they hold.
+- **Clocks.** Every holder stamps requests with its own clock, and the router
+  refuses a request 120 seconds or more behind the newest it accepted on the
+  session. Holders' clocks must agree within 120 seconds.
+- **Idle sessions.** The router retires a session unused for its idle TTL
+  (`session_idle_ttl`, 5 minutes by default), and only the router enforces
+  it. The first request after that gets `session_ended` and reports it, so an
+  idle Worker fails closed for about one refresh interval plus KV
+  propagation.
+- **Digest changes.** Requests refused under a new digest fail with 503
+  until the refresher publishes it: about one refresh interval plus KV
+  propagation.
 
 *(`examples/` is excluded from the root repo's `tsc`/`eslint` and is compiled
 by the Worker's own toolchain on deploy.)*

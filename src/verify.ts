@@ -2294,18 +2294,60 @@ function imageComplete(tdxImage: TdxImage | undefined, registers: RegisterPins):
  * not parse fails with `workload_invalid`.
  */
 function leafPolicy(leaf: Certificate, vouched: boolean): LeafPolicy {
-  const extnValue = leaf.extensions.get(OID_MATCHED_WORKLOAD)
-  if (extnValue === undefined) {
+  const digest = stampedDigest(leaf)
+  if (digest === undefined) {
     return {
       kind: "unstamped",
     }
   }
-  const digest = parseMatchedWorkload(extnValue).allowlistDigest
   return {
     kind: "stamped",
     digest: `sha256:${bytesToHex(digest)}`,
     vouched,
   }
+}
+
+/** The allowlist digest a mesh leaf is stamped with, or undefined when unstamped. */
+function stampedDigest(leaf: Certificate): Uint8Array | undefined {
+  const extnValue = leaf.extensions.get(OID_MATCHED_WORKLOAD)
+  return extnValue === undefined ? undefined : parseMatchedWorkload(extnValue).allowlistDigest
+}
+
+/**
+ * The router digest of a mesh leaf: the allowlist digest its stamp carries,
+ * as `expect.router` names it, or empty bytes for an unstamped leaf.
+ * `taCertPem` is the mesh leaf followed by its CA, as a
+ * `router_digest_changed` refusal or a bundle carries it; the leaf must chain
+ * to a CA of `meshCaPem`, the anchor the handshake was verified against, and
+ * be valid at `at` (default now). A damaged stamp fails `workload_invalid`.
+ */
+export async function routerDigest(
+  taCertPem: string,
+  meshCaPem: string,
+  options: { at?: Date } = {},
+): Promise<Uint8Array> {
+  const [leaf] = decodePEM(taCertPem, "CERTIFICATE")
+  if (leaf === undefined) {
+    fail("invalid_cert", "ta_cert_pem carries no certificate")
+  }
+  const anchors = decodePEM(meshCaPem, "CERTIFICATE")
+  if (anchors.length === 0) {
+    fail("invalid_cert", "meshCaPem contains no PEM CERTIFICATE block")
+  }
+  let failure: unknown
+  for (const ca of anchors) {
+    let chain: ChainResult
+    try {
+      chain = await verifyCertChain(leaf, ca, {
+        at: options.at,
+      })
+    } catch (e) {
+      failure = e
+      continue
+    }
+    return stampedDigest(chain.leaf)?.slice() ?? new Uint8Array(0)
+  }
+  throw failure
 }
 
 function certInfo(chain: ChainResult): CertInfo {

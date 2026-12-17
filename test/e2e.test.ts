@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url"
 import { dirname, join } from "node:path"
 
 import { C8sClient as Client, C8sVerifyError, type C8sClientOptions } from "../src/index.js"
+import { openHolder } from "../src/holder.js"
 import { DEMO_MEASUREMENTS, DEMO_REQUIRE_FRESHNESS, DEMO_ROUTE_DIGEST } from "../demo/config.js"
 import { loadFixtures } from "./helpers.js"
 import { fixtureCollateral, OCT_2026, pinClock } from "./collateral.js"
@@ -112,6 +113,36 @@ test("end-to-end: identity-bound attestation and transcript-keyed channel", asyn
         Buffer.from(e.details.routeDigest as Uint8Array).toString("hex") === DEMO_ROUTE_DIGEST,
     )
     assert.equal((await session.fetch("/v1/echo")).status, 200)
+
+    // A shared session reaches the router through a holder that ran no handshake.
+    const shareable = await new C8sClient({
+      baseUrl: `http://localhost:${port}`,
+      measurements: DEMO_MEASUREMENTS,
+      requireFreshness: DEMO_REQUIRE_FRESHNESS,
+      meshCaPem,
+      routeDigests: [DEMO_ROUTE_DIGEST],
+    }).connect({
+      shareable: true,
+    })
+    const holder = await openHolder(JSON.parse(JSON.stringify(shareable.share())), {
+      baseUrl: `http://localhost:${port}`,
+    })
+    const held = await holder.fetch("/v1/echo", {
+      method: "POST",
+      body: "from a holder",
+    })
+    assert.equal(held.status, 200)
+    assert.ok((await held.text()).includes(JSON.stringify("from a holder")))
+    holder.close()
+    assert.equal(
+      (
+        await shareable.fetch("/v1/echo", {
+          method: "POST",
+          body: "x",
+        })
+      ).status,
+      200,
+    )
 
     // The retired endpoint and the query selectors are explicit 400s — no
     // alias, no downgrade.

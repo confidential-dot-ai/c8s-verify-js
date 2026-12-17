@@ -22,6 +22,8 @@ import {
 export const SESSION_ID_BYTES = 16
 /** Request secret length. */
 export const REQUEST_SECRET_BYTES = 32
+/** The tunnel endpoint's default path prefix. */
+export const DEFAULT_PREFIX = "/.well-known/c8s"
 /** The router's default session maximum age, in seconds. */
 export const SESSION_MAX_AGE_SECONDS = 5 * 60 * 60
 /** The longest maximum age a holder honours, in seconds, whatever the bundle says. */
@@ -536,6 +538,8 @@ export interface TunnelOptions {
   now?: () => number
   /** Refuse a request, by throwing, before it is sealed. */
   admit?: (host: string, path: string) => void
+  /** Called once when the session ends, to erase what the caller keeps of it. */
+  onEnd?: () => void
 }
 
 /**
@@ -554,6 +558,7 @@ export class Tunnel {
   private readonly expiresAt: number
   private readonly now: () => number
   private readonly admit?: (host: string, path: string) => void
+  private readonly onEnd?: () => void
   private secret?: CryptoKey
   private endedBy?: string
   private _expect?: Expect
@@ -576,6 +581,7 @@ export class Tunnel {
     this.expiresAt = o.expiresAt
     this.now = o.now ?? (() => Date.now() / 1000)
     this.admit = o.admit
+    this.onEnd = o.onEnd
   }
 
   /** Why the session ended, or undefined while it is live. */
@@ -602,7 +608,10 @@ export class Tunnel {
 
   private end(reason: string): void {
     this.secret = undefined
-    this.endedBy ??= reason
+    if (this.endedBy === undefined) {
+      this.endedBy = reason
+      this.onEnd?.()
+    }
   }
 
   private live(): CryptoKey {

@@ -28,6 +28,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./holder": {
+      "types": "./dist/holder.d.ts",
+      "default": "./dist/holder.js"
+    },
     "./wasm": "./dist/wasm/attestation_wasm_bg.wasm",
     "./wasm/attestation_wasm_bg.wasm": "./dist/wasm/attestation_wasm_bg.wasm",
     "./package.json": "./package.json"
