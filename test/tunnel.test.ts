@@ -946,6 +946,16 @@ test("a refusal with headers or more than one frame is malformed", async () => {
       ),
     "refusal followed by a frame": async (writer) =>
       new Response(concatBytes(await writer.head(refusal), await writer.finish())),
+    "refusal with an empty error": async (writer) =>
+      new Response(
+        await writer.head(
+          cborEncode({
+            status: 400,
+            error: "",
+          }),
+          true,
+        ),
+      ),
     "clock_skew without time": async (writer) =>
       new Response(
         await writer.head(

@@ -403,6 +403,9 @@ export function decodeResponseHead(
   if (taCertPem !== undefined) {
     refusal.taCertPem = taCertPem
   }
+  if (refusal.code === "") {
+    throw new MalformedEnvelope("refusal with an empty error")
+  }
   if (refusal.code === "clock_skew" && time === undefined) {
     throw new MalformedEnvelope("clock_skew refusal without time")
   }

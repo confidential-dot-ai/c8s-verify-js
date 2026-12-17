@@ -803,8 +803,8 @@ verified. `Session.fetch` validates them before sealing (`invalid_request`).
 
 **Refusals.** Once a request authenticates, the router refuses it with a
 sealed response: one final frame 0 with `status` and `error`, and no
-`headers`. A frame 0 with `error` that is not final, or that has `headers`,
-is malformed. The codes:
+`headers`. A frame 0 with `error` that is not final, that has `headers`, or
+whose `error` is empty, is malformed. The codes:
 
 | Status | `error` | Members | Meaning |
 |---|---|---|---|
