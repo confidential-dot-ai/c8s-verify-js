@@ -44,6 +44,7 @@ async function holder(
   clock = {
     now: NOW,
   },
+  followDigests?: boolean,
 ) {
   const sessionId = crypto.getRandomValues(new Uint8Array(16))
   const { requestSecret, rawRequestSecret } = await deriveSession(
@@ -63,6 +64,7 @@ async function holder(
       sessionId: bytesToBase64Url(sessionId),
       requestSecret: bytesToBase64Url(rawRequestSecret!),
       establishedAt: NOW,
+      followDigests,
     },
     {
       baseUrl: "https://lb.test",
@@ -224,12 +226,18 @@ for (const refusal of [
     taCertPem: "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n",
   },
 ]) {
-  test(`forward answers 503 on ${refusal.code} and keeps the session`, async () => {
+  test(`forward answers 503 on ${refusal.code} and keeps a following session`, async () => {
     const backend: Backend = {
       status: 200,
       refuse: refusal,
     }
-    const { h } = await holder(backend)
+    const { h } = await holder(
+      backend,
+      {
+        now: NOW,
+      },
+      true,
+    )
     const reported: DigestRefusal[] = []
     const res = await forward(new Request("https://worker.test/"), h, (r) => reported.push(r))
     assert.deepEqual(await errorOf(res), [503, refusal.code])
@@ -247,6 +255,41 @@ for (const refusal of [
     ])
     backend.refuse = undefined
     assert.equal((await forward(new Request("https://worker.test/"), h)).status, 200)
+  })
+}
+
+for (const refusal of [
+  {
+    status: 503,
+    code: "route_digest_changed",
+    routeDigest: new Uint8Array(32).fill(0xab),
+  },
+  {
+    status: 503,
+    code: "router_digest_changed",
+    taCertPem: "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n",
+  },
+]) {
+  test(`forward answers 503 on ${refusal.code} and a strict session ends`, async () => {
+    const backend: Backend = {
+      status: 200,
+      refuse: refusal,
+    }
+    const { h, stub } = await holder(backend)
+    const reported: DigestRefusal[] = []
+    const res = await forward(new Request("https://worker.test/"), h, (r) => reported.push(r))
+    assert.deepEqual(await errorOf(res), [503, refusal.code])
+    assert.equal(h.ended, refusal.code)
+    assert.deepEqual(
+      reported.map((r) => r.code),
+      [refusal.code],
+    )
+    backend.refuse = undefined
+    assert.deepEqual(await errorOf(await forward(new Request("https://worker.test/"), h)), [
+      503,
+      "session_ended",
+    ])
+    assert.equal(stub.bodies.length, 1)
   })
 }
 

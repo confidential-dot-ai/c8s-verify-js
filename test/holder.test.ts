@@ -103,13 +103,14 @@ interface Setup {
 
 async function setup(
   shareable = true,
-  lifetimes: { maxAgeSeconds?: number; idleTtlSeconds?: number } = {},
+  lifetimes: { maxAgeSeconds?: number; idleTtlSeconds?: number; followDigests?: boolean } = {},
 ): Promise<Setup> {
   const sessionId = crypto.getRandomValues(new Uint8Array(16))
   const { requestSecret, exporter, rawRequestSecret } = await deriveSession(
     crypto.getRandomValues(new Uint8Array(32)),
     new Uint8Array(48).fill(0x33),
     shareable,
+    lifetimes.followDigests,
   )
   const clock = {
     now: NOW,
@@ -171,6 +172,80 @@ test("a shared session reopens as a holder that reaches the same router", async 
   assert.equal(await (await s.session.fetch("/from-client")).text(), "/from-client")
   assert.deepEqual(s.router.paths, ["/from-holder", "/from-client"])
 })
+
+test("share() and openHolder carry the session kind", async () => {
+  for (const followDigests of [false, true]) {
+    const s = await setup(true, {
+      followDigests,
+    })
+    assert.equal(s.session.followDigests, followDigests)
+    const shared = s.session.share()
+    assert.equal(shared.followDigests, followDigests ? true : undefined)
+    assert.equal("followDigests" in shared, followDigests)
+    const holder = await openHolder(JSON.parse(JSON.stringify(shared)), holderOptions(s))
+    assert.equal(holder.followDigests, followDigests)
+    assert.equal(await (await holder.fetch("/held")).text(), "/held")
+    if (followDigests) {
+      holder.expect = {
+        route: [new Uint8Array(32)],
+      }
+      await (await holder.fetch("/named")).text()
+      assert.deepEqual(s.router.expects.at(-1), {
+        route: [new Uint8Array(32)],
+      })
+    }
+    const strict = await openHolder(
+      {
+        ...shared,
+        followDigests: false,
+      },
+      holderOptions(s),
+    )
+    assert.equal(strict.followDigests, false)
+  }
+})
+
+for (const refusal of [
+  {
+    status: 503,
+    code: "route_digest_changed",
+    routeDigest: new Uint8Array(32).fill(0xab),
+  },
+  {
+    status: 503,
+    code: "router_digest_changed",
+    taCertPem: "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n",
+  },
+] satisfies Refusal[]) {
+  test(`a strict holder ends on a sealed ${refusal.code} and refuses expect`, async () => {
+    const s = await setup()
+    const holder = await openHolder(s.session.share(), holderOptions(s))
+    assert.equal(holder.followDigests, false)
+    const expect = {
+      route: [new Uint8Array(32)],
+    }
+    assert.throws(() => (holder.expect = expect), isError("invalid_request"))
+    await assert.rejects(holder.fetch("/named", { expect }), isError("invalid_request"))
+    await assert.rejects(holder.prepare("/named", { expect }), isError("invalid_request"))
+    assert.deepEqual(s.router.paths, [])
+
+    s.router.refuse = refusal
+    await assert.rejects(
+      holder.fetch("/refused"),
+      (e: unknown) =>
+        isError("channel_error")(e) &&
+        (e as C8sVerifyError).details.sealed === true &&
+        (e as C8sVerifyError).details.code === refusal.code &&
+        (e as C8sVerifyError).message.includes("the session ended"),
+    )
+    assert.equal(holder.ended, refusal.code)
+    s.router.refuse = undefined
+    await assert.rejects(holder.fetch("/after"), isError("channel_error"))
+    assert.deepEqual(s.router.paths, ["/refused"])
+    // Other holders of the session learn it from the router, not from this one.
+    assert.equal(s.session.ended, undefined)
+  })
+}
 
 test("two holders send concurrently on one session", async () => {
   const s = await setup()
@@ -290,8 +365,10 @@ test("a holder ends the session 5 hours after the handshake whatever the object 
   assert.equal(holder.ended, "expired")
 })
 
-test("a holder surfaces sealed refusals with their details and names expected digests", async () => {
-  const s = await setup()
+test("a following holder surfaces sealed refusals with their details and names expected digests", async () => {
+  const s = await setup(true, {
+    followDigests: true,
+  })
   const holder = await openHolder(s.session.share(), holderOptions(s))
   const applied = new Uint8Array(32).fill(0xab)
   s.router.refuse = {
@@ -453,6 +530,18 @@ test("a shared object is validated strictly", async () => {
       ...good,
       idleTtlSeconds: -1,
     },
+    "followDigests as string": {
+      ...good,
+      followDigests: "true",
+    },
+    "followDigests as number": {
+      ...good,
+      followDigests: 1,
+    },
+    "null followDigests": {
+      ...good,
+      followDigests: null,
+    },
   }
   for (const [name, shared] of Object.entries(cases)) {
     await assert.rejects(openHolder(shared, holderOptions(s)), isError("invalid_request"), name)
@@ -555,6 +644,25 @@ for (const code of ["route_digest_changed", "router_digest_changed"]) {
 }
 
 const erased = (bytes: Uint8Array | undefined) => bytes?.every((b) => b === 0) === true
+
+test("a strict session's digest refusal erases its raw request secret; a following one's does not", async () => {
+  for (const followDigests of [false, true]) {
+    const s = await setup(true, {
+      followDigests,
+    })
+    s.router.refuse = {
+      status: 503,
+      code: "route_digest_changed",
+      routeDigest: new Uint8Array(32),
+    }
+    await assert.rejects(s.session.fetch("/"), isError("channel_error"))
+    assert.equal(s.session.ended, followDigests ? undefined : "route_digest_changed")
+    assert.equal(erased(s.raw), !followDigests)
+    if (!followDigests) {
+      assert.throws(() => s.session.share(), isError("channel_error"))
+    }
+  }
+})
 
 test("a shareable session overwrites its raw request secret when it ends", async () => {
   const closed = await setup()

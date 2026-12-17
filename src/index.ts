@@ -374,6 +374,8 @@ interface SessionOptions {
   now?: () => number
   /** The raw request secret, kept for `share()`; the session overwrites it when it ends. */
   shareableSecret?: Uint8Array
+  /** Whether the handshake asked for a following session; default strict. */
+  followDigests?: boolean
 }
 
 export interface ConnectOptions {
@@ -383,6 +385,13 @@ export interface ConnectOptions {
    * non-extractable WebCrypto key.
    */
   shareable?: boolean
+  /**
+   * Ask for a following session: its requests may name the route and router
+   * digests they hold to (`expect`), and a digest refusal leaves it live.
+   * Default false, a strict session: it holds to the digests its handshake
+   * bound, refuses `expect`, and ends with its first digest refusal.
+   */
+  followDigests?: boolean
 }
 
 export class C8sClient {
@@ -639,6 +648,7 @@ export class C8sClient {
   async fetchAttestation<K extends { readonly ek: Uint8Array }>(
     nonce: Uint8Array,
     keyPair: K,
+    followDigests = false,
   ): Promise<AttestationBundle> {
     const res = await this.fetch(`${this._url(this.prefix)}/attest-pq`, {
       method: "POST",
@@ -649,6 +659,9 @@ export class C8sClient {
       body: JSON.stringify({
         nonce: bytesToBase64Url(nonce),
         xwing_ek: bytesToBase64Url(keyPair.ek),
+        ...(followDigests && {
+          follow_digests: true,
+        }),
       }),
     })
     if (!res.ok) {
@@ -664,11 +677,18 @@ export class C8sClient {
    */
   async connect(options: ConnectOptions = {}): Promise<Session> {
     const shareable = options?.shareable === true
+    const followDigests = options?.followDigests === true
     const establishedAt = this.now()
-    const { attestation, routes, bundle, sharedSecret } = await this.attestKeyExchange()
+    const { attestation, routes, bundle, sharedSecret } =
+      await this.attestKeyExchange(followDigests)
     let session: Awaited<ReturnType<typeof deriveSession>>
     try {
-      session = await deriveSession(sharedSecret, attestation.keyAgreementContext, shareable)
+      session = await deriveSession(
+        sharedSecret,
+        attestation.keyAgreementContext,
+        shareable,
+        followDigests,
+      )
     } finally {
       sharedSecret.fill(0)
     }
@@ -686,24 +706,25 @@ export class C8sClient {
       idleTtlSeconds: lifetime(bundle?.session_idle_ttl),
       now: this.now,
       shareableSecret: session.rawRequestSecret,
+      followDigests,
     })
   }
 
   /** Attest and decapsulate, over a fresh X-Wing key pair for each attempt. */
-  private attestKeyExchange(): Promise<{
+  private attestKeyExchange(followDigests: boolean): Promise<{
     attestation: AttestationResult
     routes?: PublishedRoutes
     bundle?: AttestationBundle
     sharedSecret: Uint8Array
   }> {
-    return this.retriedBelowFloor(() => this.attestKeyExchangeOnce())
+    return this.retriedBelowFloor(() => this.attestKeyExchangeOnce(followDigests))
   }
 
   /**
    * Attest over a fresh X-Wing key pair and decapsulate the attested
    * ciphertext. The single-use secret key is zeroed on every path.
    */
-  private async attestKeyExchangeOnce(): Promise<{
+  private async attestKeyExchangeOnce(followDigests: boolean): Promise<{
     attestation: AttestationResult
     routes?: PublishedRoutes
     bundle?: AttestationBundle
@@ -713,10 +734,11 @@ export class C8sClient {
     try {
       let bundle: AttestationBundle | undefined
       const { attestation, routes } = await this.attestOnce(
-        async (nonce) => (bundle = await this.fetchAttestation(nonce, keyPair)),
+        async (nonce) => (bundle = await this.fetchAttestation(nonce, keyPair, followDigests)),
         (bundle, nonce, policy) =>
           verifyAttestationWith(verifiersOf(this), bundle, nonce, policy, keyPair.ek),
       )
+      checkSessionKind(bundle, followDigests)
       const sharedSecret = await xwingDecapsulate(keyPair, attestation.keyExchange.xwingCt)
       return {
         attestation,
@@ -852,6 +874,37 @@ export class C8sClient {
 }
 
 /** A bundle's session lifetime in seconds, or undefined when absent or not a positive integer. */
+/**
+ * Require the bundle to state the session kind the client asked for: a
+ * following session's bundle carries `follow_digests: true`, a strict one's
+ * no such member. The member is outside the transcript; the request secret's
+ * label, from what the client asked, is what binds the kind.
+ */
+function checkSessionKind(bundle: AttestationBundle | undefined, followDigests: boolean): void {
+  const member = (bundle as { follow_digests?: unknown } | undefined)?.follow_digests
+  if (followDigests && member === undefined) {
+    fail(
+      "key_binding",
+      "attestation bundle has no follow_digests: the router does not offer the following " +
+        "session the handshake asked for",
+    )
+  }
+  if (followDigests && member !== true) {
+    fail(
+      "key_binding",
+      `attestation bundle follow_digests is ${JSON.stringify(member)}, want true: the handshake ` +
+        "asked for a following session",
+    )
+  }
+  if (!followDigests && member !== undefined) {
+    fail(
+      "key_binding",
+      `attestation bundle carries follow_digests ${JSON.stringify(member)}, but the handshake ` +
+        "asked for a strict session",
+    )
+  }
+}
+
 function lifetime(seconds: unknown): number | undefined {
   return Number.isSafeInteger(seconds) && (seconds as number) > 0 ? (seconds as number) : undefined
 }
@@ -859,7 +912,8 @@ function lifetime(seconds: unknown): number | undefined {
 /**
  * An established, verified, over-encrypted session with the LB. It erases its
  * request secret once closed, once the router retires the session (401
- * `channel_error`, sealed or not), and on its first use `maxAgeSeconds` or
+ * `channel_error`, sealed or not, or, on a strict session, a sealed
+ * `route_digest_changed` or `router_digest_changed`), and on its first use `maxAgeSeconds` or
  * more after the handshake; later requests fail with `channel_error` without
  * being sent. A shareable session also erases it at that deadline, unused.
  */
@@ -887,6 +941,12 @@ export class Session {
    * handshake before it lapses.
    */
   readonly idleTtlSeconds?: number
+  /**
+   * Whether the session is following, as `connect({ followDigests })` asked:
+   * its requests may name digests, and a digest refusal leaves it live. A
+   * strict session refuses `expect` and ends with its first digest refusal.
+   */
+  readonly followDigests: boolean
   private readonly tunnel: Tunnel
   private readonly establishedAt: number
   private readonly shareable: boolean
@@ -905,6 +965,7 @@ export class Session {
     this.establishedAt = o.establishedAt ?? now()
     this.shareable = o.shareableSecret !== undefined
     this.shareableSecret = o.shareableSecret
+    this.followDigests = o.followDigests === true
     this.tunnel = new Tunnel({
       baseUrl: o.baseUrl,
       prefix: o.prefix,
@@ -912,6 +973,7 @@ export class Session {
       sessionId: o.sessionId,
       requestSecret: o.requestSecret,
       expiresAt: this.establishedAt + this.maxAgeSeconds,
+      followDigests: this.followDigests,
       now,
       onEnd: () => {
         this.shareableSecret?.fill(0)
@@ -1003,7 +1065,9 @@ export class Session {
    * The digests later requests may be routed under, in place of those the
    * handshake bound; a request's own `expect` replaces it. Set it after a
    * `route_digest_changed` or `router_digest_changed` refusal once you have
-   * verified the new digest; sealing the request again is then safe.
+   * verified the new digest; sealing the request again is then safe. Only a
+   * following session takes digests: on a strict one, setting any value but
+   * undefined throws `invalid_request`.
    */
   get expect(): Expect | undefined {
     return this.tunnel.expect
@@ -1013,7 +1077,10 @@ export class Session {
     this.tunnel.expect = expect
   }
 
-  /** Why the session ended (`closed`, `expired` or `channel_error`), or undefined while live. */
+  /**
+   * Why the session ended (`closed`, `expired`, `channel_error`, or on a strict
+   * session the digest refusal's code), or undefined while live.
+   */
   get ended(): string | undefined {
     return this.tunnel.ended
   }
@@ -1025,8 +1092,9 @@ export class Session {
 
   /**
    * Hand the session to other holders: the session ID, the request secret,
-   * the handshake time, `maxAgeSeconds` and `idleTtlSeconds` (when the bundle
-   * stated it), as plain JSON for `openHolder` of
+   * the handshake time, `maxAgeSeconds`, `idleTtlSeconds` (when the bundle
+   * stated it) and `followDigests: true` for a following session, as plain
+   * JSON for `openHolder` of
    * `@confidential.ai/c8s-verify/holder`. Never the exporter. Every holder can
    * read and forge all of the session's traffic, and relies on this session's
    * attestation. Throws `invalid_request` unless the session was connected
@@ -1050,6 +1118,9 @@ export class Session {
       requestSecret: bytesToBase64Url(this.shareableSecret),
       establishedAt: Math.floor(this.establishedAt),
       maxAgeSeconds: this.maxAgeSeconds,
+      ...(this.followDigests && {
+        followDigests: true,
+      }),
       ...(this.idleTtlSeconds !== undefined && {
         idleTtlSeconds: this.idleTtlSeconds,
       }),

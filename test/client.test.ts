@@ -92,6 +92,32 @@ test("fetchAttestation sends the encapsulation key of any key pair that carries 
   await assert.rejects(client.fetchAttestation(nonce, {}))
 })
 
+test("fetchAttestation asks for a following session only when told to", async () => {
+  const bodies: Record<string, unknown>[] = []
+  const client = new C8sClient({
+    baseUrl: "http://lb.test",
+    measurements: ["measurement"],
+    meshCaPem: "pinned CA",
+    fetch: (_input, init) => {
+      bodies.push(JSON.parse(init?.body as string))
+      return Promise.resolve(Response.json({}))
+    },
+  })
+  const ek = new Uint8Array(1216).fill(7)
+  await client.fetchAttestation(generateNonce(), { ek })
+  await client.fetchAttestation(generateNonce(), { ek }, false)
+  await client.fetchAttestation(generateNonce(), { ek }, true)
+  assert.deepEqual(
+    bodies.map((body) => Object.keys(body)),
+    [
+      ["nonce", "xwing_ek"],
+      ["nonce", "xwing_ek"],
+      ["nonce", "xwing_ek", "follow_digests"],
+    ],
+  )
+  assert.equal(bodies[2].follow_digests, true)
+})
+
 test("connect zeroes its secret key when the attestation fails", async () => {
   const sentKeyPairs: XWingKeyPair[] = []
   class RecordingClient extends C8sClient {

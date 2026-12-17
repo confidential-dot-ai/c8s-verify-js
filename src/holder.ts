@@ -49,6 +49,8 @@ export interface SharedSession {
   maxAgeSeconds?: number
   /** The bundle's `session_idle_ttl`, in seconds. */
   idleTtlSeconds?: number
+  /** True for a following session; absent (or false) for a strict one. */
+  followDigests?: boolean
 }
 
 export interface HolderOptions {
@@ -133,6 +135,7 @@ export async function openHolder(shared: unknown, options: HolderOptions): Promi
     maxAge,
     parsed.idleTtlSeconds,
     new Tunnel({
+      followDigests: parsed.followDigests,
       baseUrl,
       prefix: options.prefix ?? DEFAULT_PREFIX,
       fetch: f,
@@ -146,12 +149,19 @@ export async function openHolder(shared: unknown, options: HolderOptions): Promi
 
 /**
  * One holder of a shared session. It erases its request secret once closed,
- * once the router ends the session (401 `channel_error`, sealed or not), and
- * on its first use at or past the deadline; later requests fail with
- * `channel_error` without being sent.
+ * once the router ends the session (401 `channel_error`, sealed or not, or,
+ * on a strict session, a sealed `route_digest_changed` or
+ * `router_digest_changed`), and on its first use at or past the deadline;
+ * later requests fail with `channel_error` without being sent.
  */
 export class Holder {
   readonly sessionId: string
+  /**
+   * Whether the shared session is following: its requests may name digests,
+   * and a digest refusal leaves it live. A strict one refuses `expect` and
+   * ends with its first digest refusal.
+   */
+  readonly followDigests: boolean
 
   /** @internal Use {@link openHolder}. */
   constructor(
@@ -162,6 +172,7 @@ export class Holder {
     private readonly tunnel: Tunnel,
   ) {
     this.sessionId = tunnel.sessionId
+    this.followDigests = tunnel.followDigests
   }
 
   /** Seal and send one request; the same contract as `Session.fetch`, without route admission. */
@@ -177,7 +188,9 @@ export class Holder {
   /**
    * The digests later requests may be routed under, as `Session.expect`.
    * Verifying a digest a refusal names needs the main entry point
-   * (`routerDigest`, the published routes): this one has no verifier.
+   * (`routerDigest`, the published routes): this one has no verifier. Never
+   * name a digest nobody verified. A strict session refuses any value but
+   * undefined (`invalid_request`).
    */
   get expect(): Expect | undefined {
     return this.tunnel.expect
@@ -199,7 +212,8 @@ export class Holder {
 }
 
 const FIELDS = ["version", "sessionId", "requestSecret", "establishedAt"]
-const OPTIONAL_FIELDS = ["maxAgeSeconds", "idleTtlSeconds"]
+const OPTIONAL_SECONDS = ["maxAgeSeconds", "idleTtlSeconds"]
+const OPTIONAL_FIELDS = [...OPTIONAL_SECONDS, "followDigests"]
 
 /** Validate a shared object: its fields and no other, each of its type and length. */
 function parseShared(shared: unknown): {
@@ -208,6 +222,7 @@ function parseShared(shared: unknown): {
   establishedAt: number
   maxAgeSeconds?: number
   idleTtlSeconds?: number
+  followDigests: boolean
 } {
   if (shared === null || typeof shared !== "object" || Array.isArray(shared)) {
     fail("invalid_request", "a shared session must be an object")
@@ -235,11 +250,14 @@ function parseShared(shared: unknown): {
   if (typeof at !== "number" || !Number.isSafeInteger(at) || at < 0) {
     fail("invalid_request", "shared session establishedAt must be whole Unix seconds")
   }
-  for (const field of OPTIONAL_FIELDS) {
+  for (const field of OPTIONAL_SECONDS) {
     const seconds = s[field]
     if (seconds !== undefined && (!Number.isSafeInteger(seconds) || (seconds as number) <= 0)) {
       fail("invalid_request", `shared session ${field} must be a positive whole number of seconds`)
     }
+  }
+  if (s.followDigests !== undefined && typeof s.followDigests !== "boolean") {
+    fail("invalid_request", "shared session followDigests must be a boolean")
   }
   return {
     sessionId: strictBase64Url(s.sessionId, SESSION_ID_BYTES, "sessionId"),
@@ -247,6 +265,7 @@ function parseShared(shared: unknown): {
     establishedAt: at,
     maxAgeSeconds: s.maxAgeSeconds as number | undefined,
     idleTtlSeconds: s.idleTtlSeconds as number | undefined,
+    followDigests: s.followDigests === true,
   }
 }
 

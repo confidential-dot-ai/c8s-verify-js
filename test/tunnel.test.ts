@@ -583,7 +583,7 @@ test("an outer error body is read only up to a bounded prefix", async () => {
   assert.ok(pulled <= 5, `read ${pulled} KiB of an endless error body`)
 })
 
-test("only 401 channel_error, sealed or not, ends the session", async () => {
+test("only 401 channel_error, sealed or not, ends a following session", async () => {
   const cases: [string, Respond, string | undefined][] = [
     ["unsealed 401 channel_error", outer(401, envelope("channel_error")), "channel_error"],
     [
@@ -628,7 +628,9 @@ test("only 401 channel_error, sealed or not, ends the session", async () => {
     ],
   ]
   for (const [name, respond, ended] of cases) {
-    const h = await harness(respond)
+    const h = await harness(respond, {
+      followDigests: true,
+    })
     await assert.rejects(h.tunnel.fetch("/"), channelError, name)
     assert.equal(h.tunnel.ended, ended, name)
     if (ended === undefined) {
@@ -640,6 +642,72 @@ test("only 401 channel_error, sealed or not, ends the session", async () => {
     )
     assert.equal(h.sent.length, 1, `${name}: a later request was sent`)
   }
+})
+
+for (const refusal of [
+  {
+    status: 503,
+    code: "route_digest_changed",
+    routeDigest: new Uint8Array(32).fill(0xa0),
+  },
+  {
+    status: 503,
+    code: "router_digest_changed",
+    taCertPem: "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n",
+  },
+] satisfies Refusal[]) {
+  test(`a sealed ${refusal.code} ends a strict session`, async () => {
+    const h = await harness(async (writer) => new Response(await writer.refuse(refusal)))
+    assert.equal(h.tunnel.followDigests, false)
+    const prepared = await h.tunnel.prepare("/")
+    await assert.rejects(
+      prepared.send(),
+      (e: unknown) =>
+        channelError(e) &&
+        (e as C8sVerifyError).details.sealed === true &&
+        (e as C8sVerifyError).details.code === refusal.code &&
+        (e as C8sVerifyError).message.includes("the session ended"),
+    )
+    assert.equal(h.tunnel.ended, refusal.code)
+    // Not repeatable on this session: neither the same sealed bytes nor a new request go out.
+    for (const again of [
+      () => prepared.send(),
+      () =>
+        h.tunnel.fetch("/", {
+          repeatable: true,
+        }),
+    ]) {
+      await assert.rejects(
+        again(),
+        (e: unknown) => channelError(e) && (e as C8sVerifyError).details.ended === refusal.code,
+      )
+    }
+    assert.equal(h.sent.length, 1)
+  })
+
+  test(`an unsealed ${refusal.code} leaves a strict session live`, async () => {
+    const h = await harness(outer(503, envelope(refusal.code)))
+    await assert.rejects(h.tunnel.fetch("/"), channelError)
+    assert.equal(h.tunnel.ended, undefined)
+  })
+}
+
+test("a strict session refuses expected digests before sealing", async () => {
+  const r = await routed({})
+  const expect = {
+    route: [new Uint8Array(32)],
+  }
+  const usage = (e: unknown) =>
+    e instanceof C8sVerifyError &&
+    e.code === "invalid_request" &&
+    e.message.includes("strict session")
+  await assert.rejects(r.tunnel.fetch("/", { expect }), usage)
+  await assert.rejects(r.tunnel.prepare("/", { expect }), usage)
+  assert.throws(() => (r.tunnel.expect = expect), usage)
+  r.tunnel.expect = undefined
+  assert.equal(r.sent.length, 0)
+  assert.equal(await (await r.tunnel.fetch("/")).text(), "null")
+  assert.equal(r.tunnel.ended, undefined)
 })
 
 test("close erases the secret: later requests fail without being sent", async () => {
@@ -838,7 +906,12 @@ test("a request over 8 MiB sealed is refused before sending", async () => {
 })
 
 /** A tunnel against a TunnelServer that applies the router's rules with its own clock. */
-async function routed(clocks: { holder?: () => number; server?: () => number; maxIds?: number }) {
+async function routed(clocks: {
+  holder?: () => number
+  server?: () => number
+  maxIds?: number
+  followDigests?: boolean
+}) {
   const { requestSecret } = await deriveSession(
     new Uint8Array(32).fill(0x07),
     new Uint8Array(48).fill(0x33),
@@ -873,6 +946,7 @@ async function routed(clocks: { holder?: () => number; server?: () => number; ma
     requestSecret,
     expiresAt: NOW + 3600,
     now: clocks.holder ?? (() => NOW),
+    followDigests: clocks.followDigests,
   })
   return { tunnel, server, sent }
 }
@@ -887,7 +961,7 @@ const refused =
       ([k, v]) => assert.deepEqual((e as C8sVerifyError).details[k], v) === undefined,
     )
 
-test("a sealed refusal surfaces with its status, code and members", async () => {
+test("a sealed refusal surfaces with its status, code and members on a following session", async () => {
   const routeDigest = new Uint8Array(32).fill(0xa0)
   const pem = "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n"
   const cases: [Refusal, Record<string, unknown>][] = [
@@ -942,7 +1016,9 @@ test("a sealed refusal surfaces with its status, code and members", async () => 
     ],
   ]
   for (const [refusal, members] of cases) {
-    const h = await harness(async (writer) => new Response(await writer.refuse(refusal)))
+    const h = await harness(async (writer) => new Response(await writer.refuse(refusal)), {
+      followDigests: true,
+    })
     await assert.rejects(
       h.tunnel.fetch("/"),
       refused(refusal.code, {
@@ -1232,7 +1308,9 @@ test("a repeatable request is sealed again once after clock_skew", async () => {
 test("expected digests ride in the envelope: the session's, or the request's own", async () => {
   const route = new Uint8Array(32).fill(0xb0)
   const router = [new Uint8Array(32).fill(0xd0), new Uint8Array(0)]
-  const r = await routed({})
+  const r = await routed({
+    followDigests: true,
+  })
   assert.equal(await (await r.tunnel.fetch("/")).text(), "null")
   r.tunnel.expect = {
     route: [route],
@@ -1259,7 +1337,9 @@ test("expected digests ride in the envelope: the session's, or the request's own
 })
 
 test("expected digests are validated before sealing", async () => {
-  const r = await routed({})
+  const r = await routed({
+    followDigests: true,
+  })
   const digest = new Uint8Array(32)
   for (const expect of [
     {
