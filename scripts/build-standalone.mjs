@@ -7,7 +7,7 @@
 //
 // It bundles the published build (dist/), so run `npm run build` first. The
 // release attaches these files to the GitHub release (see
-// examples/cloudflare-worker/WITHOUT-NPM.md).
+// examples/cloudflare-worker/NO-NPM-INSTALL.md).
 
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";

@@ -76,7 +76,7 @@ jobs:
       - name: Pack release tarball
         run: npm pack
       # The same build as one module plus the .wasm, for users who cannot take
-      # an npm dependency (examples/cloudflare-worker/WITHOUT-NPM.md).
+      # an npm dependency (examples/cloudflare-worker/NO-NPM-INSTALL.md).
       - run: npm run build:standalone
       - uses: actions/attest-build-provenance@v2
         with:
