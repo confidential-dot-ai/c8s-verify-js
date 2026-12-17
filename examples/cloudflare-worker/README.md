@@ -231,7 +231,10 @@ only when its content changes. It answers 503 with:
 An upload over 7.75 MiB returns `413 {"error":"upload_too_large"}` unsent: the
 router's 8 MiB limit also covers the headers and the envelope. Any other
 failure inside the tunnel, including a status or header the Workers runtime
-cannot send, returns `502 {"error":"tunnel_failed"}`.
+cannot send, returns `502 {"error":"tunnel_failed"}`. A 502 does not say
+whether the router ran the request: it covers a sealed `tunnel_busy`
+refusal, which records nothing, and failures after the backend answered.
+Retry a 502 only when the request may run twice.
 
 ### Limits
 
