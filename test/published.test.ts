@@ -999,3 +999,140 @@ test("taImages refuses the pins it derives", () => {
       e instanceof C8sVerifyError && e.message.includes("rtmr3Binding cannot be combined"),
   )
 })
+
+const snpImages = (binding: string) =>
+  `{"schema_version":"2","tee":"sev-snp","measurements":[{"name":"snp","measurement":"${"0b".repeat(48)}",${binding}}]}`
+const TA_LAUNCH = `"launch_file":"workloads: x"`
+const accepted = (...builds: string[]) => ({
+  accepted: builds.map((measurements, i) => ({
+    measurements,
+    version: `v1.${i}.0`,
+  })),
+})
+const derived = (c: Awaited<ReturnType<typeof syntheticCluster>>, kept: PublishedCache = {}) =>
+  publishedPolicy(
+    c.verifiers,
+    c.fetch,
+    PREFIX,
+    parseImages(c.image({}), "t"),
+    c.operatorPem,
+    SYNTHETIC,
+    kept,
+  )
+
+test("accepted builds of mixed TEE families are refused", async () => {
+  const c = await syntheticCluster()
+  c.add(
+    "accepted",
+    accepted(
+      c.image({
+        launch_file: "workloads: x",
+      }),
+      snpImages(TA_LAUNCH),
+    ),
+  )
+  await assert.rejects(
+    derived(c),
+    deniedWith(/entry 1 \(accepted\): accepted builds use different TEE families: tdx and sev-snp/),
+  )
+})
+
+test("a SEV-SNP measurements document is refused by name where the flow needs TDX images", async (t) => {
+  pinClock(OCT_2026, t)
+  const unsupported = (at: string) => (e: unknown) =>
+    e instanceof C8sVerifyError &&
+    e.code === "unsupported" &&
+    e.message === `${at}: a SEV-SNP measurements document is not supported`
+  const taImages = snpImages(TA_LAUNCH)
+  const operatorKeys = await read("operator-keys.pem")
+  assert.throws(
+    () =>
+      new C8sClient({
+        baseUrl: PREFIX,
+        taImages,
+        operatorKeys,
+      }),
+    unsupported("taImages"),
+  )
+  const build = await syntheticCluster()
+  build.add("accepted", accepted(snpImages(TA_LAUNCH)))
+  await assert.rejects(derived(build), unsupported("the chain's accepted builds"))
+  const nodes = await syntheticCluster()
+  nodes.add("nodes", {
+    nodes: snpImages(`"launch_file_digest":"${"ab".repeat(32)}"`),
+  })
+  nodes.routes("m1")
+  await assert.rejects(derived(nodes), unsupported("the chain's nodes entry"))
+})
+
+test("the chain holds SEV-SNP accepted builds and nodes as read, before the TDX flow refuses them", async () => {
+  const c = await syntheticCluster()
+  c.add("accepted", accepted(snpImages(TA_LAUNCH)))
+  c.add("nodes", {
+    nodes: snpImages(`"launch_file_digest":"${"ab".repeat(32)}"`),
+  })
+  const kept: PublishedCache = {}
+  await assert.rejects(
+    derived(c, kept),
+    (e: unknown) => (e as C8sVerifyError).code === "unsupported",
+  )
+  const measurement = "0b".repeat(48)
+  assert.deepEqual(kept.chain?.state.accepted, {
+    tee: "sev-snp",
+    images: [
+      {
+        name: "snp",
+        measurement,
+        launchFile: "workloads: x",
+      },
+    ],
+  })
+  assert.deepEqual(kept.chain.state.nodes, {
+    tee: "sev-snp",
+    images: [
+      {
+        name: "snp",
+        measurement,
+        launchFileDigest: "ab".repeat(32),
+      },
+    ],
+  })
+})
+
+test("a signed accepted entry is judged on the next derivation, while the kept evidence is fresh", async (t) => {
+  pinClock(OCT_2026, t)
+  const unnamed = JSON.stringify({
+    schema_version: "2",
+    tee: "tdx",
+    measurements: [
+      {
+        name: "other",
+        mrtd: "ab".repeat(48),
+        rtmr: [null, TD.rtmr1, TD.rtmr2, null],
+        launch_file: "workloads: x",
+      },
+    ],
+  })
+  const cases: [string, (e: unknown) => boolean][] = [
+    [snpImages(TA_LAUNCH), (e) => e instanceof C8sVerifyError && e.code === "unsupported"],
+    [
+      unnamed,
+      deniedWith(/no Trust Authority build the chain accepts runs an image taImages names/),
+    ],
+  ]
+  for (const [build, refused] of cases) {
+    const c = await syntheticCluster()
+    c.add("nodes", {
+      nodes: c.image({
+        launch_file_digest: NODE_LAUNCH,
+      }),
+    })
+    c.routes("m1")
+    const kept: PublishedCache = {}
+    await derived(c, kept)
+    const evidence = kept.evidence
+    c.add("accepted", accepted(build))
+    await assert.rejects(derived(c, kept), refused)
+    assert.equal(kept.evidence, evidence)
+  }
+})

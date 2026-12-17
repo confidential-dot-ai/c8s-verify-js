@@ -41,6 +41,15 @@ export type LaunchBinding =
   | LaunchFileDigestBinding
   | Unbound
 
+/** Whether an entry binds the launch of the guests it admits (cdschain BindsLaunch). */
+export function bindsLaunch(image: LaunchBinding): boolean {
+  return (
+    image.approverKey !== undefined ||
+    image.launchFile !== undefined ||
+    image.launchFileDigest !== undefined
+  )
+}
+
 /** A list with at least one item. */
 export type NonEmpty<T> = [T, ...T[]]
 

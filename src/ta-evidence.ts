@@ -8,7 +8,8 @@ import { C8sVerifyError } from "./errors.js"
 import type { Evidence } from "./hcl.js"
 import { decodeOnePEM } from "./pem.js"
 import { launchSeed } from "./pins.js"
-import type { CollateralPolicy, ImagePin, State, TAImage } from "./published.js"
+import { tdxImages, type ImagePin } from "./measurements-tdx.js"
+import type { CollateralPolicy, State, TAImage } from "./published.js"
 import {
   base64,
   decoding,
@@ -153,20 +154,11 @@ export function checkEvidence(
 }
 
 /**
- * Require the evidence to verify, binding reportData, against an accepted
- * Trust Authority build whose image is one of taImages: equal MRTD, RTMR[1]
- * and RTMR[2] (published.AcceptedImages), and RTMR[3] the build's launch
- * file.
+ * The accepted Trust Authority builds whose image is one of taImages: equal
+ * MRTD, RTMR[1] and RTMR[2] (published.AcceptedImages), and the launch file
+ * where taImages pins one. Refuses accepted builds of another family, or none.
  */
-export async function verifyTAEvidence(
-  verifiers: Verifiers,
-  state: State,
-  taImages: ImagePin[],
-  e: CAEvidence,
-  reportData: Uint8Array,
-  collateral: CollateralPolicy,
-): Promise<void> {
-  // The same image, and the launch file where taImages pins one.
+export function acceptedTAImages(state: State, taImages: ImagePin[]): TAImage[] {
   const same = (build: TAImage, image: ImagePin) =>
     build.mrtd === image.mrtd &&
     build.rtmr1 === image.rtmr1 &&
@@ -174,10 +166,26 @@ export async function verifyTAEvidence(
     (image.launchFile === undefined || image.launchFile === build.launchFile) &&
     (image.launchFileDigest === undefined ||
       image.launchFileDigest === bytesToHex(sha384(utf8ToBytes(build.launchFile))))
-  const accepted = state.accepted.filter((b) => taImages.some((image) => same(b, image)))
+  const accepted = tdxImages(state.accepted, "the chain's accepted builds").filter((b) =>
+    taImages.some((image) => same(b, image)),
+  )
   if (accepted.length === 0) {
     denied("no Trust Authority build the chain accepts runs an image taImages names")
   }
+  return accepted
+}
+
+/**
+ * Require the evidence to verify, binding reportData, against one of the
+ * accepted builds, with RTMR[3] its launch file.
+ */
+export async function verifyTAEvidence(
+  verifiers: Verifiers,
+  accepted: TAImage[],
+  e: CAEvidence,
+  reportData: Uint8Array,
+  collateral: CollateralPolicy,
+): Promise<void> {
   let last: unknown
   for (const image of accepted) {
     try {
