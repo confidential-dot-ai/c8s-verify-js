@@ -34,7 +34,12 @@ export async function refresh(r: Refresher): Promise<Outcome> {
   // A signal about an older session is stale.
   const pending = signal?.sessionId === record?.session.sessionId ? signal : undefined;
   let outcome: Outcome = "kept";
-  if (record === undefined || r.now() >= rotateAt(record.session) || pending?.code === "session_ended") {
+  const retired = pending?.code === "session_ended";
+  if (retired) {
+    // INVARIANT: a retired session's secret leaves KV even when the handshake fails.
+    await r.delete(SESSION_KEY);
+  }
+  if (record === undefined || r.now() >= rotateAt(record.session) || retired) {
     await r.handshake();
     outcome = "handshake";
   } else if (pending !== undefined) {

@@ -199,3 +199,16 @@ test("refresh runs a handshake once the session is retired or due for rotation",
   due.r.now = () => NOW + 0.8 * 5 * 60 * 60
   assert.equal(await refresh(due.r), "handshake")
 })
+
+test("refresh erases a retired session even when the new handshake fails", async () => {
+  const { r, kv } = refresher({
+    [SESSION_KEY]: record(),
+    [SIGNAL_KEY]: {
+      sessionId: "s1",
+      code: "session_ended",
+    },
+  })
+  r.handshake = () => Promise.reject(new Error("router down"))
+  await assert.rejects(refresh(r), /router down/)
+  assert.equal(kv.has(SESSION_KEY), false)
+})

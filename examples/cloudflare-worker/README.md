@@ -209,7 +209,9 @@ Each run of `refresh-session.ts` acts on what KV holds (the decisions are in
   must head the operator-signed allowlist chain, which only the full policy
   checks; `routerDigest` alone proves only that the leaf comes from the mesh
   CA.
-- A session the router retired: a new handshake.
+- A session the router retired: it deletes the record, then runs a new
+  handshake. Until a handshake succeeds, the Worker answers
+  `session_missing`: while the refresher fails, the Worker serves nothing.
 
 The Worker reports through KV key `c8s:signal`, writing it only when its
 content changes. It answers 503 with:
