@@ -858,8 +858,11 @@ A holder erases its request secret when it is closed, when the session ended
 (below), and no later than the session's maximum age after it received the
 session; for the client that ran the handshake, that period starts at the
 handshake. The maximum age is the bundle's `session_max_age` when it is
-shorter than 5 hours, else 5 hours (`Session.maxAgeSeconds`): the
-unauthenticated value may only shorten the default. The deadline is enforced on
+shorter than 5 hours, else 5 hours (`Session.maxAgeSeconds`); a client also
+uses 5 hours when the value is absent or is not a positive integer. Since the
+value is outside the transcript, it may only shorten the default, which
+bounds what a forged one can do, and the router retires the session on its
+own limit. The deadline is enforced on
 use: past it, a request fails without being sent. A client connected with
 `shareable: true` also erases its raw request secret at the deadline. A
 response whose key is already derived may complete.
