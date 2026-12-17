@@ -26,7 +26,7 @@ import {
   type NonEmpty,
 } from "./measurements-entry.js"
 import type { SnpImagePin, SnpMeasurements } from "./measurements-snp.js"
-import { tdxImages, type ImagePin, type TdxMeasurements } from "./measurements-tdx.js"
+import type { ImagePin, TdxMeasurements } from "./measurements-tdx.js"
 import { encodePEM } from "./pem.js"
 import type { TAImage } from "./published-tdx.js"
 import {
@@ -131,11 +131,6 @@ export interface PublishedFamily<Pins extends RouterPins = RouterPins> {
   trustAuthority(state: State): TrustAuthorityCheck
   /** The router check from the nodes entry and the chain's allowlist history. */
   routerCheck(nodes: Measurements, history: string[]): RouterCheck<Pins>
-}
-
-/** Read a measurements document the published flow takes as TDX images. */
-export function parseImages(doc: string | Uint8Array, at: string): ImagePin[] {
-  return tdxImages(readMeasurements(doc, at), at)
 }
 
 async function parseKeys(pem: string, at: string): Promise<Key[]> {

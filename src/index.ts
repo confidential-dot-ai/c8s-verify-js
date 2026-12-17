@@ -48,13 +48,14 @@ import type { RtmrPins } from "./pins.js"
 import type { BindingPin, Rtmr3Binding } from "./binding.js"
 import type { TdxCollateral } from "./collateral.js"
 import type { TdxTcbStatus } from "./tdx-tcb.js"
+import { readMeasurements, type Measurements } from "./measurements.js"
 import {
   derivePublishedPolicy,
-  parseImages,
   type PublishedCache,
   type PublishedFamily,
   type RouterCheck,
 } from "./published.js"
+import { snpFamily } from "./published-snp.js"
 import { tdxFamily, type CollateralPolicy } from "./published-tdx.js"
 import {
   MAX_ROUTE_PUBLICATION_BYTES,
@@ -291,13 +292,15 @@ export interface C8sClientOptions {
    */
   routeFloor?: RouteFloor
   /**
-   * The Trust Authority images you accept, as a TDX measurements document
-   * (`c8s verify --ta-images`). Each `connect` then derives the other pins
-   * from what the router publishes: it verifies the Trust Authority's chain
-   * from its genesis (`/.well-known/c8s/log`), requires the evidence at
+   * The Trust Authority images you accept, as a TDX or SEV-SNP measurements
+   * document (`c8s verify --ta-images`). The document's family chooses the
+   * flow; each published factory refuses the other family's document. Each
+   * `connect` then derives the other pins from what the router publishes: it
+   * verifies the Trust Authority's chain from its genesis
+   * (`/.well-known/c8s/log`), requires the evidence at
    * `/.well-known/c8s/ca-evidence` to bind the genesis mesh CA key, to verify
    * against an accepted build running one of these images and to be at most
-   * 30 minutes old, then pins that mesh CA, the chain's node image, its
+   * 30 minutes old, then pins that mesh CA, the chain's node images, its
    * allowlist and route digest, and its allowlists and the Trust Authority's
    * seed as the node's accepted policy history. Excludes the pins it derives.
    */
@@ -342,6 +345,20 @@ export type PublishedClientOptions = C8sClientOptions &
   Partial<Record<ManualPins, never>> &
   Required<Pick<C8sClientOptions, "taImages" | "operatorKeys">>
 
+/** The options a SEV-SNP published client refuses besides the pins the chain derives. */
+type NotSnpPublished =
+  | "tdxCollateral"
+  | "tdxTcbStatuses"
+  | "taCollateral"
+  | "platform"
+  | "initDataHash"
+  | "hostDataBinding"
+
+export type PublishedSnpClientOptions = C8sClientOptions &
+  Partial<Record<ManualPins | NotSnpPublished, never>> &
+  Required<Pick<C8sClientOptions, "taImages" | "operatorKeys" | "minTcb">> &
+  ({ snpCrl: Uint8Array } | { snpVlekCrl: Uint8Array })
+
 export function createPinnedClient(options: PinnedClientOptions): C8sClient {
   if (options?.taImages !== undefined) {
     fail("invalid_request", "createPinnedClient cannot accept taImages")
@@ -349,11 +366,35 @@ export function createPinnedClient(options: PinnedClientOptions): C8sClient {
   return new C8sClient(options)
 }
 
+/** The published factory that takes each family's TA images. */
+const PUBLISHED_FACTORY: Record<Measurements["tee"], string> = {
+  tdx: "createPublishedClient",
+  "sev-snp": "createPublishedSnpClient",
+}
+
 export function createPublishedClient(options: PublishedClientOptions): C8sClient {
-  if (options?.taImages === undefined) {
-    fail("invalid_request", "createPublishedClient requires taImages")
-  }
+  requireTee(options?.taImages, "tdx")
   return new C8sClient(options)
+}
+
+export function createPublishedSnpClient(options: PublishedSnpClientOptions): C8sClient {
+  requireTee(options?.taImages, "sev-snp")
+  return new C8sClient(options)
+}
+
+/** Require a TA images document of `tee`; another family's names the factory that takes it. */
+function requireTee(taImages: string | Uint8Array | undefined, tee: Measurements["tee"]): void {
+  const factory = PUBLISHED_FACTORY[tee]
+  if (taImages === undefined) {
+    fail("invalid_request", `${factory} requires taImages`)
+  }
+  const got = readMeasurements(taImages, "taImages").tee
+  if (got !== tee) {
+    fail(
+      "unsupported",
+      `taImages: a ${got} measurements document is for ${PUBLISHED_FACTORY[got]}, not ${factory}`,
+    )
+  }
 }
 
 interface SessionOptions {
@@ -851,7 +892,11 @@ export class C8sClient {
 
 /** The published flow's TEE family, chosen by the caller's Trust Authority images document. */
 function publishedFamily(taImages: string | Uint8Array, opts: C8sClientOptions): PublishedFamily {
-  return tdxFamily(parseImages(taImages, "taImages"), opts.taCollateral)
+  const doc = readMeasurements(taImages, "taImages")
+  if (doc.tee === "sev-snp") {
+    return snpFamily(doc.images, opts)
+  }
+  return tdxFamily(doc.images, opts.taCollateral)
 }
 
 /** A pinned client's router check: its own policy, and no check of the verified result. */

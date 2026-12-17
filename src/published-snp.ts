@@ -24,6 +24,8 @@ export interface SnpFamilyOptions {
   snpCrl?: Uint8Array
   snpVlekCrl?: Uint8Array
   minTcb?: unknown
+  initDataHash?: unknown
+  hostDataBinding?: unknown
 }
 
 /** The router check's pins from a SEV-SNP nodes entry. */
@@ -62,8 +64,11 @@ function requireSnpOptions(options: SnpFamilyOptions): void {
   if (options.platform !== undefined && options.platform !== "snp") {
     fail("invalid_request", `a SEV-SNP published client pins platform snp, not ${options.platform}`)
   }
-  if (options.taCollateral !== undefined) {
-    fail("invalid_request", "a SEV-SNP published client takes no taCollateral")
+  const given = (["taCollateral", "initDataHash", "hostDataBinding"] as const).filter(
+    (name) => options[name] !== undefined,
+  )
+  if (given.length > 0) {
+    fail("invalid_request", `a SEV-SNP published client takes no ${given.join(", ")}`)
   }
   if (options.minTcb === undefined) {
     fail("invalid_request", "a SEV-SNP published client requires minTcb")
