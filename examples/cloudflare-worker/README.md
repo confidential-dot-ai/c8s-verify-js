@@ -218,7 +218,7 @@ Each run of `refresh-session.ts` acts on what KV holds (the decisions are in
 - A router digest change the Worker reported, or any digest change on a
   strict session: a new handshake. The new stamp
   must name the allowlist of the Trust Authority's chain, which your operator
-  signs (see "Verifying from what the router publishes" in the main README).
+  signs (see [Published trust](../../docs/verification.md#published-trust)).
   Only the full policy checks that; `routerDigest` alone proves only that the
   leaf comes from the mesh CA.
 - A session the router retired, or one the Worker cannot open: it deletes
