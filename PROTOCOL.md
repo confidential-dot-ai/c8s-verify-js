@@ -846,7 +846,8 @@ per-request re-attestation. Two independent limits retire it, and the bundle
 states both:
 
 - **Idle TTL** (`session_idle_ttl`), refreshed on use. Only the router
-  enforces it; `Session.idleTtlSeconds` exposes it for scheduling.
+  enforces it; `Session.idleTtlSeconds` exposes it for scheduling, and is
+  undefined when the bundle states no positive integer.
 - **Absolute max age** (`session_max_age`, default 5 hours), never
   refreshed: however busy a session is, its keys retire this long after
   establishment. Without it, whoever keeps requests flowing could keep one

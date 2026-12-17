@@ -240,7 +240,9 @@ abort the request: the request, or a body still being read, rejects with the
 signal's reason. Cancelling `res.body` cancels the outer response.
 
 The bundle states the session's idle TTL and maximum age;
-`session.idleTtlSeconds` and `session.maxAgeSeconds` expose them. Only the
+`session.idleTtlSeconds` and `session.maxAgeSeconds` expose them
+(`idleTtlSeconds` is undefined when the bundle states no positive
+integer). Only the
 router enforces the idle TTL: schedule a request or a new handshake before
 it lapses. The `Session` erases its secret on `session.close()`, and on its
 first use (a request or `session.ended`) `maxAgeSeconds` or more after the
