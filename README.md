@@ -153,9 +153,9 @@ Node ≥ 20.19.0). Verification of the LB's hardware evidence runs in your brows
 verifier compiled to WebAssembly — AMD SEV-SNP and Intel TDX, bare metal or
 Azure vTPM-wrapped (bundled AMD/Intel trust roots, no network; you supply the
 vendor revocation collateral, see below). The runtime
-dependencies are [`mlkem-wasm`](https://github.com/dchest/mlkem-wasm) for
-ML-KEM-768, [`@noble/hashes`](https://github.com/paulmillr/noble-hashes)
-for the SHA-3 primitives the X-Wing combiner needs,
+dependencies are [`@noble/post-quantum`](https://github.com/paulmillr/noble-post-quantum)
+for X-Wing, which uses the runtime's WebCrypto X-Wing where it has one,
+[`@noble/hashes`](https://github.com/paulmillr/noble-hashes) for SHA-2,
 [`yaml`](https://eemeli.org/yaml/) to parse the Trust Authority's launch file,
 and [`zod`](https://zod.dev) (`zod/mini`) to check `routeFloor`, `minTcb`
 and selected attestation response fields. The exact wire formats are
@@ -543,9 +543,7 @@ Know what you hand out:
 
 [`examples/cloudflare-worker/`](examples/cloudflare-worker/#shared-session-worker)
 runs the handshake in Node, keeps the shared session and its verified digests
-in KV and sends through a holder in a Worker. The handshake itself does not run
-on Workers: the ML-KEM package compiles its WASM at runtime, which Workers
-forbid.
+in KV and sends through a holder in a Worker.
 
 ## Verifying from what the router publishes
 

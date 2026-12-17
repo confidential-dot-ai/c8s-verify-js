@@ -28,12 +28,7 @@ import {
   type SnpMinTcb,
   type VerifyPolicy,
 } from "./verify.js"
-import {
-  deriveSession,
-  generateXWingKeyPair,
-  xwingDecapsulate,
-  type XWingKeyPair,
-} from "./keyagreement.js"
+import { deriveSession, generateXWingKeyPair, xwingDecapsulate } from "./keyagreement.js"
 import {
   SESSION_MAX_AGE_LIMIT_SECONDS,
   DEFAULT_PREFIX,
@@ -642,7 +637,10 @@ export class C8sClient {
    * or version parameter: the endpoint is the version selector, and a server
    * that does not serve it is a server this client cannot verify.
    */
-  async fetchAttestation(nonce: Uint8Array, keyPair: XWingKeyPair): Promise<AttestationBundle> {
+  async fetchAttestation<K extends { readonly ek: Uint8Array }>(
+    nonce: Uint8Array,
+    keyPair: K,
+  ): Promise<AttestationBundle> {
     const res = await this.fetch(`${this._url(this.prefix)}/attest-pq`, {
       method: "POST",
       headers: {
@@ -668,14 +666,7 @@ export class C8sClient {
   async connect(options: ConnectOptions = {}): Promise<Session> {
     const shareable = options?.shareable === true
     const establishedAt = this.now()
-    const keyPair = await generateXWingKeyPair()
-    let bundle: AttestationBundle | undefined
-    const { attestation, routes } = await this.attest(
-      async (nonce) => (bundle = await this.fetchAttestation(nonce, keyPair)),
-      (bundle, nonce, policy) =>
-        verifyAttestationWith(verifiersOf(this), bundle, nonce, policy, keyPair.ek),
-    )
-    const sharedSecret = await xwingDecapsulate(keyPair, attestation.keyExchange.xwingCt)
+    const { attestation, routes, bundle, sharedSecret } = await this.attestKeyExchange()
     let session: Awaited<ReturnType<typeof deriveSession>>
     try {
       session = await deriveSession(sharedSecret, attestation.keyAgreementContext, shareable)
@@ -697,6 +688,36 @@ export class C8sClient {
       now: this.now,
       shareableSecret: session.rawRequestSecret,
     })
+  }
+
+  /**
+   * Attest over a fresh X-Wing key pair and decapsulate the attested
+   * ciphertext. The single-use secret key is zeroed on every path.
+   */
+  private async attestKeyExchange(): Promise<{
+    attestation: AttestationResult
+    routes?: PublishedRoutes
+    bundle?: AttestationBundle
+    sharedSecret: Uint8Array
+  }> {
+    const keyPair = await generateXWingKeyPair()
+    try {
+      let bundle: AttestationBundle | undefined
+      const { attestation, routes } = await this.attest(
+        async (nonce) => (bundle = await this.fetchAttestation(nonce, keyPair)),
+        (bundle, nonce, policy) =>
+          verifyAttestationWith(verifiersOf(this), bundle, nonce, policy, keyPair.ek),
+      )
+      const sharedSecret = await xwingDecapsulate(keyPair, attestation.keyExchange.xwingCt)
+      return {
+        attestation,
+        routes,
+        bundle,
+        sharedSecret,
+      }
+    } finally {
+      keyPair.secretKey.fill(0)
+    }
   }
 
   /**

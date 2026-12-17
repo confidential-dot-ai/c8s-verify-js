@@ -65,7 +65,7 @@
   },
   "dependencies": {
     "@noble/hashes": "^2.4.0",
-    "mlkem-wasm": "^0.0.7",
+    "@noble/post-quantum": "0.8.0",
     "yaml": "^2.9.1",
     "zod": "4.6.7"
   },
@@ -81,7 +81,7 @@
     "playwright": "^1.60.0",
     "prettier": "^3.8.4",
     "tsx": "^4.22.4",
-    "typescript": "~5.6.3",
+    "typescript": "~5.7.3",
     "typescript-eslint": "^8.61.1"
   }
 }

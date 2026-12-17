@@ -8,9 +8,6 @@
 // router retired it, and when the Worker reports a router digest change. When
 // the Worker reports a route digest change, it verifies the new digest and
 // publishes it in the record, so the session carries on without a handshake.
-// The handshake needs ML-KEM and the WASM verifier. mlkem-wasm compiles its
-// embedded WASM at runtime, which Workers forbid, so this script runs outside
-// them.
 
 import { createPublishedClient, verifyPublishedRoutes } from "@confidential.ai/c8s-verify";
 import { fetchIntelTdxCollateral } from "./collateral";

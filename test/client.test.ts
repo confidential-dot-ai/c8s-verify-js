@@ -20,7 +20,7 @@ import { cborDecode, cborEncode } from "../src/cbor.js"
 import { TunnelServer } from "../src/tunnel-server.js"
 import { injectVerifiers, type AttestationResult, type Verifiers } from "../src/verify.js"
 import { extendRegister } from "../src/rtmr3.js"
-import { base64UrlToBytes, bytesToHex, hexToBytes } from "../src/base64.js"
+import { base64UrlToBytes, bytesToBase64Url, bytesToHex, hexToBytes } from "../src/base64.js"
 import type { XWingKeyPair } from "../src/keyagreement.js"
 import { buildBundle, loadFixtures, quoting } from "./helpers.js"
 import { fixtureCollateral, OCT_2026, pinClock } from "./collateral.js"
@@ -66,6 +66,60 @@ test("fetchAttestation POSTs attest-pq with only nonce and xwing_ek — no negot
   assert.equal(url.pathname, "/.well-known/c8s/attest-pq")
   // The challenge travels in the body, not the query — no negotiation surface.
   assert.deepEqual([...url.searchParams.keys()], [])
+})
+
+test("fetchAttestation sends the encapsulation key of any key pair that carries one", async () => {
+  const sent: string[] = []
+  const client = new C8sClient({
+    baseUrl: "http://lb.test",
+    measurements: ["measurement"],
+    meshCaPem: "pinned CA",
+    fetch: (_input, init) => {
+      sent.push(JSON.parse(init?.body as string).xwing_ek)
+      return Promise.resolve(Response.json({}))
+    },
+  })
+  const nonce = generateNonce()
+  const ek = new Uint8Array(1216).fill(7)
+  await client.fetchAttestation(nonce, { ek })
+  await client.fetchAttestation(nonce, {
+    ek,
+    mlkemPriv: {} as CryptoKey,
+    x25519Priv: {} as CryptoKey,
+  })
+  assert.deepEqual(sent, [bytesToBase64Url(ek), bytesToBase64Url(ek)])
+  // @ts-expect-error The encapsulation key is required.
+  await assert.rejects(client.fetchAttestation(nonce, {}))
+})
+
+test("connect zeroes its secret key when the attestation fails", async () => {
+  const sentKeyPairs: XWingKeyPair[] = []
+  class RecordingClient extends C8sClient {
+    override fetchAttestation<K extends { readonly ek: Uint8Array }>(
+      nonce: Uint8Array,
+      keyPair: K,
+    ) {
+      sentKeyPairs.push(keyPair as unknown as XWingKeyPair)
+      return super.fetchAttestation(nonce, keyPair)
+    }
+  }
+  const client = new RecordingClient({
+    baseUrl: "http://lb.test",
+    measurements: ["measurement"],
+    meshCaPem: "pinned CA",
+    fetch: () =>
+      Promise.resolve(
+        new Response(null, {
+          status: 503,
+        }),
+      ),
+  })
+  await assert.rejects(
+    client.connect(),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "verification_failed",
+  )
+  assert.equal(sentKeyPairs.length, 1)
+  assert.deepEqual(sentKeyPairs[0].secretKey, new Uint8Array(32))
 })
 
 // ---------------------------------------------------------------------------
