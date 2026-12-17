@@ -109,15 +109,24 @@ The client-first attestation + key-exchange request, `application/json`:
 ```jsonc
 {
   "nonce": "<b64url 32-byte fresh random challenge>",
-  "xwing_ek": "<b64url 1216-byte X-Wing encapsulation key>"
+  "xwing_ek": "<b64url 1216-byte X-Wing encapsulation key>",
+  "follow_digests": true        // optional: ask for a following session
 }
 ```
 
-Both fields are REQUIRED and exactly sized: the nonce MUST be 32 bytes and
+`nonce` and `xwing_ek` are REQUIRED and exactly sized: the nonce MUST be 32 bytes and
 `xwing_ek` MUST be 1216 bytes; anything else is refused with
 `400 invalid_request` rather than truncated or padded. Both MUST be fresh per
 request; the client MUST NOT reuse a nonce or a keypair across sessions. The
 server bounds the request body (8 KiB).
+
+`follow_digests` selects the session kind. Only when it is `true` is the
+session **following**: its requests may name the digests they hold to, and a
+digest refusal leaves it live. Without it the session is **strict**, the
+default: it holds to the digests its handshake bound and ends with its first
+digest refusal. The router refuses any value other than `true` or `false`
+(`400 invalid_request`); the client sends the member only as `true`
+(`connect({ followDigests: true })`).
 
 The endpoint takes no other field or parameter — there is **no version, suite,
 or binding negotiation and no fallback**: a `GET` (the pre-client-first shape),
@@ -191,13 +200,21 @@ The [historical test captures](test/fixtures/c8s-verify-v1/) use the older
   },
   "measured_policies": ["sha256:<64 hex>"],           // optional, TDX: allowlist policies extended into RTMR[3], in order
   "session_idle_ttl": 300,                            // optional: seconds an unused session lives
-  "session_max_age": 18000                            // optional: seconds a session lives after the handshake
+  "session_max_age": 18000,                           // optional: seconds a session lives after the handshake
+  "follow_digests": true                              // a following session only
 }
 ```
 
 `session_idle_ttl` and `session_max_age` are outside the transcript. The
 client uses them for scheduling and as the erasure deadline only (see
 Session lifetime).
+
+`follow_digests` is outside the transcript too: the bundle carries `true`
+for a following session and no such member for a strict one. The client
+requires it to state the kind it asked for, and fails with `key_binding`
+when the member is missing after asking, is not `true`, or is present without
+asking. The request secret binds the kind (below): a host that flips the
+member in the request and in the bundle leaves no request authenticating.
 
 In `ta` mode the router presents its TA-issued mesh leaf as its public HTTPS
 certificate. In `acme` mode HTTPS uses a separate in-guest ACME key. In
@@ -658,8 +675,11 @@ incompatible X-Wing revision MUST NOT reuse this protocol's identifiers.
 
    | Output | `info` (exact ASCII) | Length |
    |---|---|---:|
-   | `request_secret` | `c8s-verify/v2/request` | 32 |
+   | `request_secret` | `c8s-verify/v2/request` (strict session) or `c8s-verify/v2/request-follow` (following session) | 32 |
    | `exporter` | `c8s-verify/v1/exporter` | 32 |
+
+   The client derives the label of the kind it asked for, never the one the
+   bundle states.
 
    Every request and response key derives from `request_secret` (see the
    tunnel below). A **holder** is any party with the session ID and the
@@ -801,7 +821,10 @@ fields (`Set-Cookie`) and field order survive the tunnel.
 (allowlist) digests the request may be routed under, in place of those the
 handshake bound; an empty router digest names the empty digest. They let a
 holder keep a session across a route manifest or allowlist change it has
-verified. `Session.fetch` validates them before sealing (`invalid_request`).
+verified. Only a following session uses them: the router routes a strict
+session's requests by the digests its handshake bound, whatever they name, so
+a strict `Session` or `Holder` refuses `expect` (`invalid_request`) before
+sealing. `Session.fetch` validates them before sealing (`invalid_request`).
 
 **Refusals.** Once a request authenticates, the router refuses it with a
 sealed response: one final frame 0 with `status` and `error`, and no
@@ -816,8 +839,8 @@ whose `error` is empty, is malformed. The codes:
 | 400 | `request_expired` | | the timestamp is behind the replay window; says nothing about an earlier copy |
 | 400 | `clock_skew` | `time`: the router's clock, Unix seconds | the timestamp is ahead of the router's clock |
 | 503 | `tunnel_busy` | | the replay window or the router's budget is full |
-| 503 | `route_digest_changed` | `route_digest`: 32 bytes | another route manifest is applied |
-| 503 | `router_digest_changed` | `ta_cert_pem`: the mesh leaf and CA | the router's leaf renewed under another allowlist digest |
+| 503 | `route_digest_changed` | `route_digest`: 32 bytes | another route manifest is applied; a following session stays, a strict one has ended |
+| 503 | `router_digest_changed` | `ta_cert_pem`: the mesh leaf and CA | the router's leaf renewed under another allowlist digest; a following session stays, a strict one has ended |
 
 A code's members are required: `time` is an unsigned integer, `route_digest`
 a 32-byte byte string and `ta_cert_pem` a non-empty text string. A refusal
@@ -880,21 +903,24 @@ lifetimes, as this JSON object
 ```json
 { "version": 1, "sessionId": "<b64url, 16 bytes>",
   "requestSecret": "<b64url, 32 bytes>", "establishedAt": 1800000000,
-  "maxAgeSeconds": 18000, "idleTtlSeconds": 300 }
+  "maxAgeSeconds": 18000, "idleTtlSeconds": 300, "followDigests": true }
 ```
 
 Both strings are unpadded canonical base64url; `establishedAt` is whole Unix
 seconds, and `maxAgeSeconds` and `idleTtlSeconds` are positive whole seconds.
 `maxAgeSeconds` is the maximum age the sharing client applied;
-`idleTtlSeconds` is present when the bundle stated it. Both are optional for
-a reader, which refuses any other field, length or version. The
+`idleTtlSeconds` is present when the bundle stated it. `followDigests` is
+`true` for a following session and absent for a strict one; a reader takes
+an object without it as strict and refuses a value that is not a boolean.
+All three are optional for a reader, which refuses any other field, length or
+version. The
 client keeps the raw request secret only when connected with
 `shareable: true`, and overwrites it when the session ends.
 
 `openHolder` returns a `Holder`. Its `fetch`, `prepare`, `expect`, `ended`
 and `close` behave as on a `Session`, without route admission; it has no
-exporter. `sessionId`, `maxAgeSeconds` and `idleTtlSeconds` expose the
-session ID and its lifetimes.
+exporter. `sessionId`, `maxAgeSeconds`, `idleTtlSeconds` and `followDigests`
+expose the session ID, its lifetimes and its kind.
 
 - **Who may hold what.** A holder runs no attestation: it relies on the
   verdict of the party that shared the session. Every holder can read and
@@ -904,8 +930,10 @@ session ID and its lifetimes.
   session. The maximum age is the smallest of the object's `maxAgeSeconds`,
   the holder's `maxAgeSeconds` option and 5 hours, the client's cap.
   `openHolder` refuses a session past it.
-- **Digest changes.** A holder names verified digests in `expect_route` and
-  `expect_router` as the client does. Verifying them needs the full client:
+- **Digest changes.** A holder of a following session names verified digests
+  in `expect_route` and `expect_router` as the client does, and never a
+  digest nobody verified. A holder of a strict session names none, and its
+  first sealed digest refusal ends it. Verifying them needs the full client:
   `routerDigest(taCertPem, meshCaPem)` of the main entry point checks a
   `router_digest_changed` leaf against the mesh CA the handshake trusted and
   returns its allowlist digest, which must still be one the policy accepts
@@ -939,11 +967,15 @@ once it holds 4 KiB, parses only that prefix, and fails with `channel_error`,
 `details.code`.
 
 A holder MUST stop using a session that answers 401 `channel_error`, sealed
-or not: it marks the session ended, erases its request secret, and fails
-later requests without sending them (`details.ended` names the code). Every
-other refusal leaves the session live, including the digest refusals: after
-`route_digest_changed` or `router_digest_changed`, verify the new digest and
-name it in `expect_route` or `expect_router`, or connect again.
+or not, and a strict session that answers a sealed `route_digest_changed` or
+`router_digest_changed`, which the router ended with that refusal: it marks
+the session ended, erases its request secret, and fails later requests
+without sending them (`details.ended` names the code), so a strict session's
+digest refusal is not repeatable on it: connect again. Every other refusal
+leaves the session live, including a following session's digest refusals:
+after `route_digest_changed` or `router_digest_changed`, verify the new
+digest and name it in `expect_route` or `expect_router`, or connect again.
+An unsealed digest refusal ends neither kind.
 
 What a holder may conclude about a request it sent:
 
@@ -960,7 +992,8 @@ What a holder may conclude about a request it sent:
   `details.ended` and `details.sent: true`. A request that fails before it is
   sent carries `details.ended` alone.
 - After a sealed digest refusal the router recorded the request and will not
-  route it, so sealing it again is safe.
+  route it, so sealing it again is safe: on the same following session, or on
+  a new session after a strict one ended.
 - A sealed `clock_skew` or `tunnel_busy` refusal records nothing: a copy of
   the same bytes held on the path can still be accepted later, until the
   session accepts a request stamped 120 seconds or more after it or ends. A
@@ -1039,7 +1072,8 @@ vector's request ID and timestamp, and the response body for the vector's
 response ID, and open every response frame to its plaintext. The further
 cases pin a head-only response, a body across a full frame, one sealed
 refusal per member shape, a request carrying `expect_route` and
-`expect_router`, and inputs that MUST fail: a flipped `final` byte, swapped
+`expect_router`, a following session's request secret and one request and
+response sealed under it, and inputs that MUST fail: a flipped `final` byte, swapped
 frames and a trailing byte (framing or authentication), and envelopes that
 repeat a key or mistype a member.
 `test/vectors.test.ts` runs these checks here; `TestTunnelGoldenVectors` runs

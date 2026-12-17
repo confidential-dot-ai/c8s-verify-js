@@ -263,10 +263,11 @@ router authenticated it:
   body is the router's JSON error envelope, `details.code`. Anyone on the
   path can forge it: it says nothing about whether the request ran.
 
-Only 401 `channel_error`, sealed or not, ends the session: the `Session`
+Only 401 `channel_error`, sealed or not, and a strict session's sealed
+digest refusal (below) end the session: the `Session`
 erases its request secret, `session.ended` names the code, and later requests
 fail without being sent, so the embedding app re-runs `client.connect()`.
-`session.ended` is `channel_error` then, `closed` after `session.close()`,
+`session.ended` is the code then, `closed` after `session.close()`,
 `expired` past the maximum age, and undefined while the session is live.
 A request whose response arrives after the session ended fails with
 `details.sent: true`: the router may have run it.
@@ -301,10 +302,24 @@ such a request again only when it may run twice, and otherwise send the
 same prepared request again after backing off. Pass `repeatable: true` to
 `session.fetch` to have it seal the request again once after `clock_skew`.
 
-After `route_digest_changed` or `router_digest_changed` the session stays
-live. Verify the new digest, then name it for later requests with
+A session is strict or following, fixed at the handshake. A **strict**
+session, the default, holds to the route and router digests its handshake
+bound: after `route_digest_changed` or `router_digest_changed` it has ended,
+and you connect again, which applies your full policy to the new digests. It
+refuses `expect` with `invalid_request`, because the router would ignore it.
+To continue across a digest change instead, ask for a **following** session:
+
+```ts
+const session = await client.connect({ followDigests: true });
+```
+
+After a digest refusal a following session stays live. Verify the new
+digest, then name it for later requests with
 `session.expect = { route: [digest] }` (or `router`), or per request with
 `fetch(path, { expect })`; sealing the refused request again is then safe.
+Never name a digest you have not verified. `session.followDigests` says which
+kind you hold. The bundle must state the kind you asked for, or `connect`
+fails with `key_binding`.
 `session.exporter` exposes the
 32-byte channel-binding exporter (also forwarded to the backend as the
 `X-C8s-Exporter` header), so an application can bind bearer tokens to this
@@ -491,8 +506,9 @@ const shared = session.share(); // plain JSON: store or send it as a secret
 ```
 
 `shared` holds a format version, the session ID, the request secret (both
-base64url), the handshake time in Unix seconds, `maxAgeSeconds` and, when the
-bundle states it, `idleTtlSeconds`. It never holds the exporter. A session connected without `shareable` keeps its request secret
+base64url), the handshake time in Unix seconds, `maxAgeSeconds`, when the
+bundle states it, `idleTtlSeconds`, and `followDigests: true` for a following
+session. It never holds the exporter. A session connected without `shareable` keeps its request secret
 only as a non-extractable WebCrypto key, and `share()` throws
 `invalid_request`; an ended session throws `channel_error`.
 
@@ -510,14 +526,16 @@ const res = await holder.fetch("/v1/chat", { method: "POST", body: prompt });
 `holder.fetch`, `holder.prepare` and `holder.expect` behave as on a
 `Session`, refusal details included, except that the holder checks no route
 manifest. `holder.maxAgeSeconds` and `holder.idleTtlSeconds` expose the
-lifetimes. Options: `prefix`, `fetch`, `maxAgeSeconds` and `now`. The maximum
+lifetimes, and `holder.followDigests` the session's kind: a strict holder
+refuses `expect` and ends with its first sealed digest refusal. Options: `prefix`, `fetch`, `maxAgeSeconds` and `now`. The maximum
 age is the smallest of the shared object's `maxAgeSeconds`, the option and 5
 hours (the router's default and the client's cap). `openHolder` validates the object strictly and refuses,
 with `channel_error`, a session past its deadline: the maximum age after the
 handshake, and never later than the maximum age after the holder opened it.
 
 A holder cannot verify a new digest: the holder entry point carries no
-verifier. On `router_digest_changed`, the full client verifies the refusal's
+verifier. Name a digest on a following session only once somebody verified
+it. On `router_digest_changed`, the full client verifies the refusal's
 leaf with `routerDigest`, which checks it against the mesh CA you trust and
 returns the allowlist digest it is stamped with (empty when unstamped). It
 does not check that digest against your policy: name it only when it is the
@@ -546,7 +564,8 @@ Know what you hand out:
 - **Secrecy.** Every holder can read and forge all of the session's traffic,
   including other holders'. Keep the shared object as you would a key.
 - **Stopping.** Each holder stops using the session on its own on 401
-  `channel_error`, sealed or not, on `holder.close()`, and from its deadline: it erases its request secret
+  `channel_error`, sealed or not, on a strict session's sealed digest
+  refusal, on `holder.close()`, and from its deadline: it erases its request secret
   and fails later requests without sending them. Closing one holder leaves
   the others live; when the router ends the session, each holder learns it
   from its own next request.

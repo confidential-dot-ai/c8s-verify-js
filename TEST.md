@@ -26,8 +26,10 @@ warning and `identityBound: false` even when the encrypted echo succeeds.
 The mock runs the router's end of the tunnel with its replay window, clock
 rule and sealed refusals, and `POST /v1/stream` through the tunnel returns
 three server-sent events, one frame each, 100 ms apart. Its bundle sets
-`session_max_age` to 5 minutes, and a request whose `expect.route` omits the
-demo's route digest gets a sealed `route_digest_changed`.
+`session_max_age` to 5 minutes. It derives the session kind the handshake
+asks for and states it in the bundle; on a following session, a request whose
+`expect.route` omits the demo's route digest gets a sealed
+`route_digest_changed`.
 The recorded hardware report provides no evidence for this session's keys.
 Unit tests use `mesh-ca.key` to mint leaves with specific workload and sandbox
 extensions.
@@ -105,8 +107,10 @@ response against the test backend's expected status and body.
 | `channel_error` with `details.code` `request_expired` | The request's timestamp trails the newest the session accepted by 120 seconds or more; check the clocks of every holder of the session. |
 | `channel_error` with `details.code` `clock_skew` | The request's timestamp leads the router's clock by more than 60 seconds; the session now uses the router's clock, so requests sealed afterwards go through. A prepared request keeps its timestamp until the router's clock catches up. |
 | `channel_error` with `details.code` `tunnel_busy` | The session's replay window or the router's budget is full; back off and retry. |
-| `channel_error` with `details.code` `route_digest_changed` or `router_digest_changed` | The router applied another route manifest or renewed its leaf under another allowlist; verify the digest and set `session.expect`, or call `connect()` again. |
-| `channel_error` with `details.ended` | The session ended (`closed`, `expired`, or `channel_error` from a 401); call `connect()` again. With `details.sent` true, the router may have run the request: repeat it only if it may run twice. |
+| `channel_error` with `details.code` `route_digest_changed` or `router_digest_changed` | The router applied another route manifest or renewed its leaf under another allowlist. A strict session has ended: call `connect()` again. On a following session, verify the digest and set `session.expect`, or call `connect()` again. |
+| `invalid_request` naming a strict session | The request or `session.expect` names digests on a strict session; connect with `{ followDigests: true }` to name them. |
+| `key_binding` naming `follow_digests` | The bundle states another session kind than the handshake asked for: the router predates following sessions, or something on the path changed the request or the bundle. |
+| `channel_error` with `details.ended` | The session ended (`closed`, `expired`, `channel_error` from a 401, or a strict session's digest refusal code); call `connect()` again. With `details.sent` true, the router may have run the request: repeat it only if it may run twice. |
 | `route_unmatched` | The attested manifest routes no backend for the request's `Host` and path; connect again to attest the current manifest. |
 | `route_manifest_denied` | With `details.reason` `below_floor`: a router replica still serves a revision below `routeFloor` (the client already retried once), or the manifest was rolled back. With `revision_conflict`: the accepted revision now has another digest. A message naming the alg means the token was signed with an algorithm that does not match your key's curve, which c8s accepts; re-sign it with the matching one. Otherwise the token does not verify under your `routeOperatorKeys` on the matching curve, its claims do not cover this manifest, or the manifest fails the `c8s.routes/v1` schema. |
 | `collateral_required` | The verifier needs collateral you did not pass; `details.missing` lists the vendor URLs. Pass `snpCrl` for a `vcek` CRL URL, `snpVlekCrl` for a `vlek` one, or `tdxCollateral` for that FMSPC on `tdx` and `az-tdx`. |
