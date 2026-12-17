@@ -889,6 +889,11 @@ a reader, which refuses any other field, length or version. The
 client keeps the raw request secret only when connected with
 `shareable: true`, and overwrites it when the session ends.
 
+`openHolder` returns a `Holder`. Its `fetch`, `prepare`, `expect`, `ended`
+and `close` behave as on a `Session`, without route admission; it has no
+exporter. `sessionId`, `maxAgeSeconds` and `idleTtlSeconds` expose the
+session ID and its lifetimes.
+
 - **Who may hold what.** A holder runs no attestation: it relies on the
   verdict of the party that shared the session. Every holder can read and
   forge all of the session's traffic, including other holders'.
