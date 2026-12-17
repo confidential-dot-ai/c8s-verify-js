@@ -1,13 +1,15 @@
 // X-Wing (draft-connolly-cfrg-xwing-kem-10): the hybrid post-quantum KEM the
 // over-encryption channel keys on, from @noble/post-quantum. The runtime's
-// WebCrypto "MLKEM768-X25519" serves it when Noble's support probe passes;
-// Noble's JavaScript X-Wing serves it otherwise. Both take the same 32-byte
+// WebCrypto "MLKEM768-X25519" serves it when Noble's support probe passes and
+// it agrees with Noble's JavaScript X-Wing on a fixed seed; Noble's JavaScript
+// X-Wing serves it otherwise. Both take the same 32-byte
 // secret key (the draft's seed) and produce the same wire bytes (draft §5):
 //   encapsulation key = ML-KEM-768 ek (1184) || X25519 pk (32)   = 1216 bytes
 //   ciphertext        = ML-KEM-768 ct (1088) || X25519 eph pk (32) = 1120 bytes
 
 import { ml_kem768_x25519 as javaScriptXWing } from "@noble/post-quantum/hybrid.js"
 import { ml_kem768_x25519 as webCryptoXWing } from "@noble/post-quantum/webcrypto.js"
+import { constantTimeEqual } from "./base64.js"
 import { C8sVerifyError } from "./errors.js"
 
 export const XWING_EK_BYTES = 1216
@@ -23,16 +25,48 @@ export interface XWingKeyPair {
   secretKey: Uint8Array
 }
 
-type XWing = typeof javaScriptXWing | typeof webCryptoXWing
+type NativeXWing = typeof webCryptoXWing
+type XWing = typeof javaScriptXWing | NativeXWing
 
 let selected: Promise<XWing> | undefined
 
 // INVARIANT: chosen once per realm; a failed operation never retries on the other.
 function xwing(): Promise<XWing> {
-  selected ??= webCryptoXWing
-    .isSupported()
-    .then((native) => (native ? webCryptoXWing : javaScriptXWing))
+  selected ??= selectXWing(webCryptoXWing)
   return selected
+}
+
+/** `native` when the runtime supports it and it agrees with the JavaScript X-Wing, else the latter. */
+export async function selectXWing(native: NativeXWing): Promise<XWing> {
+  // A native backend that disagrees or throws counts as unsupported: falling back costs only speed.
+  if ((await native.isSupported()) && (await agreesWithJavaScript(native))) {
+    return native
+  }
+  return javaScriptXWing
+}
+
+/** The byte the self-check's seed repeats: the check compares two backends, so any fixed seed serves. */
+const SELF_CHECK_SEED_BYTE = 0x5a
+
+/**
+ * Whether `native` derives the JavaScript X-Wing's encapsulation key from a
+ * fixed seed, and decapsulates the JavaScript X-Wing's ciphertext to the same
+ * shared secret.
+ */
+async function agreesWithJavaScript(native: NativeXWing): Promise<boolean> {
+  const seed = new Uint8Array(XWING_SEED_BYTES).fill(SELF_CHECK_SEED_BYTE)
+  try {
+    const expected = javaScriptXWing.keygen(seed)
+    const actual = await native.keygen(seed)
+    const { cipherText, sharedSecret } = javaScriptXWing.encapsulate(expected.publicKey)
+    const decapsulated = await native.decapsulate(cipherText, actual.secretKey)
+    return (
+      constantTimeEqual(actual.publicKey, expected.publicKey) &&
+      constantTimeEqual(decapsulated, sharedSecret)
+    )
+  } catch {
+    return false
+  }
 }
 
 function wrongLength(what: string, expected: number, got: number): C8sVerifyError {

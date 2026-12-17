@@ -30,7 +30,6 @@ import {
 } from "./verify.js"
 import { deriveSession, generateXWingKeyPair, xwingDecapsulate } from "./keyagreement.js"
 import {
-  SESSION_MAX_AGE_LIMIT_SECONDS,
   DEFAULT_PREFIX,
   SESSION_MAX_AGE_SECONDS,
   Tunnel,
@@ -690,11 +689,21 @@ export class C8sClient {
     })
   }
 
+  /** Attest and decapsulate, over a fresh X-Wing key pair for each attempt. */
+  private attestKeyExchange(): Promise<{
+    attestation: AttestationResult
+    routes?: PublishedRoutes
+    bundle?: AttestationBundle
+    sharedSecret: Uint8Array
+  }> {
+    return this.retriedBelowFloor(() => this.attestKeyExchangeOnce())
+  }
+
   /**
    * Attest over a fresh X-Wing key pair and decapsulate the attested
    * ciphertext. The single-use secret key is zeroed on every path.
    */
-  private async attestKeyExchange(): Promise<{
+  private async attestKeyExchangeOnce(): Promise<{
     attestation: AttestationResult
     routes?: PublishedRoutes
     bundle?: AttestationBundle
@@ -703,7 +712,7 @@ export class C8sClient {
     const keyPair = await generateXWingKeyPair()
     try {
       let bundle: AttestationBundle | undefined
-      const { attestation, routes } = await this.attest(
+      const { attestation, routes } = await this.attestOnce(
         async (nonce) => (bundle = await this.fetchAttestation(nonce, keyPair)),
         (bundle, nonce, policy) =>
           verifyAttestationWith(verifiersOf(this), bundle, nonce, policy, keyPair.ek),
@@ -733,13 +742,15 @@ export class C8sClient {
    *   must then name exactly that leaf.
    */
   async attestLB(observedServingLeafSha256?: Uint8Array): Promise<LBAttestationResult> {
-    const { attestation } = await this.attest(
-      (nonce) => this.fetchAttestLB(nonce),
-      (bundle, nonce, policy) =>
-        verifyAttestLBWith(verifiersOf(this), bundle, nonce, policy, {
-          observedServingLeafSha256,
-          live: true,
-        }),
+    const { attestation } = await this.retriedBelowFloor(() =>
+      this.attestOnce(
+        (nonce) => this.fetchAttestLB(nonce),
+        (bundle, nonce, policy) =>
+          verifyAttestLBWith(verifiersOf(this), bundle, nonce, policy, {
+            observedServingLeafSha256,
+            live: true,
+          }),
+      ),
     )
     return attestation
   }
@@ -762,24 +773,22 @@ export class C8sClient {
   }
 
   /**
-   * The policy and route steps both handshakes share, retried once when the
-   * handshake and publication agree on a revision below the floor (most
-   * likely a replica that has not caught up).
+   * Run a handshake attempt, and once more when the handshake and publication
+   * agree on a revision below the floor (most likely a replica that has not
+   * caught up).
    */
-  private async attest<R extends Pick<AttestationResult, "routeDigest" | "verdict" | "notProven">>(
-    fetchBundle: (nonce: Uint8Array) => Promise<AttestationBundle>,
-    verify: (bundle: AttestationBundle, nonce: Uint8Array, policy: VerifyPolicy) => Promise<R>,
-  ): Promise<{ attestation: R; routes?: PublishedRoutes }> {
+  private async retriedBelowFloor<T>(attempt: () => Promise<T>): Promise<T> {
     try {
-      return await this.attestOnce(fetchBundle, verify)
+      return await attempt()
     } catch (e) {
       if (!(e instanceof C8sVerifyError) || e.details.reason !== "below_floor") {
         throw e
       }
-      return this.attestOnce(fetchBundle, verify)
     }
+    return attempt()
   }
 
+  /** The policy and route steps both handshakes share. */
   private async attestOnce<
     R extends Pick<AttestationResult, "routeDigest" | "verdict" | "notProven">,
   >(
@@ -852,7 +861,7 @@ function lifetime(seconds: unknown): number | undefined {
  * request secret once closed, once the router retires the session (401
  * `channel_error`, sealed or not), and on its first use `maxAgeSeconds` or
  * more after the handshake; later requests fail with `channel_error` without
- * being sent.
+ * being sent. A shareable session also erases it at that deadline, unused.
  */
 export class Session {
   readonly baseUrl: string
@@ -869,8 +878,7 @@ export class Session {
   readonly exporter: Uint8Array
   /**
    * Seconds after the handshake at which the session's secret is erased: the
-   * bundle's `session_max_age`, at most 24 hours, else the router's default
-   * of 5 hours.
+   * bundle's `session_max_age` when shorter than 5 hours, else 5 hours.
    */
   readonly maxAgeSeconds: number
   /**
@@ -887,9 +895,10 @@ export class Session {
   constructor(o: SessionOptions) {
     const now = o.now ?? (() => Date.now() / 1000)
     const routes = o.routes
+    // INVARIANT: the bundle's unauthenticated maximum age may only shorten the default.
     this.maxAgeSeconds = Math.min(
       o.maxAgeSeconds ?? SESSION_MAX_AGE_SECONDS,
-      SESSION_MAX_AGE_LIMIT_SECONDS,
+      SESSION_MAX_AGE_SECONDS,
     )
     this.idleTtlSeconds = o.idleTtlSeconds
     this.establishedAt = o.establishedAt ?? now()
@@ -919,11 +928,30 @@ export class Session {
           }
         }),
     })
+    if (this.shareable) {
+      this.endAtDeadline(now)
+    }
     this.baseUrl = o.baseUrl
     this.prefix = o.prefix
     this.sessionId = this.tunnel.sessionId
     this.attestation = o.attestation
     this.exporter = o.exporter
+  }
+
+  /** End the session at its deadline, waiting again for the time left when the timer fires early. */
+  private endAtDeadline(now: () => number): void {
+    const secondsLeft = this.establishedAt + this.maxAgeSeconds - now()
+    const timer = setTimeout(
+      () => {
+        this.tunnel.endIfExpired()
+        if (this.ended === undefined) {
+          this.endAtDeadline(now)
+        }
+      },
+      Math.max(0, secondsLeft) * 1000,
+    )
+    // INVARIANT: a pending deadline does not keep a Node process alive.
+    timer.unref?.()
   }
 
   /**

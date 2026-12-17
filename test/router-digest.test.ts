@@ -77,6 +77,16 @@ test("routerDigest checks validity at the given time", async () => {
   )
 })
 
+test("routerDigest refuses an invalid time before checking the leaf", async () => {
+  const { taCertPem, meshCaPem } = await stamped()
+  await assert.rejects(
+    routerDigest(taCertPem, meshCaPem, {
+      at: new Date(NaN),
+    }),
+    isError("invalid_request"),
+  )
+})
+
 test("routerDigest refuses a damaged stamp and missing certificates", async () => {
   const damaged = await stamped(new Uint8Array([0x30, 0x00]))
   await assert.rejects(

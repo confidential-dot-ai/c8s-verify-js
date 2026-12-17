@@ -210,6 +210,20 @@ test("share() carries the bundle's lifetimes and the holder applies them", async
   assert.equal(holder.ended, "expired")
 })
 
+test("a bundle maximum age above 5 hours gives the session, its share and its holder a 5-hour deadline", async () => {
+  const s = await setup(true, {
+    maxAgeSeconds: 10 * 60 * 60,
+  })
+  assert.equal(s.session.maxAgeSeconds, MAX_AGE)
+  const shared = s.session.share()
+  assert.equal(shared.maxAgeSeconds, MAX_AGE)
+  const holder = await openHolder(shared, holderOptions(s))
+  assert.equal(holder.maxAgeSeconds, MAX_AGE)
+  s.clock.now = NOW + MAX_AGE
+  assert.equal(s.session.ended, "expired")
+  assert.equal(holder.ended, "expired")
+})
+
 test("a holder caps the shared maximum age at 24 hours and lets the option shorten it", async () => {
   const s = await setup()
   const shared = {
@@ -544,6 +558,29 @@ test("a shareable session overwrites its raw request secret when it ends", async
   }
   await assert.rejects(ended.session.fetch("/"), isError("channel_error"))
   assert.ok(erased(ended.raw), "ended by the router")
+})
+
+test("an untouched shareable session overwrites its raw request secret at the deadline", async (t) => {
+  t.mock.timers.enable({
+    apis: ["setTimeout"],
+  })
+  const s = await setup()
+  s.clock.now = NOW + MAX_AGE
+  t.mock.timers.tick(MAX_AGE * 1000)
+  assert.ok(erased(s.raw))
+})
+
+test("a shareable session whose deadline timer fires early waits for the time left", async (t) => {
+  t.mock.timers.enable({
+    apis: ["setTimeout"],
+  })
+  const s = await setup()
+  s.clock.now = NOW + MAX_AGE - 0.001
+  t.mock.timers.tick(MAX_AGE * 1000)
+  assert.equal(s.session.ended, undefined)
+  s.clock.now = NOW + MAX_AGE
+  t.mock.timers.tick(1000)
+  assert.ok(erased(s.raw))
 })
 
 test("openHolder overwrites the request secret it decoded", async (t) => {

@@ -478,7 +478,7 @@ export interface RequestInit {
    * Request headers: a plain record, or ordered [name, value] pairs when a
    * field repeats (Cookie). Duplicate pairs reach the backend intact. Without
    * a `Host` field, `Host` is the base URL's host; more than one is refused.
-   * Names and values must be strings.
+   * Names and values must be strings; a `Headers` instance is refused.
    */
   headers?: Record<string, string> | [string, string][]
   body?: string | Uint8Array
@@ -586,10 +586,15 @@ export class Tunnel {
 
   /** Why the session ended, or undefined while it is live. */
   get ended(): string | undefined {
+    this.endIfExpired()
+    return this.endedBy
+  }
+
+  /** End the session, erasing its request secret, once `expiresAt` has passed. */
+  endIfExpired(): void {
     if (this.endedBy === undefined && this.now() >= this.expiresAt) {
       this.end("expired")
     }
-    return this.endedBy
   }
 
   /** The digests later requests carry unless they name their own. */
@@ -626,6 +631,24 @@ export class Tunnel {
     return this.secret
   }
 
+  /** The request secret, for the response to a request the router may have run. */
+  private liveAfterSend(): CryptoKey {
+    const ended = this.ended
+    if (ended !== undefined || this.secret === undefined) {
+      fail(
+        "channel_error",
+        `the session ended (${ended}) after the request was sent: its outcome is unknown`,
+        {
+          details: {
+            ended,
+            sent: true,
+          },
+        },
+      )
+    }
+    return this.secret
+  }
+
   /** Seal and send one request; see `Session.fetch`. */
   async fetch(path: string, init: RequestInit = {}): Promise<TunnelResponse> {
     try {
@@ -651,7 +674,7 @@ export class Tunnel {
           ? utf8ToBytes(init.body)
           : init.body
     const headers = withHost(
-      Array.isArray(init.headers) ? init.headers : Object.entries(init.headers ?? {}),
+      Array.isArray(init.headers) ? init.headers : recordEntries(init.headers ?? {}),
       this.host,
     )
     const expect = init.expect === undefined ? this._expect : checkExpect(init.expect)
@@ -710,7 +733,8 @@ export class Tunnel {
     const opened = await openResponse(ByteReader.of(res), {
       sessionId: this.sessionIdBytes,
       requestId,
-      responseKey: (responseId) => deriveResponseKey(this.live(), requestId, timestamp, responseId),
+      responseKey: (responseId) =>
+        deriveResponseKey(this.liveAfterSend(), requestId, timestamp, responseId),
       signal,
     })
     let head: ReturnType<typeof decodeResponseHead>
@@ -875,6 +899,14 @@ export function originHost(baseUrl: string): string {
     )
   }
   return url.host
+}
+
+/** A header record's fields; refuses anything else, such as a `Headers`, whose fields it would not see. */
+function recordEntries(headers: Record<string, string>): [string, string][] {
+  if (typeof headers !== "object" || Symbol.iterator in headers) {
+    fail("invalid_request", "request headers must be a plain record or [name, value] pairs")
+  }
+  return Object.entries(headers)
 }
 
 /** Return the request headers with exactly one Host field: the caller's, or `host` appended. */

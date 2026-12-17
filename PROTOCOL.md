@@ -852,10 +852,12 @@ A tunnel request on an unknown or expired session returns HTTP 401
 A holder erases its request secret when it is closed, when the session ended
 (below), and no later than the session's maximum age after it received the
 session; for the client that ran the handshake, that period starts at the
-handshake. The maximum age is the bundle's `session_max_age`, at most 24
-hours, else 5 hours (`Session.maxAgeSeconds`). The deadline is enforced on
-use: past it, a request fails without being sent. A response whose key is
-already derived may complete.
+handshake. The maximum age is the bundle's `session_max_age` when it is
+shorter than 5 hours, else 5 hours (`Session.maxAgeSeconds`): the
+unauthenticated value may only shorten the default. The deadline is enforced on
+use: past it, a request fails without being sent. A client connected with
+`shareable: true` also erases its raw request secret at the deadline. A
+response whose key is already derived may complete.
 
 **Shared sessions.** The client that ran the handshake may hand the session
 to other holders. Only that client holds the exporter, the X-Wing shared
@@ -938,6 +940,10 @@ What a holder may conclude about a request it sent:
 - `request_replayed` means an earlier copy was accepted and its response is
   lost. Accepted is not run: a copy refused for a digest was accepted too.
 - `request_expired` says nothing about an earlier copy.
+- A response that arrives after the session ended is not opened, but the
+  router may have run the request: it fails with `channel_error`,
+  `details.ended` and `details.sent: true`. A request that fails before it is
+  sent carries `details.ended` alone.
 - After a sealed digest refusal the router recorded the request and will not
   route it, so sealing it again is safe.
 - A sealed `clock_skew` or `tunnel_busy` refusal records nothing: a copy of

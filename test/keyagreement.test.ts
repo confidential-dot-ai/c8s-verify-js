@@ -1,5 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
+import { ml_kem768_x25519 as javaScriptXWing } from "@noble/post-quantum/hybrid.js"
+import { ml_kem768_x25519 as webCryptoXWing } from "@noble/post-quantum/webcrypto.js"
 
 import {
   generateXWingKeyPair,
@@ -15,6 +17,7 @@ import { sealRequest } from "../src/tunnel.js"
 import { TunnelServer } from "../src/tunnel-server.js"
 import { utf8ToBytes } from "../src/base64.js"
 import { C8sVerifyError } from "../src/errors.js"
+import { selectXWing } from "../src/xwing.js"
 
 const transcript = (fill: number): Uint8Array => new Uint8Array(48).fill(fill)
 const sessionId = new Uint8Array(16).fill(0x0f)
@@ -152,4 +155,47 @@ test("rejects a shared secret of the wrong size", async () => {
 test("rejects a session id of the wrong size", async () => {
   const { requestSecret } = await deriveSession(new Uint8Array(32), transcript(0x33))
   assert.throws(() => new TunnelServer(new Uint8Array(8), requestSecret), channelError)
+})
+
+/** A native X-Wing the runtime supports, computing with the JavaScript one. */
+const agreeingNative: typeof webCryptoXWing = {
+  ...webCryptoXWing,
+  isSupported: () => Promise.resolve(true),
+  keygen: (seed) => {
+    const { secretKey, publicKey } = javaScriptXWing.keygen(seed)
+    return Promise.resolve({
+      secretKey: new Uint8Array(secretKey),
+      publicKey: new Uint8Array(publicKey),
+    })
+  },
+  decapsulate: (ct, secretKey) =>
+    Promise.resolve(new Uint8Array(javaScriptXWing.decapsulate(ct, secretKey))),
+}
+
+test("the native X-Wing serves only when supported and agreeing with the JavaScript one", async () => {
+  const unsupported: typeof webCryptoXWing = {
+    ...agreeingNative,
+    isSupported: () => Promise.resolve(false),
+  }
+  const wrongKey: typeof webCryptoXWing = {
+    ...agreeingNative,
+    keygen: async (seed) => {
+      const kp = await agreeingNative.keygen(seed)
+      kp.publicKey[0] ^= 0x01
+      return kp
+    },
+  }
+  const wrongSecret: typeof webCryptoXWing = {
+    ...agreeingNative,
+    decapsulate: () => Promise.resolve(new Uint8Array(XWING_SS_BYTES)),
+  }
+  const failing: typeof webCryptoXWing = {
+    ...agreeingNative,
+    decapsulate: () => Promise.reject(new Error("native failure")),
+  }
+  assert.equal(await selectXWing(agreeingNative), agreeingNative)
+  assert.equal(await selectXWing(unsupported), javaScriptXWing)
+  assert.equal(await selectXWing(wrongKey), javaScriptXWing)
+  assert.equal(await selectXWing(wrongSecret), javaScriptXWing)
+  assert.equal(await selectXWing(failing), javaScriptXWing)
 })
