@@ -266,6 +266,8 @@ router authenticated it:
 Only 401 `channel_error`, sealed or not, ends the session: the `Session`
 erases its request secret, `session.ended` names the code, and later requests
 fail without being sent, so the embedding app re-runs `client.connect()`.
+`session.ended` is `channel_error` then, `closed` after `session.close()`,
+`expired` past the maximum age, and undefined while the session is live.
 A request whose response arrives after the session ended fails with
 `details.sent: true`: the router may have run it.
 
@@ -284,6 +286,9 @@ try {
   res = await request.send(); // the same sealed bytes
 }
 ```
+
+`request.send({ signal })` aborts that send with its own signal; without
+one, it uses the signal passed to `prepare`.
 
 A `request_replayed` refusal of the repeat means an earlier copy was
 accepted, not that it ran, and its response is lost; `request_expired` says
