@@ -519,7 +519,7 @@ export function requireVerified(result: { verdict: Verdict; notProven?: string[]
   fail(
     "policy_history_unproven",
     `the node's policy history is not proven: ${result.notProven?.join("; ")} ` +
-      "(pass pinPolicies, or allowPartial to accept a partial verdict)",
+      "(pass allowPartial to accept a partial verdict; on TDX, pinPolicies can prove the history)",
     {
       details: {
         notProven: result.notProven,

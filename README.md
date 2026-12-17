@@ -401,7 +401,7 @@ verifier checks each piece against its bundled vendor roots.
   in DER, keyed by the AMD KDS URL each answers. Fetch the VCEK URL a
   `collateral_required` refusal names in `details.missing` and store the body
   under that exact URL. The URL is built from the report before the report
-  is verified, so bound how many such URLs you fetch. A certificate the
+  is verified, so limit how many such URLs you fetch. A certificate the
   verifier refuses (another chip or TCB, a bad signature) fails with
   `verification_failed`. The map is
   collateral, not a host allowlist: evidence that carries its own chain is
@@ -675,7 +675,8 @@ HOST_DATA is its `launch_file_digest`, or the SHA-256 of its `launch_file` or
 SEV-SNP does not measure the node's runtime policy history, so only the leaf's
 current allowlist stamp is checked against the chain's allowlist. The verdict
 is `partial`, with that in `notProven`: `connect` and `attestLB` fail with
-`policy_history_unproven` unless you pass `allowPartial: true`.
+`policy_history_unproven` unless you pass `allowPartial: true`. `pinPolicies`
+does not apply on SEV-SNP.
 
 ## Attesting a TLS connection (attest-lb)
 
