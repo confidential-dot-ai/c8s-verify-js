@@ -224,13 +224,13 @@ test("a bundle maximum age above 5 hours gives the session, its share and its ho
   assert.equal(holder.ended, "expired")
 })
 
-test("a holder caps the shared maximum age at 24 hours and lets the option shorten it", async () => {
+test("a holder caps the shared maximum age at 5 hours and lets the option shorten it", async () => {
   const s = await setup()
   const shared = {
     ...s.session.share(),
     maxAgeSeconds: 7 * 24 * 60 * 60,
   }
-  assert.equal((await openHolder(shared, holderOptions(s))).maxAgeSeconds, 24 * 60 * 60)
+  assert.equal((await openHolder(shared, holderOptions(s))).maxAgeSeconds, MAX_AGE)
   assert.equal(
     (
       await openHolder(
@@ -265,13 +265,29 @@ test("a holder accepts a shared object without lifetimes", async () => {
   const holder = await openHolder(shared, holderOptions(s))
   assert.equal(holder.maxAgeSeconds, MAX_AGE)
   assert.equal(holder.idleTtlSeconds, undefined)
-  const longer = await openHolder(
+  const capped = await openHolder(
     shared,
     holderOptions(s, {
       maxAgeSeconds: 2 * MAX_AGE,
     }),
   )
-  assert.equal(longer.maxAgeSeconds, 2 * MAX_AGE)
+  assert.equal(capped.maxAgeSeconds, MAX_AGE)
+})
+
+test("a holder ends the session 5 hours after the handshake whatever the object and the option state", async () => {
+  const s = await setup()
+  const holder = await openHolder(
+    {
+      ...s.session.share(),
+      maxAgeSeconds: 24 * 60 * 60,
+    },
+    holderOptions(s, {
+      maxAgeSeconds: 24 * 60 * 60,
+    }),
+  )
+  s.clock.now = NOW + MAX_AGE
+  await assert.rejects(holder.fetch("/late"), isError("channel_error"))
+  assert.equal(holder.ended, "expired")
 })
 
 test("a holder surfaces sealed refusals with their details and names expected digests", async () => {

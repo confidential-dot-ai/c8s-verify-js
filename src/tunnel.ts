@@ -26,8 +26,6 @@ export const REQUEST_SECRET_BYTES = 32
 export const DEFAULT_PREFIX = "/.well-known/c8s"
 /** The router's default session maximum age, in seconds. */
 export const SESSION_MAX_AGE_SECONDS = 5 * 60 * 60
-/** The longest maximum age a holder honours, in seconds, whatever the bundle says. */
-export const SESSION_MAX_AGE_LIMIT_SECONDS = 24 * 60 * 60
 /** Largest request body the router accepts: request ID, timestamp and ciphertext. */
 export const MAX_REQUEST_BYTES = 8 << 20
 

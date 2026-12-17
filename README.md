@@ -504,9 +504,8 @@ const res = await holder.fetch("/v1/chat", { method: "POST", body: prompt });
 `Session`, refusal details included, except that the holder checks no route
 manifest. `holder.maxAgeSeconds` and `holder.idleTtlSeconds` expose the
 lifetimes. Options: `prefix`, `fetch`, `maxAgeSeconds` and `now`. The maximum
-age is the shared object's `maxAgeSeconds`, else the option, else 5 hours (the
-router's default); the option can only shorten a stated one, and neither
-exceeds 24 hours. `openHolder` validates the object strictly and refuses,
+age is the smallest of the shared object's `maxAgeSeconds`, the option and 5
+hours (the router's default and the client's cap). `openHolder` validates the object strictly and refuses,
 with `channel_error`, a session past its deadline: the maximum age after the
 handshake, and never later than the maximum age after the holder opened it.
 

@@ -899,9 +899,9 @@ session ID and its lifetimes.
   forge all of the session's traffic, including other holders'.
 - **Erasure deadline.** A holder's deadline is the maximum age after
   `establishedAt`, and never later than the maximum age after it received the
-  session. The maximum age is the object's `maxAgeSeconds`, else the holder's
-  `maxAgeSeconds` option, else 5 hours, at most 24 hours; the option may only
-  shorten a stated one. `openHolder` refuses a session past it.
+  session. The maximum age is the smallest of the object's `maxAgeSeconds`,
+  the holder's `maxAgeSeconds` option and 5 hours, the client's cap.
+  `openHolder` refuses a session past it.
 - **Digest changes.** A holder names verified digests in `expect_route` and
   `expect_router` as the client does. Verifying them needs the full client:
   `routerDigest(taCertPem, meshCaPem)` of the main entry point checks a
