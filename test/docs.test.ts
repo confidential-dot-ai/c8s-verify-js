@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { readFile } from "node:fs/promises"
+import { readdir, readFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 import { dirname, join } from "node:path"
 
@@ -45,19 +45,41 @@ function calls(code: string): string[] {
   return found
 }
 
+async function docSources(): Promise<Record<string, string>> {
+  const names = await readdir(join(ROOT, "docs"))
+  const entries = names.filter((name) => name.endsWith(".md")).sort()
+  const out: Record<string, string> = {}
+  for (const name of entries) {
+    const rel = `docs/${name}`
+    out[rel] = await markdownCode(rel)
+  }
+  return out
+}
+
+function assertCollateral(file: string, found: string[]): void {
+  for (const call of found) {
+    const tdx = /platform: "(az-)?tdx"|taImages|^verify(?:Azure)?TdxEvidence/.test(call)
+    const key = tdx ? "tdxCollateral" : "snpCrl"
+    assert.match(call, new RegExp(`\\b${key}\\b`), `${file}: ${call}`)
+  }
+}
+
 test("every documented client and verifyEvidence call passes its platform's collateral", async () => {
-  const sources = {
+  const required = {
     "README.md": await markdownCode("README.md"),
     "TEST.md": await markdownCode("TEST.md"),
     "src/index.ts": await headerCode("src/index.ts"),
   }
-  for (const [file, code] of Object.entries(sources)) {
+  for (const [file, code] of Object.entries(required)) {
     const found = calls(code)
     assert.ok(found.length > 0, `${file}: no calls found`)
-    for (const call of found) {
-      const tdx = /platform: "(az-)?tdx"|taImages|^verify(?:Azure)?TdxEvidence/.test(call)
-      const key = tdx ? "tdxCollateral" : "snpCrl"
-      assert.match(call, new RegExp(`\\b${key}\\b`), `${file}: ${call}`)
-    }
+    assertCollateral(file, found)
   }
+  let docCalls = 0
+  for (const [file, code] of Object.entries(await docSources())) {
+    const found = calls(code)
+    docCalls += found.length
+    assertCollateral(file, found)
+  }
+  assert.ok(docCalls > 0, "docs/: no calls found")
 })
