@@ -2,7 +2,7 @@
 // refresh-session.ts wires them to Cloudflare KV, the network and the
 // handshake.
 
-import { SESSION_KEY, SIGNAL_KEY, rotateAt, type SessionRecord, type Signal } from "./session-record.js";
+import { RETIRED_KEY, SESSION_KEY, SIGNAL_KEY, rotateAt, type SessionRecord, type Signal } from "./session-record.js";
 
 /** The most bytes of a route publication read, as the main entry point's MAX_ROUTE_PUBLICATION_BYTES. */
 export const MAX_PUBLICATION_BYTES = 4 << 20;
@@ -26,15 +26,19 @@ export interface Refresher {
 /** What one run did. */
 export type Outcome = "handshake" | "updated" | "kept";
 
-/** One run: rotate, retire or update the stored session, then drop the signal. */
+/** One run: rotate, retire or update the stored session, then drop the signals. */
 export async function refresh(r: Refresher): Promise<Outcome> {
   const record = parseRecord(await r.get(SESSION_KEY));
+  const rawRetired = await r.get(RETIRED_KEY);
   const rawSignal = await r.get(SIGNAL_KEY);
-  const signal = parseSignal(rawSignal);
-  // A signal about an older session is stale.
-  const pending = signal?.sessionId === record?.session.sessionId ? signal : undefined;
+  const pending = aboutSession(record, parseSignal(rawSignal));
   let outcome: Outcome = "kept";
-  if (record === undefined || r.now() >= rotateAt(record.session) || pending?.code === "session_ended") {
+  const retired = aboutSession(record, parseSignal(rawRetired)) !== undefined;
+  if (retired) {
+    // INVARIANT: a retired session's secret leaves KV even when the handshake fails.
+    await r.delete(SESSION_KEY);
+  }
+  if (record === undefined || r.now() >= rotateAt(record.session) || retired) {
     await r.handshake();
     outcome = "handshake";
   } else if (pending !== undefined) {
@@ -48,19 +52,29 @@ export async function refresh(r: Refresher): Promise<Outcome> {
       outcome = "updated";
     }
   }
+  if (rawRetired !== undefined) {
+    await r.delete(RETIRED_KEY);
+  }
   if (rawSignal !== undefined) {
     await r.delete(SIGNAL_KEY);
   }
   return outcome;
 }
 
+/** `signal` when it is about the record's session; a signal about an older session is stale. */
+function aboutSession(record: SessionRecord | undefined, signal: Signal | undefined): Signal | undefined {
+  return signal?.sessionId === record?.session.sessionId ? signal : undefined;
+}
+
 /**
  * The record's digests with the route digest `signal` names, once it is that
  * of the manifest the router publishes under your operator's keys. Undefined
- * for anything else: a new router digest must head the operator-signed
- * allowlist chain, which only the handshake's policy checks.
+ * for anything else: a new router digest must name the allowlist of the Trust
+ * Authority's chain your operator signs, which only the handshake's policy
+ * checks.
  */
 async function verified(r: Refresher, record: SessionRecord, signal: Signal): Promise<SessionRecord["expect"]> {
+  // INVARIANT: this session's router sent the digest; it refuses older revisions, and a restart ends the session.
   if (signal.code !== "route_digest_changed" || signal.routeDigest === undefined) {
     return undefined;
   }

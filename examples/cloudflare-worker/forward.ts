@@ -40,6 +40,25 @@ function digestRefusal(e: unknown): DigestRefusal | undefined {
   };
 }
 
+/** Whether `e` says the session had ended before the request was sent, so the router did not run it. */
+function endedBeforeSending(e: unknown): boolean {
+  const details = (e as { details?: Record<string, unknown> } | null)?.details;
+  return details?.ended !== undefined && details.sent !== true;
+}
+
+const tunnelFailed = () => Response.json({ error: "tunnel_failed" }, { status: 502 });
+
+/** The answer to a request that failed without a response: 503 only when its session ended before it was sent. */
+function failedBeforeResponse(e: unknown): Response {
+  return endedBeforeSending(e) ? unavailable("session_ended") : tunnelFailed();
+}
+
+/** Whether the backend gets the client's header `name`: not Host, nor a claim about the client's address or proxies. */
+function passesToBackend(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower !== "host" && lower !== "forwarded" && lower !== "x-real-ip" && !lower.startsWith("x-forwarded-");
+}
+
 /** The request body, or undefined when it exceeds `max` bytes. */
 async function readUpload(request: Request, max: number): Promise<Uint8Array | undefined> {
   if (Number(request.headers.get("content-length") ?? 0) > max) {
@@ -72,8 +91,9 @@ async function readUpload(request: Request, max: number): Promise<Uint8Array | u
 /**
  * Seal `request` into the session and stream the decrypted response back.
  * Answers 413 for an upload too large to seal, 502 when the tunnel fails, and
- * 503 once the session ended or on a digest refusal, which it also hands to
- * `onRefusal`: the session stays live for requests under the new digests.
+ * 503 when the session ended before the request was sent or on a digest
+ * refusal, which it also hands to `onRefusal`: the session stays live for
+ * requests under the new digests.
  */
 export async function forward(
   request: Request,
@@ -88,18 +108,14 @@ export async function forward(
     }
   }
   const url = new URL(request.url);
-  const headers = [...request.headers].filter(([name]) => name.toLowerCase() !== "host");
-  const failed = () =>
-    h.ended === undefined
-      ? Response.json({ error: "tunnel_failed" }, { status: 502 })
-      : unavailable("session_ended");
+  const headers = [...request.headers].filter(([name]) => passesToBackend(name));
   let res;
   try {
     res = await h.fetch(url.pathname + url.search, { method: request.method, headers, body });
   } catch (e) {
     const refusal = digestRefusal(e);
     if (refusal === undefined) {
-      return failed();
+      return failedBeforeResponse(e);
     }
     onRefusal?.(refusal);
     return unavailable(refusal.code);
@@ -113,7 +129,7 @@ export async function forward(
     } catch {
       // A status or header the runtime cannot send, such as 101 or 600.
       await res.body.cancel().catch(() => undefined);
-      return failed();
+      return tunnelFailed();
     }
   }
   // No body to forward, but the response must still end with its final frame.
@@ -124,6 +140,6 @@ export async function forward(
     }
     return new Response(null, init);
   } catch {
-    return failed();
+    return tunnelFailed();
   }
 }

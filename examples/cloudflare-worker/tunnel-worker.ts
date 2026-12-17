@@ -4,7 +4,16 @@
 
 import { openHolder, type Holder } from "@confidential.ai/c8s-verify/holder";
 import { forward, unavailable } from "./forward";
-import { SESSION_KEY, SIGNAL_KEY, expectOf, toHex, type SessionRecord, type Signal } from "./session-record";
+import { parseRecord } from "./refresh";
+import {
+  RETIRED_KEY,
+  SESSION_KEY,
+  SIGNAL_KEY,
+  expectOf,
+  toHex,
+  type SessionRecord,
+  type Signal,
+} from "./session-record";
 
 export interface Env {
   // Holds the shared session: a secret that decrypts the session's traffic.
@@ -17,7 +26,7 @@ export interface Env {
 let current: { raw: string; holder: Promise<Holder> } | undefined;
 
 /** The holder of the session in KV, or the 503 to answer while there is none. */
-async function holder(env: Env): Promise<Holder | Response> {
+async function holder(env: Env, ctx: ExecutionContext): Promise<Holder | Response> {
   let raw: string | null;
   try {
     raw = await env.SESSIONS.get(SESSION_KEY);
@@ -43,15 +52,29 @@ async function holder(env: Env): Promise<Holder | Response> {
   try {
     return await current.holder;
   } catch {
+    ctx.waitUntil(signalInvalid(env, raw));
     return unavailable("session_invalid");
   }
 }
 
-/** Tell the refresher what the session needs, writing KV only when that changes. */
-async function signal(env: Env, s: Signal): Promise<void> {
+/** Tell the refresher that this Worker cannot open the stored session, when the record names one. */
+async function signalInvalid(env: Env, raw: string): Promise<void> {
+  const sessionId = parseRecord(raw)?.session.sessionId;
+  if (sessionId !== undefined) {
+    await signal(env, RETIRED_KEY, {
+      sessionId,
+      code: "session_invalid",
+    });
+  }
+}
+
+/** Tell the refresher what the session needs under `key`, writing KV only when that changes. */
+async function signal(env: Env, key: string, s: Signal): Promise<void> {
   const value = JSON.stringify(s);
-  if ((await env.SESSIONS.get(SIGNAL_KEY)) !== value) {
-    await env.SESSIONS.put(SIGNAL_KEY, value, { expirationTtl: 60 * 60 });
+  if ((await env.SESSIONS.get(key)) !== value) {
+    await env.SESSIONS.put(key, value, {
+      expirationTtl: 60 * 60,
+    });
   }
 }
 
@@ -59,7 +82,7 @@ export default {
   // Seal the request into the shared session, so the TLS leg to the router
   // carries only ciphertext. Without a live session, answer 503.
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const h = await holder(env);
+    const h = await holder(env, ctx);
     if (h instanceof Response) {
       return h;
     }
@@ -68,7 +91,7 @@ export default {
       h.ended === undefined
         ? await forward(request, h, (refusal) =>
             ctx.waitUntil(
-              signal(env, {
+              signal(env, SIGNAL_KEY, {
                 sessionId: h.sessionId,
                 code: refusal.code,
                 ...(refusal.routeDigest !== undefined && { routeDigest: toHex(refusal.routeDigest) }),
@@ -79,7 +102,12 @@ export default {
         : unavailable("session_ended");
     // The router retired the session: the refresher runs a new handshake.
     if (h.ended === "channel_error") {
-      ctx.waitUntil(signal(env, { sessionId: h.sessionId, code: "session_ended" }));
+      ctx.waitUntil(
+        signal(env, RETIRED_KEY, {
+          sessionId: h.sessionId,
+          code: "session_ended",
+        }),
+      );
     }
     return res;
   },

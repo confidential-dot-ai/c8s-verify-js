@@ -198,35 +198,50 @@ Each run of `refresh-session.ts` acts on what KV holds (the decisions are in
   `session_max_age`, 5 hours by default): it verifies the router with
   `createPublishedClient(...).connect({ shareable: true })` and stores a new
   record that expires with the session. Rotating early leaves the Worker a
-  live session while the next handshake runs.
+  live session while the next handshake runs. When a handshake fails, the
+  Worker's signals stay as they were and the next run tries again; the
+  Worker keeps a session not yet retired until it reaches its maximum age.
 - A route digest change the Worker reported: it verifies the new digest and
   adds it to the record, so the session carries on without a handshake. The
   digest must be that of the manifest the router publishes at
   `/.well-known/c8s/routes` (at most 4 MiB) under your operator's keys. A
   digest it cannot verify triggers a new handshake, which applies the full
-  policy.
+  policy. The digest comes from the session's own router, which refuses a
+  manifest older than the one it applies; a router restart ends the session
+  and forces a handshake.
 - A router digest change the Worker reported: a new handshake. The new stamp
-  must head the operator-signed allowlist chain, which only the full policy
-  checks; `routerDigest` alone proves only that the leaf comes from the mesh
-  CA.
-- A session the router retired: a new handshake.
+  must name the allowlist of the Trust Authority's chain, which your operator
+  signs (see "Verifying from what the router publishes" in the main README).
+  Only the full policy checks that; `routerDigest` alone proves only that the
+  leaf comes from the mesh CA.
+- A session the router retired, or one the Worker cannot open: it deletes
+  the record, then runs a new handshake. Until a handshake succeeds, the
+  Worker answers `session_missing`: while the refresher fails, the Worker
+  serves nothing.
 
-The Worker reports through KV key `c8s:signal`, writing it only when its
-content changes. It answers 503 with:
+The Worker reports a digest refusal through KV key `c8s:signal`, and a
+session that ended or that it cannot open through `c8s:retired`, writing each
+only when its content changes. It answers 503 with:
 
 - `session_missing` before the first refresh;
-- `session_invalid` when the record is not a live shared session;
+- `session_invalid` when the record is not a live shared session. It reports
+  this, so the refresher replaces the session;
 - `route_digest_changed` or `router_digest_changed` when the router refused
   the request under a digest not yet verified. The session stays live: once
   the refresher publishes the new digest, the Worker sends under it;
-- `session_ended` once the router retired the session (HTTP 401
-  `channel_error`) or the session passed its maximum age. The Worker fails
-  closed on that session until the refresher stores a new one.
+- `session_ended` for a request not sent because the session had ended: the
+  router retired it (HTTP 401 `channel_error`) or it passed its maximum age.
+  The Worker fails closed on that session until the refresher stores a new
+  one.
 
 An upload over 7.75 MiB returns `413 {"error":"upload_too_large"}` unsent: the
 router's 8 MiB limit also covers the headers and the envelope. Any other
 failure inside the tunnel, including a status or header the Workers runtime
-cannot send, returns `502 {"error":"tunnel_failed"}`.
+cannot send, returns `502 {"error":"tunnel_failed"}`. A 502 does not say
+whether the router ran the request: it covers a sealed `tunnel_busy`
+refusal, which records nothing, the 401 `channel_error` that retires the
+session, a request in flight when the session ended, and failures after the
+request was sent. Retry a 502 only when the request may run twice.
 
 ### Limits
 
@@ -240,12 +255,14 @@ cannot send, returns `502 {"error":"tunnel_failed"}`.
   anyone who can write it can point the Worker at a session they hold.
 - **Clocks.** Every holder stamps requests with its own clock, and the router
   refuses a request 120 seconds or more behind the newest it accepted on the
-  session. Holders' clocks must agree within 120 seconds.
+  session. Holders' clocks must agree within 120 seconds. The refresher's
+  clock must agree with Workers' too: a Worker cannot open a session
+  established more than 120 seconds ahead of its own clock.
 - **Idle sessions.** The router retires a session unused for its idle TTL
   (`session_idle_ttl`, 5 minutes by default), and only the router enforces
-  it. The first request after that gets `session_ended` and reports it, so an
-  idle Worker fails closed for about one refresh interval plus KV
-  propagation.
+  it. The first request after that gets 502 and reports it, and later ones
+  get `session_ended`, so an idle Worker fails closed for about one refresh
+  interval plus KV propagation.
 - **Digest changes.** Requests refused under a new digest fail with 503
   until the refresher publishes it: about one refresh interval plus KV
   propagation.
