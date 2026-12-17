@@ -219,7 +219,8 @@ function rethrow(e: unknown, code: "route_manifest_invalid" | "route_manifest_de
 }
 
 function parseEnvelope(body: Uint8Array): { manifest: Uint8Array; token: string } {
-  const obj = members(json(body), "envelope", ["manifest", "token"], [])
+  // Two strings, read before the token over them is checked.
+  const obj = members(json(body, 16), "envelope", ["manifest", "token"], [])
   const encoded = stringValue(obj.get("manifest"), "manifest")
   const token = stringValue(obj.get("token"), "token")
   const manifest = goBase64(encoded, STD_ALPHABET, true)
@@ -387,9 +388,9 @@ interface Manifest {
   hosts: Map<string, Route[]>
 }
 
-function json(bytes: Uint8Array): JsonValue {
+function json(bytes: Uint8Array, maxValues?: number): JsonValue {
   try {
-    return parseStrictJson(bytes)
+    return parseStrictJson(bytes, maxValues)
   } catch (e) {
     throw new Invalid((e as Error).message)
   }

@@ -1,0 +1,213 @@
+// A hostile or spoofed router answer costs bounded memory and CPU before any
+// signature over it is checked: bodies are read up to a cap, the genesis is
+// held to the pinned operator keys before it is decoded, and decoders are
+// linear in their input.
+
+import { test } from "node:test"
+import assert from "node:assert/strict"
+import { spawnSync } from "node:child_process"
+import { generateKeyPairSync, sign } from "node:crypto"
+import { readFile } from "node:fs/promises"
+import { fileURLToPath } from "node:url"
+import { dirname, join } from "node:path"
+
+import { C8sClient } from "../src/index.js"
+import { C8sVerifyError, type C8sErrorCode } from "../src/errors.js"
+import { decodePEM } from "../src/pem.js"
+import { generateNonce } from "../src/nonce.js"
+import { parseImages, publishedPolicy } from "../src/published.js"
+import { verifiersOf } from "../src/verify.js"
+import { parseCertificate } from "../src/x509.js"
+import { DEC_2026, pinClock } from "./collateral.js"
+
+pinClock(DEC_2026)
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const FIX = join(HERE, "fixtures", "published")
+const read = (name: string) => readFile(join(FIX, name), "utf8")
+const PREFIX = "https://router.test/.well-known/c8s"
+const CHUNK = 64 << 10
+
+const code = (want: C8sErrorCode, message: RegExp) => (e: unknown) =>
+  e instanceof C8sVerifyError && e.code === want && message.test(e.message)
+
+/** A 200 answer that never ends; `pulled` counts the bytes handed out. */
+function endless(pulled: { bytes: number }): Response {
+  const chunk = new Uint8Array(CHUNK).fill(0x61)
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled.bytes += chunk.length
+        controller.enqueue(chunk)
+      },
+    }),
+    {
+      status: 200,
+    },
+  )
+}
+
+/** The recorded router, with `answer` replacing what it serves at a path. */
+async function router(answer: (path: string) => Response | undefined): Promise<typeof fetch> {
+  const bodies: Record<string, string> = {
+    "/log?from=0": await read("log-from-0.json"),
+    "/log?from=4": await read("log-from-4.json"),
+    "/ca-evidence": await read("ca-evidence.json"),
+  }
+  return ((url: string) => {
+    const path = url.slice(PREFIX.length)
+    const body = bodies[path]
+    return Promise.resolve(
+      answer(path) ??
+        new Response(body ?? "", {
+          status: body === undefined ? 404 : 200,
+        }),
+    )
+  }) as unknown as typeof fetch
+}
+
+async function derive(f: typeof fetch) {
+  const { at } = JSON.parse(await read("attest-pq.json"))
+  return publishedPolicy(
+    verifiersOf({}),
+    f,
+    PREFIX,
+    parseImages(await read("ta-images.json"), "taImages"),
+    await read("operator-keys.pem"),
+    {},
+    {},
+    new Date(at),
+  )
+}
+
+test("a genesis no pinned operator key signs is refused before its keys are decoded", async () => {
+  const real = JSON.parse(await read("log-from-0.json"))
+  const genesis = JSON.parse(Buffer.from(real.entries[0].body, "base64").toString())
+  // A bundle that does not even parse: decoding it first would fail on it.
+  const block = "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n"
+  const body = Buffer.from(
+    JSON.stringify({
+      ...genesis,
+      payload: {
+        ...genesis.payload,
+        operator_keys: block.repeat(10_000),
+      },
+    }),
+  )
+  const { privateKey } = generateKeyPairSync("ec", {
+    namedCurve: "P-256",
+  })
+  const sig = sign(
+    "sha256",
+    Buffer.concat([Buffer.from("c8s-cds-chain-sign-v1\0"), body]),
+    privateKey,
+  )
+  const page = JSON.stringify({
+    entries: [
+      {
+        body: body.toString("base64"),
+        sig: sig.toString("base64"),
+      },
+    ],
+    head: real.head,
+  })
+  const f = await router((path) => (path === "/log?from=0" ? new Response(page) : undefined))
+  await assert.rejects(
+    derive(f),
+    code("published_denied", /genesis is signed by none of the operator keys you trust/),
+  )
+})
+
+test("an entry after the genesis is decoded only once its signature verifies", async () => {
+  const real = JSON.parse(await read("log-from-0.json"))
+  // Its own signature, over a body that is not even JSON.
+  real.entries[1].body = Buffer.from("[".repeat(100_000)).toString("base64")
+  const f = await router((path) =>
+    path === "/log?from=0" ? new Response(JSON.stringify(real)) : undefined,
+  )
+  await assert.rejects(derive(f), code("published_denied", /^entry 1: signature does not verify/))
+})
+
+test("dense JSON from a hostile router stays inside a 128 MB heap", () => {
+  // A parsed value costs far more than its bytes: without a value budget, a
+  // few MiB of {} exhausts this heap.
+  const child = spawnSync(
+    process.execPath,
+    ["--max-old-space-size=128", "--import", "tsx", join(HERE, "dense-json-child.ts")],
+    {
+      encoding: "utf8",
+      timeout: 120_000,
+    },
+  )
+  assert.equal(child.status, 0, child.stderr)
+  assert.deepEqual(child.stdout.trim().split("\n"), [
+    "page: published_denied a log page: JSON holds more than 1024 values",
+    "evidence: published_denied the Trust Authority's evidence: JSON holds more than 256 values",
+  ])
+})
+
+test("a log page past 16 MiB is refused without reading the rest", async () => {
+  const pulled = {
+    bytes: 0,
+  }
+  const f = await router((path) => (path === "/log?from=0" ? endless(pulled) : undefined))
+  await assert.rejects(derive(f), code("published_denied", /returned more than 16777216 bytes/))
+  assert.ok(pulled.bytes <= (16 << 20) + 2 * CHUNK, `read ${pulled.bytes} bytes`)
+})
+
+test("CA evidence past 1 MiB is refused without reading the rest", async () => {
+  const pulled = {
+    bytes: 0,
+  }
+  const f = await router((path) => (path === "/ca-evidence" ? endless(pulled) : undefined))
+  await assert.rejects(derive(f), code("published_denied", /returned more than 1048576 bytes/))
+  assert.ok(pulled.bytes <= (1 << 20) + 2 * CHUNK, `read ${pulled.bytes} bytes`)
+})
+
+test("an attest-lb or attest-pq answer past 1 MiB is refused without reading the rest", async () => {
+  for (const attest of [
+    (c: C8sClient) => c.fetchAttestLB(generateNonce()),
+    (c: C8sClient) =>
+      c.fetchAttestation(generateNonce(), {
+        ek: new Uint8Array(1216),
+      }),
+  ]) {
+    const pulled = {
+      bytes: 0,
+    }
+    const client = new C8sClient({
+      baseUrl: "http://lb.test",
+      measurements: ["measurement"],
+      meshCaPem: "pinned CA",
+      fetch: () => Promise.resolve(endless(pulled)),
+    })
+    await assert.rejects(
+      attest(client),
+      code("verification_failed", /returned more than 1048576 bytes/),
+    )
+    assert.ok(pulled.bytes <= (1 << 20) + 2 * CHUNK, `read ${pulled.bytes} bytes`)
+  }
+})
+
+test("PEM decoding is linear in BEGIN lines that never end", () => {
+  // The lazy regex this replaced rescanned the rest of the input from every
+  // BEGIN line: minutes for this input, which now takes milliseconds.
+  const input = "-----BEGIN PUBLIC KEY-----\n".repeat(50_000)
+  const started = performance.now()
+  assert.deepEqual(decodePEM(input, "PUBLIC KEY"), [])
+  assert.ok(performance.now() - started < 1000)
+  // A complete block before an unterminated BEGIN still decodes.
+  const both =
+    "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n-----BEGIN PUBLIC KEY-----\n"
+  assert.deepEqual(decodePEM(both, "PUBLIC KEY"), [new Uint8Array([0, 0, 0])])
+})
+
+test("a certificate over 64 KiB is refused before it is parsed", () => {
+  // A SEQUENCE of empty SEQUENCEs: a parse would make a node per two bytes.
+  const content = new Uint8Array(64 << 10).fill(0x30)
+  for (let i = 1; i < content.length; i += 2) {
+    content[i] = 0
+  }
+  const der = new Uint8Array([0x30, 0x83, 0x01, 0x00, 0x00, ...content])
+  assert.throws(() => parseCertificate(der), code("invalid_cert", /more than the 65536 accepted/))
+})

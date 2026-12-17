@@ -43,23 +43,21 @@ function encode(bytes: Uint8Array, alphabet: string, pad: boolean): string {
 }
 
 function decode(str: string, table: Int16Array): Uint8Array {
-  // Tolerate padding and either alphabet's chars regardless of which table.
-  let clean = ""
-  for (const ch of str) {
-    if (ch === "=" || ch === "\n" || ch === "\r" || ch === " ") {
-      continue
-    }
-    clean += ch
-  }
-  const out = new Uint8Array(Math.floor((clean.length * 6) / 8))
+  // One pass into one buffer: the input may be an untrusted response field,
+  // so nothing is built from it a character at a time.
+  const out = new Uint8Array(Math.floor((str.length * 6) / 8))
   let buf = 0
   let bits = 0
   let o = 0
-  for (let i = 0; i < clean.length; i++) {
-    const code = clean.charCodeAt(i)
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i)
+    // Tolerate padding, spaces and line breaks anywhere.
+    if (code === 0x3d || code === 0x0a || code === 0x0d || code === 0x20) {
+      continue
+    }
     const v = code < 128 ? table[code] : -1
     if (v < 0) {
-      throw new Error(`base64: invalid character ${JSON.stringify(clean[i])}`)
+      throw new Error(`base64: invalid character ${JSON.stringify(str[i])}`)
     }
     buf = (buf << 6) | v
     bits += 6

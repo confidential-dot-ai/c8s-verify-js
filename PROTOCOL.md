@@ -100,7 +100,10 @@ new CA on its next session. A specific-cluster client needs the new CA pin.
 
 ## Endpoints (LB, plain HTTPS)
 
-All under the `/.well-known/c8s/` namespace.
+All under the `/.well-known/c8s/` namespace. The client reads at most 1 MiB of
+an `attest-pq` or `attest-lb` answer, as c8s verify does, and fails with
+`verification_failed` past it. It refuses any certificate over 64 KiB before
+parsing it.
 
 ### `POST /.well-known/c8s/attest-pq`
 

@@ -76,13 +76,18 @@ async function recorded() {
 
 const taImages = async () => parseImages(await read("ta-images.json"), "taImages")
 
-async function derive(f: typeof fetch, at: Date, images?: ReturnType<typeof parseImages>) {
+async function derive(
+  f: typeof fetch,
+  at: Date,
+  images?: ReturnType<typeof parseImages>,
+  operatorKeys?: string,
+) {
   return publishedPolicy(
     verifiersOf({}),
     f,
     PREFIX,
     images ?? (await taImages()),
-    await read("operator-keys.pem"),
+    operatorKeys ?? (await read("operator-keys.pem")),
     RECORDED,
     {},
     at,
@@ -189,7 +194,7 @@ test("a self-signed genesis accepting an unbound Trust Authority image is refuse
       : page,
   )
   await assert.rejects(
-    derive(f, at),
+    derive(f, at, undefined, pem(operator)),
     deniedWith(/entry unbound leaves RTMR\[1\] or RTMR\[2\] unpinned, or binds no launch file/),
   )
 })

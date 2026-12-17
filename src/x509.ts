@@ -107,9 +107,22 @@ function nameCN(buf: Uint8Array, nameNode: DERNode): string | null {
 }
 
 /**
+ * The largest certificate parsed. A node of the parse costs a few hundred
+ * bytes, so an unbounded certificate of tiny elements exhausts the heap; an
+ * RA-TLS leaf carrying its evidence is under 8 KiB.
+ */
+export const MAX_CERTIFICATE_BYTES = 64 << 10
+
+/**
  * Parse a DER-encoded X.509 certificate.
  */
 export function parseCertificate(der: Uint8Array): Certificate {
+  if (der.length > MAX_CERTIFICATE_BYTES) {
+    throw new C8sVerifyError(
+      "invalid_cert",
+      `certificate is ${der.length} bytes, more than the ${MAX_CERTIFICATE_BYTES} accepted`,
+    )
+  }
   const cert = readTLV(der, 0)
   if (cert.tag !== TAG.SEQUENCE) {
     throw new C8sVerifyError("invalid_cert", "certificate is not a SEQUENCE")

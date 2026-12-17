@@ -8,13 +8,26 @@ import { C8sVerifyError } from "./errors.js"
  * @returns DER bodies, in order
  */
 export function decodePEM(pem: string, label = "CERTIFICATE"): Uint8Array[] {
-  const re = new RegExp(`-----BEGIN ${label}-----([\\s\\S]*?)-----END ${label}-----`, "g")
+  // A scan, not a lazy regex: with many BEGIN lines and no END the regex
+  // rescans the rest of the input from each one, quadratic in its length.
+  const begin = `-----BEGIN ${label}-----`
+  const end = `-----END ${label}-----`
   const out: Uint8Array[] = []
-  let m: RegExpExecArray | null
-  while ((m = re.exec(pem)) !== null) {
-    out.push(base64ToBytes(m[1]))
+  let from = 0
+  for (;;) {
+    const start = pem.indexOf(begin, from)
+    if (start < 0) {
+      return out
+    }
+    const body = start + begin.length
+    const stop = pem.indexOf(end, body)
+    // No END after this BEGIN is none after any later BEGIN either.
+    if (stop < 0) {
+      return out
+    }
+    out.push(base64ToBytes(pem.slice(body, stop)))
+    from = stop + end.length
   }
-  return out
 }
 
 /**
