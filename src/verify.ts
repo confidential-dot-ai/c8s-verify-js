@@ -2319,13 +2319,15 @@ function stampedDigest(leaf: Certificate): Uint8Array | undefined {
  * `taCertPem` is the mesh leaf followed by its CA, as a
  * `router_digest_changed` refusal or a bundle carries it; the leaf must chain
  * to a CA of `meshCaPem`, the anchor the handshake was verified against, and
- * be valid at `at` (default now). A damaged stamp fails `workload_invalid`.
+ * be valid at `at` (default now; an invalid `Date` fails `invalid_request`).
+ * A damaged stamp fails `workload_invalid`.
  */
 export async function routerDigest(
   taCertPem: string,
   meshCaPem: string,
   options: { at?: Date } = {},
 ): Promise<Uint8Array> {
+  validateAt(options.at)
   const [leaf] = decodePEM(taCertPem, "CERTIFICATE")
   if (leaf === undefined) {
     fail("invalid_cert", "ta_cert_pem carries no certificate")
