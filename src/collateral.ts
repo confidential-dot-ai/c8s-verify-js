@@ -1,6 +1,6 @@
 // Vendor collateral the caller supplies, handed to the WASM verifier as the
-// responses to the URLs it names. WASM does no network I/O, and neither AMD
-// KDS nor Intel PCS sends CORS headers, so the caller fetches them.
+// responses to the URLs it names. WASM does no network I/O, so the caller
+// fetches them.
 
 import { bytesToBase64, utf8ToBytes } from "./base64.js"
 import { fail } from "./errors.js"
@@ -45,6 +45,8 @@ export interface CallerCollateral {
   snpCrl?: Uint8Array
   /** AMD KDS VLEK CRL, DER. */
   snpVlekCrl?: Uint8Array
+  /** AMD KDS VCEK certificates, DER, keyed by the VCEK URL each answers. */
+  snpVceks?: Readonly<Record<string, Uint8Array>>
   tdxCollateral?: TdxCollateral
 }
 
@@ -107,6 +109,51 @@ export function validateCollateral(
   }
 }
 
+// The VCEK URL as attestation-rs builds it (collateral/amd.rs).
+const VCEK_URL =
+  /^https:\/\/kdsintf\.amd\.com\/vcek\/v1\/(?:(?:Milan|Genoa)\/[0-9a-f]{128}|Turin\/[0-9a-f]{16})\?blSPL=\d{2,3}&teeSPL=\d{2,3}&snpSPL=\d{2,3}&ucodeSPL=\d{2,3}(?:&fmcSPL=\d{2,3})?$/
+
+/** Validate `snpVceks` before any evidence is read; returns the entries read once. */
+export function readSnpVceks(
+  platform: string,
+  vceks: unknown,
+): Readonly<Record<string, Uint8Array>> | undefined {
+  if (vceks === undefined) {
+    return undefined
+  }
+  if (platform !== "snp") {
+    fail(
+      "invalid_request",
+      `snpVceks requires platform "snp" (got ${JSON.stringify(platform)}): only bare SNP evidence lets the verifier ask for its VCEK`,
+    )
+  }
+  if (!isPlainObject(vceks)) {
+    fail("invalid_request", "snpVceks must be a plain object keyed by AMD KDS VCEK URL")
+  }
+  const entries = Object.entries(vceks)
+  for (const [url, der] of entries) {
+    validateVcekEntry(url, der)
+  }
+  return Object.fromEntries(entries)
+}
+
+function isPlainObject(v: unknown): v is object {
+  if (v === null || typeof v !== "object") {
+    return false
+  }
+  const prototype: unknown = Object.getPrototypeOf(v)
+  return prototype === Object.prototype || prototype === null
+}
+
+function validateVcekEntry(url: string, der: unknown): void {
+  if (!VCEK_URL.test(url)) {
+    fail("invalid_request", `snpVceks key ${JSON.stringify(url)} is not an AMD KDS VCEK URL`)
+  }
+  if (!(der instanceof Uint8Array) || der.length === 0) {
+    fail("invalid_request", `snpVceks[${JSON.stringify(url)}] must be non-empty DER bytes`)
+  }
+}
+
 function base64(v: string | Uint8Array): string {
   return bytesToBase64(typeof v === "string" ? utf8ToBytes(v) : v)
 }
@@ -140,6 +187,9 @@ export function heldCollateral(needed: string[], c: CallerCollateral): HeldRespo
 }
 
 function responseFor(url: string, c: CallerCollateral): Omit<HeldResponse, "url"> | undefined {
+  if (VCEK_URL.test(url)) {
+    return vcekFor(url, c.snpVceks)
+  }
   const amd = /^https:\/\/kdsintf\.amd\.com\/(vcek|vlek)\/v1\/[A-Za-z]+\/crl$/.exec(url)
   if (amd) {
     const crl = amd[1] === "vcek" ? c.snpCrl : c.snpVlekCrl
@@ -177,4 +227,17 @@ function responseFor(url: string, c: CallerCollateral): Omit<HeldResponse, "url"
     }
   }
   return undefined
+}
+
+/** Only the entry stored under exactly `url` answers it. */
+function vcekFor(
+  url: string,
+  vceks: CallerCollateral["snpVceks"],
+): Omit<HeldResponse, "url"> | undefined {
+  if (vceks === undefined || !Object.hasOwn(vceks, url)) {
+    return undefined
+  }
+  return {
+    body: bytesToBase64(vceks[url]),
+  }
 }

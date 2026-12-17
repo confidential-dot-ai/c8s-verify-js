@@ -250,6 +250,8 @@ export interface C8sClientOptions {
   snpCrl?: Uint8Array
   /** DER AMD KDS VLEK CRL, for a VLEK-signed report. See `VerifyPolicy.snpVlekCrl`. */
   snpVlekCrl?: Uint8Array
+  /** VCEKs by AMD KDS URL, for evidence without a chain. See `VerifyPolicy.snpVceks`. */
+  snpVceks?: Readonly<Record<string, Uint8Array>>
   /**
    * Intel PCS collateral for the TDX quote, fetched by the caller. Required
    * on TDX platforms: every verdict checks PCK revocation and the TCB status
@@ -511,6 +513,7 @@ export class C8sClient {
       minTcb: readMinTcb(opts),
       snpCrl: opts.snpCrl,
       snpVlekCrl: opts.snpVlekCrl,
+      snpVceks: opts.snpVceks,
       tdxCollateral: opts.tdxCollateral,
       tdxTcbStatuses,
       routeDigests,

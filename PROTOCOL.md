@@ -35,8 +35,8 @@ entirely on the returned payload:
    and the issuing mesh CA.
 2. The client verifies the evidence **directly in the browser** with the
    `attestation-rs` verifier compiled to WASM (bundled AMD ARK/ASK and Intel
-   TDX roots, the VCEK inline, AMD/Intel revocation collateral supplied by the
-   caller — no network during verification).
+   TDX roots, the VCEK inline or from the caller, AMD/Intel revocation
+   collateral supplied by the caller — no network during verification).
 3. The client checks the measurement against its pinned allowlist, checks that the
    served mesh leaf chains to a **mesh CA** that is either pinned out of band
    (*specific-cluster*) or *derived from the identity transcript's commitment*
@@ -175,7 +175,7 @@ The [historical test captures](test/fixtures/c8s-verify-v1/) use the older
   "nonce": "<echoed b64url>",   // MUST equal the request nonce
   "evidence": {                 // attestation-rs SnpEvidence shape (std base64 fields)
     "attestation_report": "<base64 of the 1184-byte SNP report>",
-    "cert_chain": { "vcek": "<base64 DER VCEK>" }
+    "cert_chain": { "vcek": "<base64 DER VCEK>" } // or null or absent: the verifier then names the VCEK URL, which the client answers from snpVceks
   },
   "ta_cert_pem": "-----BEGIN CERTIFICATE-----\n...", // exact mesh leaf + issuing CA
   "front_door_mode": "ta",                           // public TLS credential mode, committed by the transcript
@@ -545,9 +545,9 @@ VLEK-signed report), and the VEK's own URL when the evidence carries no VEK;
 on TDX the Intel PCS v4 TCB
 Info for the quote's FMSPC, the TD QE Identity, the PCK CRL of the PCK
 certificate's issuing CA, and the Intel SGX Root CA CRL. The JS layer answers
-the VCEK CRL from `snpCrl`, the VLEK CRL from `snpVlekCrl` and the Intel
-pieces from `tdxCollateral` as `collateralJson` (a VEK URL has no answer: c8s
-evidence carries its VEK),
+the VCEK CRL from `snpCrl`, the VLEK CRL from `snpVlekCrl`, a VCEK URL from
+the `snpVceks` entry stored under exactly that URL, and the Intel pieces from
+`tdxCollateral` as `collateralJson`,
 `[{ "url", "body" (base64), "issuer_chain" (PEM, URL-decoded header) }]`, and
 fails with `collateral_required` before calling `verify` when one is missing.
 
