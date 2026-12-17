@@ -233,15 +233,17 @@ only when its content changes. It answers 503 with:
 - `session_unavailable` when the Worker could not read KV;
 - `session_missing` while KV holds no session: before the first refresh, and
   after the refresher deleted a retired one until a handshake succeeds;
-- `session_invalid` when the record is not a live shared session. It reports
-  this, so the refresher replaces the session;
+- `session_invalid` when the record is not a live shared session, including
+  one already past its maximum age when the Worker opens it. When the record
+  parses, the Worker reports it through `c8s:retired`. A record that does not
+  parse is not reported: the refresher replaces it because it cannot read it;
 - `route_digest_changed` or `router_digest_changed` when the router refused
   the request under a digest not yet verified. A following session stays
   live: once the refresher publishes the new digest, the Worker sends under
   it. A strict session has ended, and the Worker reports it as retired;
 - `session_ended` for a request not sent because the session had ended: the
   router retired it (HTTP 401 `channel_error`), a digest refusal ended a
-  strict session, or it passed its maximum age.
+  strict session, or it passed its maximum age after the Worker opened it.
   The Worker fails closed on that session until the refresher stores a new
   one.
 
