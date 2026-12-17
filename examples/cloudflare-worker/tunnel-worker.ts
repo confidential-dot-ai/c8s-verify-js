@@ -1,6 +1,6 @@
 // Sends every request through the shared attest-pq session that
 // refresh-session.ts stores in KV. It imports only the holder entry point: no
-// WASM, no ML-KEM, so it runs on Workers.
+// WASM, so it runs on Workers.
 
 import { openHolder, type Holder } from "@confidential.ai/c8s-verify/holder";
 import { forward, unavailable } from "./forward";

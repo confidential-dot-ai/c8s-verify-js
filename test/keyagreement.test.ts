@@ -105,6 +105,36 @@ test("rejects a ciphertext of the wrong size", async () => {
   )
 })
 
+test("decapsulation zeroes the secret key whether it succeeds or fails", async () => {
+  const kp = await generateXWingKeyPair()
+  const { ct } = await xwingEncapsulate(kp.ek)
+  await xwingDecapsulate(kp, ct)
+  assert.deepEqual(kp.secretKey, new Uint8Array(32))
+
+  const failing = await generateXWingKeyPair()
+  await assert.rejects(() => xwingDecapsulate(failing, new Uint8Array(10)))
+  assert.deepEqual(failing.secretKey, new Uint8Array(32))
+})
+
+test("rejects a low-order X25519 ciphertext", async () => {
+  const kp = await generateXWingKeyPair()
+  const { ct } = await xwingEncapsulate(kp.ek)
+  ct.fill(0, XWING_CT_BYTES - 32)
+  await assert.rejects(
+    () => xwingDecapsulate(kp, ct),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "key_binding",
+  )
+})
+
+test("rejects a low-order X25519 encapsulation key", async () => {
+  const { ek } = await generateXWingKeyPair()
+  ek.fill(0, XWING_EK_BYTES - 32)
+  await assert.rejects(
+    () => xwingEncapsulate(ek),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "key_binding",
+  )
+})
+
 test("rejects a non-SHA-384 transcript before key derivation", async () => {
   await assert.rejects(
     () => deriveSession(new Uint8Array(32), new Uint8Array(32)),

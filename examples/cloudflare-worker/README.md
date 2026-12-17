@@ -230,10 +230,9 @@ cannot send, returns `502 {"error":"tunnel_failed"}`.
 
 ### Limits
 
-- **Where the handshake runs.** `connect()` needs ML-KEM and the WASM
-  verifier. The ML-KEM package compiles its WASM at runtime, which Workers
-  forbid, so the handshake runs in Node. The Worker uses only the holder
-  entry point, which needs nothing but `fetch`, WebCrypto and streams.
+- **Where the handshake runs.** The handshake runs in Node. The Worker uses
+  only the holder entry point, which needs nothing but `fetch`, WebCrypto and
+  streams.
 - **The KV namespace holds a secret.** The shared session's request secret
   decrypts and forges all of the session's traffic until the session ends.
   Bind the namespace to this Worker only, scope the API token to it, and keep

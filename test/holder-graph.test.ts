@@ -98,10 +98,16 @@ test("the package exports the holder entry point and stays side-effect free", as
   })
 })
 
+/** The package a bare specifier names: `@scope/name` or `name`. */
+function packageOf(specifier: string): string {
+  const segments = specifier.startsWith("@") ? 2 : 1
+  return specifier.split("/").slice(0, segments).join("/")
+}
+
 test("the graph walk finds what the full client imports", async () => {
   const { modules, bare } = emittedGraph(await exported("."))
-  const packages = bare.map((name) => name.split("/")[0])
-  for (const dependency of ["mlkem-wasm", "yaml", "zod", "node:fs"]) {
+  const packages = bare.map(packageOf)
+  for (const dependency of ["@noble/post-quantum", "yaml", "zod", "node:fs"]) {
     assert.ok(packages.includes(dependency), `${dependency} not found in ${bare.join(", ")}`)
   }
   assert.ok(modules.includes("wasm-loader.js"))

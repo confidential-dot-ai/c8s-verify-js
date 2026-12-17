@@ -2,7 +2,7 @@
 // Kept out of `node --test` so the unit suite has no browser dependency.
 // Launches the mock LB, drives the real demo page in Chromium, and asserts the
 // verification steps reach their expected states — proving the library runs in a
-// browser (WebCrypto X25519 + ML-KEM-768 WASM + attestation-rs WASM).
+// browser (X-Wing from @noble/post-quantum + attestation-rs WASM).
 
 import { spawn, type ChildProcess } from "node:child_process"
 import { fileURLToPath } from "node:url"
