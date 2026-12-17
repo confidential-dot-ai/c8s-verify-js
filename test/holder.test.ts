@@ -546,6 +546,29 @@ test("a shareable session overwrites its raw request secret when it ends", async
   assert.ok(erased(ended.raw), "ended by the router")
 })
 
+test("an untouched shareable session overwrites its raw request secret at the deadline", async (t) => {
+  t.mock.timers.enable({
+    apis: ["setTimeout"],
+  })
+  const s = await setup()
+  s.clock.now = NOW + MAX_AGE
+  t.mock.timers.tick(MAX_AGE * 1000)
+  assert.ok(erased(s.raw))
+})
+
+test("a shareable session whose deadline timer fires early waits for the time left", async (t) => {
+  t.mock.timers.enable({
+    apis: ["setTimeout"],
+  })
+  const s = await setup()
+  s.clock.now = NOW + MAX_AGE - 0.001
+  t.mock.timers.tick(MAX_AGE * 1000)
+  assert.equal(s.session.ended, undefined)
+  s.clock.now = NOW + MAX_AGE
+  t.mock.timers.tick(1000)
+  assert.ok(erased(s.raw))
+})
+
 test("openHolder overwrites the request secret it decoded", async (t) => {
   const s = await setup()
   const shared = s.session.share()

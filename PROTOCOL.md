@@ -854,8 +854,9 @@ A holder erases its request secret when it is closed, when the session ended
 session; for the client that ran the handshake, that period starts at the
 handshake. The maximum age is the bundle's `session_max_age`, at most 24
 hours, else 5 hours (`Session.maxAgeSeconds`). The deadline is enforced on
-use: past it, a request fails without being sent. A response whose key is
-already derived may complete.
+use: past it, a request fails without being sent. A client connected with
+`shareable: true` also erases its raw request secret at the deadline. A
+response whose key is already derived may complete.
 
 **Shared sessions.** The client that ran the handshake may hand the session
 to other holders. Only that client holds the exporter, the X-Wing shared

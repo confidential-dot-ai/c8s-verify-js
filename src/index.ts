@@ -852,7 +852,7 @@ function lifetime(seconds: unknown): number | undefined {
  * request secret once closed, once the router retires the session (401
  * `channel_error`, sealed or not), and on its first use `maxAgeSeconds` or
  * more after the handshake; later requests fail with `channel_error` without
- * being sent.
+ * being sent. A shareable session also erases it at that deadline, unused.
  */
 export class Session {
   readonly baseUrl: string
@@ -919,11 +919,30 @@ export class Session {
           }
         }),
     })
+    if (this.shareable) {
+      this.endAtDeadline(now)
+    }
     this.baseUrl = o.baseUrl
     this.prefix = o.prefix
     this.sessionId = this.tunnel.sessionId
     this.attestation = o.attestation
     this.exporter = o.exporter
+  }
+
+  /** End the session at its deadline, waiting again for the time left when the timer fires early. */
+  private endAtDeadline(now: () => number): void {
+    const secondsLeft = this.establishedAt + this.maxAgeSeconds - now()
+    const timer = setTimeout(
+      () => {
+        this.tunnel.endIfExpired()
+        if (this.ended === undefined) {
+          this.endAtDeadline(now)
+        }
+      },
+      Math.max(0, secondsLeft) * 1000,
+    )
+    // INVARIANT: a pending deadline does not keep a Node process alive.
+    timer.unref?.()
   }
 
   /**

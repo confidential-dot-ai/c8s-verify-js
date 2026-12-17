@@ -586,10 +586,15 @@ export class Tunnel {
 
   /** Why the session ended, or undefined while it is live. */
   get ended(): string | undefined {
+    this.endIfExpired()
+    return this.endedBy
+  }
+
+  /** End the session, erasing its request secret, once `expiresAt` has passed. */
+  endIfExpired(): void {
     if (this.endedBy === undefined && this.now() >= this.expiresAt) {
       this.end("expired")
     }
-    return this.endedBy
   }
 
   /** The digests later requests carry unless they name their own. */
