@@ -208,9 +208,10 @@ Each run of `refresh-session.ts` acts on what KV holds (the decisions are in
   digest it cannot verify triggers a new handshake, which applies the full
   policy.
 - A router digest change the Worker reported: a new handshake. The new stamp
-  must head the operator-signed allowlist chain, which only the full policy
-  checks; `routerDigest` alone proves only that the leaf comes from the mesh
-  CA.
+  must name the allowlist of the Trust Authority's chain, which your operator
+  signs (see "Verifying from what the router publishes" in the main README).
+  Only the full policy checks that; `routerDigest` alone proves only that the
+  leaf comes from the mesh CA.
 - A session the router retired, or one the Worker cannot open: it deletes
   the record, then runs a new handshake. Until a handshake succeeds, the
   Worker answers `session_missing`: while the refresher fails, the Worker

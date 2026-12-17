@@ -69,8 +69,9 @@ function aboutSession(record: SessionRecord | undefined, signal: Signal | undefi
 /**
  * The record's digests with the route digest `signal` names, once it is that
  * of the manifest the router publishes under your operator's keys. Undefined
- * for anything else: a new router digest must head the operator-signed
- * allowlist chain, which only the handshake's policy checks.
+ * for anything else: a new router digest must name the allowlist of the Trust
+ * Authority's chain your operator signs, which only the handshake's policy
+ * checks.
  */
 async function verified(r: Refresher, record: SessionRecord, signal: Signal): Promise<SessionRecord["expect"]> {
   if (signal.code !== "route_digest_changed" || signal.routeDigest === undefined) {
