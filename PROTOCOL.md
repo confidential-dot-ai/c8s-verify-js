@@ -689,7 +689,8 @@ HKDF is HKDF-SHA256.
 
 **Per-request keys.** Each request gets a fresh 16-byte random request ID and
 the holder's clock at sealing, in whole Unix seconds (`timestamp`, uint64),
-corrected by the offset a `clock_skew` refusal taught it (see Clock below).
+corrected by the offset a `clock_skew` refusal taught it (see Replay and
+clock below).
 The router picks a fresh 16-byte random response ID for each response.
 
 | Key (AES-256-GCM) | HKDF `ikm` | `salt` | `info` (exact ASCII) |
