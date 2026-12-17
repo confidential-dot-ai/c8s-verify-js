@@ -213,8 +213,9 @@ Each run of `refresh-session.ts` acts on what KV holds (the decisions are in
   handshake. Until a handshake succeeds, the Worker answers
   `session_missing`: while the refresher fails, the Worker serves nothing.
 
-The Worker reports through KV key `c8s:signal`, writing it only when its
-content changes. It answers 503 with:
+The Worker reports a digest refusal through KV key `c8s:signal` and an ended
+session through `c8s:retired`, writing each only when its content changes. It
+answers 503 with:
 
 - `session_missing` before the first refresh;
 - `session_invalid` when the record is not a live shared session;

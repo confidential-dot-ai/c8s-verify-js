@@ -3,8 +3,10 @@
 
 /** Holds a {@link SessionRecord}: a secret that decrypts the session's traffic. */
 export const SESSION_KEY = "c8s:session";
-/** Holds a {@link Signal}, the Worker's note to the refresher. */
+/** Holds a digest {@link Signal}, the Worker's note to the refresher. */
 export const SIGNAL_KEY = "c8s:signal";
+/** Holds a {@link Signal} that the session ended; a digest signal does not overwrite it. */
+export const RETIRED_KEY = "c8s:retired";
 
 /** The refresher runs a new handshake once this share of the maximum age has passed. */
 export const ROTATE_AT = 0.8;
@@ -27,7 +29,7 @@ export interface SessionRecord {
 /** What the Worker learned about the session in KV, for the refresher to act on. */
 export interface Signal {
   sessionId: string;
-  /** `session_ended`, `route_digest_changed` or `router_digest_changed`. */
+  /** `session_ended` under {@link RETIRED_KEY}; `route_digest_changed` or `router_digest_changed` under {@link SIGNAL_KEY}. */
   code: string;
   /** The applied route digest, hex, with `route_digest_changed`. */
   routeDigest?: string;

@@ -6,6 +6,7 @@ import assert from "node:assert/strict"
 
 import { MAX_PUBLICATION_BYTES, refresh } from "../examples/cloudflare-worker/refresh.js"
 import {
+  RETIRED_KEY,
   SESSION_KEY,
   SIGNAL_KEY,
   type SessionRecord,
@@ -187,7 +188,7 @@ test("refresh drops a stale or unreadable signal and keeps a live session", asyn
 test("refresh runs a handshake once the session is retired or due for rotation", async () => {
   const retired = refresher({
     [SESSION_KEY]: record(),
-    [SIGNAL_KEY]: {
+    [RETIRED_KEY]: {
       sessionId: "s1",
       code: "session_ended",
     },
@@ -203,7 +204,7 @@ test("refresh runs a handshake once the session is retired or due for rotation",
 test("refresh erases a retired session even when the new handshake fails", async () => {
   const { r, kv } = refresher({
     [SESSION_KEY]: record(),
-    [SIGNAL_KEY]: {
+    [RETIRED_KEY]: {
       sessionId: "s1",
       code: "session_ended",
     },
@@ -211,4 +212,22 @@ test("refresh erases a retired session even when the new handshake fails", async
   r.handshake = () => Promise.reject(new Error("router down"))
   await assert.rejects(refresh(r), /router down/)
   assert.equal(kv.has(SESSION_KEY), false)
+})
+
+test("a retired session gets a handshake even with a route digest signal pending", async () => {
+  const { r, kv, calls } = refresher(
+    {
+      [SESSION_KEY]: record(),
+      [RETIRED_KEY]: {
+        sessionId: "s1",
+        code: "session_ended",
+      },
+      [SIGNAL_KEY]: routeSignal(),
+    },
+    () => new Response(DIGEST),
+  )
+  assert.equal(await refresh(r), "handshake")
+  assert.deepEqual(calls.stored, [])
+  assert.equal(kv.has(RETIRED_KEY), false)
+  assert.equal(kv.has(SIGNAL_KEY), false)
 })

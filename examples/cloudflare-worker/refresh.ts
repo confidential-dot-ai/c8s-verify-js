@@ -2,7 +2,7 @@
 // refresh-session.ts wires them to Cloudflare KV, the network and the
 // handshake.
 
-import { SESSION_KEY, SIGNAL_KEY, rotateAt, type SessionRecord, type Signal } from "./session-record.js";
+import { RETIRED_KEY, SESSION_KEY, SIGNAL_KEY, rotateAt, type SessionRecord, type Signal } from "./session-record.js";
 
 /** The most bytes of a route publication read, as the main entry point's MAX_ROUTE_PUBLICATION_BYTES. */
 export const MAX_PUBLICATION_BYTES = 4 << 20;
@@ -26,15 +26,14 @@ export interface Refresher {
 /** What one run did. */
 export type Outcome = "handshake" | "updated" | "kept";
 
-/** One run: rotate, retire or update the stored session, then drop the signal. */
+/** One run: rotate, retire or update the stored session, then drop the signals. */
 export async function refresh(r: Refresher): Promise<Outcome> {
   const record = parseRecord(await r.get(SESSION_KEY));
+  const rawRetired = await r.get(RETIRED_KEY);
   const rawSignal = await r.get(SIGNAL_KEY);
-  const signal = parseSignal(rawSignal);
-  // A signal about an older session is stale.
-  const pending = signal?.sessionId === record?.session.sessionId ? signal : undefined;
+  const pending = aboutSession(record, parseSignal(rawSignal));
   let outcome: Outcome = "kept";
-  const retired = pending?.code === "session_ended";
+  const retired = aboutSession(record, parseSignal(rawRetired)) !== undefined;
   if (retired) {
     // INVARIANT: a retired session's secret leaves KV even when the handshake fails.
     await r.delete(SESSION_KEY);
@@ -53,10 +52,18 @@ export async function refresh(r: Refresher): Promise<Outcome> {
       outcome = "updated";
     }
   }
+  if (rawRetired !== undefined) {
+    await r.delete(RETIRED_KEY);
+  }
   if (rawSignal !== undefined) {
     await r.delete(SIGNAL_KEY);
   }
   return outcome;
+}
+
+/** `signal` when it is about the record's session; a signal about an older session is stale. */
+function aboutSession(record: SessionRecord | undefined, signal: Signal | undefined): Signal | undefined {
+  return signal?.sessionId === record?.session.sessionId ? signal : undefined;
 }
 
 /**
