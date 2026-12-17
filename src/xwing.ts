@@ -99,9 +99,18 @@ function combiner(
   x25519Ciphertext: Uint8Array,
   x25519Recipient: Uint8Array,
 ): Uint8Array {
-  return sha3_256(
-    concatBytes(mlkemSecret, x25519Secret, x25519Ciphertext, x25519Recipient, XWING_LABEL),
+  const input = concatBytes(
+    mlkemSecret,
+    x25519Secret,
+    x25519Ciphertext,
+    x25519Recipient,
+    XWING_LABEL,
   )
+  try {
+    return sha3_256(input)
+  } finally {
+    input.fill(0)
+  }
 }
 
 /** Generate a fresh X-Wing keypair from system randomness. */
@@ -172,7 +181,12 @@ export async function xwingDecapsulate(kp: XWingKeyPair, ct: Uint8Array): Promis
   const pkX = kp.ek.slice(MLKEM768_EK_BYTES)
   const ssM = u8(await mlkem.decapsulateBits(ML_KEM, kp.mlkemPriv, ctM))
   const ssX = await x25519Multiply(kp.x25519Priv, ctX)
-  return combiner(ssM, ssX, ctX, pkX)
+  try {
+    return combiner(ssM, ssX, ctX, pkX)
+  } finally {
+    ssM.fill(0)
+    ssX.fill(0)
+  }
 }
 
 /**

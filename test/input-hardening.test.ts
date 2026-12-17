@@ -624,3 +624,42 @@ test("connect keys the session to the session_id it verified", async () => {
   await assert.rejects(session.fetch("/"), /tunnel closed/)
   assert.deepEqual(headers, [verified])
 })
+
+test("connect takes the session lifetimes from the bundle, capping the maximum age", async () => {
+  const connectWith = async (lifetimes: Record<string, unknown>) => {
+    const fetch: typeof globalThis.fetch = async (_input, init) => {
+      const { nonce, xwing_ek } = JSON.parse(init?.body as string)
+      const clientKeyPair = {
+        ek: base64UrlToBytes(xwing_ek),
+      } as XWingKeyPair
+      const { bundle } = await buildBundle(base64UrlToBytes(nonce), { clientKeyPair })
+      return {
+        ok: true,
+        json: () => Promise.resolve({ ...bundle, ...lifetimes }),
+      } as Response
+    }
+    const session = await new C8sClient(await clientOptions({ fetch })).connect()
+    return [session.maxAgeSeconds, session.idleTtlSeconds]
+  }
+  assert.deepEqual(await connectWith({}), [5 * 60 * 60, undefined])
+  assert.deepEqual(
+    await connectWith({
+      session_max_age: 3600,
+      session_idle_ttl: 600,
+    }),
+    [3600, 600],
+  )
+  assert.deepEqual(
+    await connectWith({
+      session_max_age: 10 * 86400,
+    }),
+    [86400, undefined],
+  )
+  assert.deepEqual(
+    await connectWith({
+      session_max_age: -1,
+      session_idle_ttl: "600",
+    }),
+    [5 * 60 * 60, undefined],
+  )
+})

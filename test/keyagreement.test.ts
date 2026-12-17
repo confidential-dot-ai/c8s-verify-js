@@ -5,24 +5,38 @@ import {
   generateXWingKeyPair,
   xwingEncapsulate,
   xwingDecapsulate,
-  deriveChannel,
+  deriveSession,
+  deriveSessionSecrets,
   XWING_EK_BYTES,
   XWING_CT_BYTES,
   XWING_SS_BYTES,
 } from "../src/keyagreement.js"
-import { utf8ToBytes, bytesToUtf8 } from "../src/base64.js"
+import { sealRequest } from "../src/tunnel.js"
+import { TunnelServer } from "../src/tunnel-server.js"
+import { utf8ToBytes } from "../src/base64.js"
 import { C8sVerifyError } from "../src/errors.js"
 
 const transcript = (fill: number): Uint8Array => new Uint8Array(48).fill(fill)
-const sessionId = (fill: number): Uint8Array => new Uint8Array(16).fill(fill)
+const sessionId = new Uint8Array(16).fill(0x0f)
+const channelError = (e: unknown) => e instanceof C8sVerifyError && e.code === "channel_error"
 
-async function agreedChannels(fill = 0x33) {
-  const kp = await generateXWingKeyPair()
-  const { ct, sharedSecret } = await xwingEncapsulate(kp.ek)
-  const clientSecret = await xwingDecapsulate(kp, ct)
-  const client = await deriveChannel("client", clientSecret, transcript(fill), sessionId(0x0f))
-  const server = await deriveChannel("server", sharedSecret, transcript(fill), sessionId(0x0f))
-  return { client, server }
+/** Seal a request under the client's secrets and open it under the server's. */
+async function crossOpen(
+  clientSecret: Uint8Array,
+  serverSecret: Uint8Array,
+  clientTranscript: Uint8Array,
+  serverTranscript: Uint8Array,
+) {
+  const client = await deriveSession(clientSecret, clientTranscript)
+  const server = await deriveSession(serverSecret, serverTranscript)
+  const body = await sealRequest(
+    client.requestSecret,
+    sessionId,
+    utf8ToBytes("bound"),
+    new Uint8Array(16),
+    1n,
+  )
+  return new TunnelServer(sessionId, server.requestSecret).openRequest(body)
 }
 
 test("X-Wing produces an identical secret on both sides", async () => {
@@ -34,15 +48,23 @@ test("X-Wing produces an identical secret on both sides", async () => {
   assert.deepEqual(await xwingDecapsulate(kp, ct), sharedSecret)
 })
 
-test("the channel round-trips a request and a seq-echoing response", async () => {
-  const { client, server } = await agreedChannels()
-  const rec = await client.sealRequest(utf8ToBytes("ping"))
-  assert.equal(rec.seq, 1)
-  assert.equal(bytesToUtf8(await server.openRequest(rec)), "ping")
-  const resp = await server.sealResponse(utf8ToBytes("pong"), rec.seq)
-  assert.equal(bytesToUtf8(await client.openResponse(resp, rec.seq)), "pong")
+test("both ends derive the same session secrets", async () => {
+  const kp = await generateXWingKeyPair()
+  const { ct, sharedSecret } = await xwingEncapsulate(kp.ek)
+  const clientSecret = await xwingDecapsulate(kp, ct)
+  const opened = await crossOpen(clientSecret, sharedSecret, transcript(0x33), transcript(0x33))
+  assert.equal(new TextDecoder().decode(opened.plaintext), "bound")
+  const client = await deriveSession(clientSecret, transcript(0x33))
+  const server = await deriveSessionSecrets(sharedSecret, transcript(0x33))
   assert.deepEqual(client.exporter, server.exporter)
   assert.equal(client.exporter.length, 32)
+})
+
+test("the request secret is a non-extractable HKDF key", async () => {
+  const { requestSecret } = await deriveSession(new Uint8Array(32), transcript(0x33))
+  assert.equal(requestSecret.extractable, false)
+  assert.equal(requestSecret.algorithm.name, "HKDF")
+  await assert.rejects(() => crypto.subtle.exportKey("raw", requestSecret))
 })
 
 test("a tampered ciphertext decapsulates to a different secret, not an error", async () => {
@@ -54,73 +76,17 @@ test("a tampered ciphertext decapsulates to a different secret, not an error", a
   tampered[0] ^= 0xff
   const clientSecret = await xwingDecapsulate(kp, tampered)
   assert.notDeepEqual(clientSecret, sharedSecret)
-  const client = await deriveChannel("client", clientSecret, transcript(0x33), sessionId(0x0f))
-  const server = await deriveChannel("server", sharedSecret, transcript(0x33), sessionId(0x0f))
-  const rec = await client.sealRequest(utf8ToBytes("bound"))
   await assert.rejects(
-    () => server.openRequest(rec),
-    (e: unknown) => e instanceof C8sVerifyError && e.code === "channel_error",
+    () => crossOpen(clientSecret, sharedSecret, transcript(0x33), transcript(0x33)),
+    channelError,
   )
 })
 
-test("a mismatched transcript derives a different key schedule", async () => {
-  const kp = await generateXWingKeyPair()
-  const { ct, sharedSecret } = await xwingEncapsulate(kp.ek)
-  const clientSecret = await xwingDecapsulate(kp, ct)
-  const client = await deriveChannel("client", clientSecret, transcript(0x11), sessionId(0x0f))
-  const server = await deriveChannel("server", sharedSecret, transcript(0x22), sessionId(0x0f))
-  const rec = await client.sealRequest(utf8ToBytes("bound"))
+test("a mismatched transcript derives different session secrets", async () => {
+  const secret = new Uint8Array(32).fill(0x07)
   await assert.rejects(
-    () => server.openRequest(rec),
-    (e: unknown) => e instanceof C8sVerifyError && e.code === "channel_error",
-  )
-})
-
-test("a replayed request record is rejected", async () => {
-  const { client, server } = await agreedChannels()
-  const rec = await client.sealRequest(utf8ToBytes("transfer $100"))
-  await server.openRequest(rec)
-  await assert.rejects(
-    () => server.openRequest(rec),
-    (e: unknown) => e instanceof C8sVerifyError && e.code === "channel_error",
-  )
-  // A fresh record from the same channel still opens.
-  const rec2 = await client.sealRequest(utf8ToBytes("transfer $200"))
-  assert.equal(bytesToUtf8(await server.openRequest(rec2)), "transfer $200")
-})
-
-test("a response must echo its request's sequence", async () => {
-  const { client, server } = await agreedChannels()
-  const recA = await client.sealRequest(utf8ToBytes("request A"))
-  const recB = await client.sealRequest(utf8ToBytes("request B"))
-  await server.openRequest(recA)
-  await server.openRequest(recB)
-  const respA = await server.sealResponse(utf8ToBytes("response A"), recA.seq)
-  const respB = await server.sealResponse(utf8ToBytes("response B"), recB.seq)
-
-  // Swapped wholesale: the echoed sequence exposes it before decryption.
-  await assert.rejects(() => client.openResponse(respB, recA.seq))
-  // Swapped with the seq field forged to match: the AAD kills it.
-  await assert.rejects(() =>
-    client.openResponse(
-      {
-        seq: recA.seq,
-        ct: respB.ct,
-      },
-      recA.seq,
-    ),
-  )
-  // The honest pairings still open.
-  assert.equal(bytesToUtf8(await client.openResponse(respA, recA.seq)), "response A")
-  assert.equal(bytesToUtf8(await client.openResponse(respB, recB.seq)), "response B")
-})
-
-test("a request record reflected back is not a valid response", async () => {
-  const { client } = await agreedChannels()
-  const rec = await client.sealRequest(utf8ToBytes("request"))
-  await assert.rejects(
-    () => client.openResponse(rec, rec.seq),
-    (e: unknown) => e instanceof C8sVerifyError && e.code === "channel_error",
+    () => crossOpen(secret, secret, transcript(0x11), transcript(0x22)),
+    channelError,
   )
 })
 
@@ -141,14 +107,19 @@ test("rejects a ciphertext of the wrong size", async () => {
 
 test("rejects a non-SHA-384 transcript before key derivation", async () => {
   await assert.rejects(
-    () => deriveChannel("client", new Uint8Array(32), new Uint8Array(32), sessionId(0x0f)),
+    () => deriveSession(new Uint8Array(32), new Uint8Array(32)),
     (e: unknown) => e instanceof C8sVerifyError && e.code === "identity_binding",
   )
 })
 
-test("rejects a session id of the wrong size", async () => {
+test("rejects a shared secret of the wrong size", async () => {
   await assert.rejects(
-    () => deriveChannel("client", new Uint8Array(32), transcript(0x33), new Uint8Array(8)),
-    (e: unknown) => e instanceof C8sVerifyError && e.code === "channel_error",
+    () => deriveSession(new Uint8Array(31), transcript(0x33)),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "key_binding",
   )
+})
+
+test("rejects a session id of the wrong size", async () => {
+  const { requestSecret } = await deriveSession(new Uint8Array(32), transcript(0x33))
+  assert.throws(() => new TunnelServer(new Uint8Array(8), requestSecret), channelError)
 })

@@ -26,8 +26,8 @@ challenge-response endpoint:
   nonce — plus its mesh leaf issued by the Trust Authority (TA) and proof
   that it holds the leaf's private key.
 - After verifying the evidence, measurement, pinned CA, and identity proof, the
-  client decapsulates and derives the channel keys. The session is live from
-  that one round trip; there is no separate handshake.
+  client decapsulates and derives the session's request secret. The session is
+  live from that one round trip; there is no separate handshake.
 
 Application traffic then travels inside both ordinary TLS and the attested
 AES-256-GCM channel. A malicious outer TLS terminator can relay the exchange but
@@ -206,7 +206,7 @@ const client = createPinnedClient({
 
 // Posts a fresh nonce + X-Wing encapsulation key, verifies the TEE evidence,
 // measurement, identity-bound report_data, pinned mesh certificate chain, and
-// leaf proof of possession, then decapsulates to derive the channel keys —
+// leaf proof of possession, then decapsulates to derive the session secrets —
 // attestation and key exchange are one round trip.
 const session = await client.connect();
 console.log(session.attestation.measurement, session.attestation.cert.sha256);
@@ -216,17 +216,85 @@ console.log(session.attestation.routeDigest); // the route manifest the router a
 // underneath whatever TLS terminator sits in front of it. The path must start
 // with "/"; Host defaults to the base URL's host.
 const res = await session.fetch("/v1/chat", { method: "POST", body: prompt });
-console.log(res.text());
+console.log(res.status, await res.text());
+
+// The response streams: each frame authenticates before its bytes reach you.
+const events = await session.fetch("/v1/chat", { method: "POST", body: streamingPrompt });
+const reader = events.body.getReader();
+for (let r = await reader.read(); !r.done; r = await reader.read()) {
+  render(r.value); // a Uint8Array
+}
 ```
 
 Attestation and key exchange are **one request, run once per session** — not
-per application request: the `Session` holds the derived per-direction
-AES-256-GCM channel and its LB session id, and every `session.fetch` reuses
-them. The LB keeps the session for its `--session-ttl` idle window (default 5
-minutes, refreshed on use) and retires it unconditionally at
-`--session-max-age` (default 5 hours); past either limit a tunnel request
-fails with a typed `channel_error` (HTTP 401), and the embedding app re-runs
-`client.connect()` to attest a fresh session. `session.exporter` exposes the
+per application request: the `Session` holds the session id and a request
+secret, and every `session.fetch` seals its request under a key of its own
+derived from that secret. Any number of requests may be outstanding.
+
+`session.fetch` resolves once the response's status and headers
+authenticate. Read the body from `res.body`, a `ReadableStream<Uint8Array>`
+opened frame by frame as you read it, or with `await res.bytes()` or
+`await res.text()`. A response cut short errors the stream with
+`channel_error`, even after earlier bytes were delivered. Pass `signal` to
+abort the request: the request, or a body still being read, rejects with the
+signal's reason. Cancelling `res.body` cancels the outer response.
+
+The bundle states the session's idle TTL and maximum age;
+`session.idleTtlSeconds` and `session.maxAgeSeconds` expose them. Only the
+router enforces the idle TTL: schedule a request or a new handshake before
+it lapses. The `Session` erases its secret on `session.close()`, and on its
+first use (a request or `session.ended`) `maxAgeSeconds` or more after the
+handshake: the bundle's `session_max_age`, at most 24 hours, else 5 hours.
+Both the deadline and request timestamps read the client's `now` option (Unix
+seconds), which defaults to the system clock.
+
+A refusal fails with `channel_error`. `details.sealed` says whether the
+router authenticated it:
+
+- Sealed: the router opened the request and refused it. `details.status` and
+  `details.code` are authentic, with `details.time` (`clock_skew`),
+  `details.routeDigest` (`route_digest_changed`) or `details.taCertPem`
+  (`router_digest_changed`).
+- Unsealed: a non-200 outer response, with `details.status` and, when the
+  body is the router's JSON error envelope, `details.code`. Anyone on the
+  path can forge it: it says nothing about whether the request ran.
+
+Only 401 `channel_error`, sealed or not, ends the session: the `Session`
+erases its request secret, `session.ended` names the code, and later requests
+fail without being sent, so the embedding app re-runs `client.connect()`.
+
+The router runs one request ID at most once. To retry a request that must
+not run twice, prepare it once and send the same bytes again:
+
+```ts
+const request = await session.prepare("/v1/payments", { method: "POST", body });
+let res;
+try {
+  res = await request.send();
+} catch (e) {
+  if (e instanceof C8sVerifyError && e.details.sealed === true) {
+    throw e; // the router answered this copy
+  }
+  res = await request.send(); // the same sealed bytes
+}
+```
+
+A `request_replayed` refusal of the repeat means an earlier copy was
+accepted, not that it ran, and its response is lost; `request_expired` says
+nothing about an earlier copy. After `clock_skew` the session stamps later
+requests with the router's clock. A `clock_skew` or 503 `tunnel_busy`
+refusal records nothing, so a copy held on the path can still run later,
+until the session accepts a request stamped 120 seconds or more after it or
+ends; after `clock_skew` it runs once the router's clock catches up. Seal
+such a request again only when it may run twice, and otherwise send the
+same prepared request again after backing off. Pass `repeatable: true` to
+`session.fetch` to have it seal the request again once after `clock_skew`.
+
+After `route_digest_changed` or `router_digest_changed` the session stays
+live. Verify the new digest, then name it for later requests with
+`session.expect = { route: [digest] }` (or `router`), or per request with
+`fetch(path, { expect })`; sealing the refused request again is then safe.
+`session.exporter` exposes the
 32-byte channel-binding exporter (also forwarded to the backend as the
 `X-C8s-Exporter` header), so an application can bind bearer tokens to this
 exact attested channel.
@@ -235,8 +303,8 @@ The router routes each tunnelled request by the `Host` header sealed inside it.
 When your headers carry no `Host`, `session.fetch` adds the base URL's host
 (with the port when non-default); to reach another virtual host on the same
 router, pass `Host` yourself. More than one or an empty `Host`, an `Upgrade`
-header, or a path not starting with `/` throws `invalid_request` before
-anything is sent.
+header, a path not starting with `/`, or a request over 8 MiB once sealed
+throws `invalid_request` before anything is sent.
 
 **Route digest.** The evidence binds the route digest (hardware-bound only
 when `identityBound` is true): the SHA-256 of the route manifest the router
@@ -670,8 +738,9 @@ browser-check` compiles a browser bundle first (`npm run build:demo`).
 - **Implemented (server):** the Go router's `c8s ta-attest` sidecar serves
   `/.well-known/c8s/attest-pq` and the encrypted tunnel behind nginx. Each
   attestation response carries the router's mesh leaf and issuing CA in
-  `ta_cert_pem`. This client requires the wire format introduced in
-  [C8s v0.109.0](https://github.com/confidential-dot-ai/confidential-kubernetes/releases/tag/v0.109.0).
+  `ta_cert_pem`. This client requires the tunnel record layer v2 (see
+  [PROTOCOL.md](PROTOCOL.md#over-encrypted-application-tunnel)); a router on
+  the earlier record layer answers every tunnel request with HTTP 400.
   See [TEST.md](TEST.md) to exercise the JavaScript demo or a deployed router.
 
 ## License

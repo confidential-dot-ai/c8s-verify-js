@@ -10,7 +10,7 @@ import { C8sVerifyError, fail } from "./errors.js"
 import { NONCE_BYTES } from "./nonce.js"
 import { verifyECDSASignature, type Certificate } from "./x509.js"
 import { XWING_CT_BYTES, XWING_EK_BYTES } from "./xwing.js"
-import { SESSION_ID_BYTES } from "./channel.js"
+import { SESSION_ID_BYTES } from "./tunnel.js"
 
 /**
  * Binding identifier of the `attest-pq` response bundle. Each endpoint's

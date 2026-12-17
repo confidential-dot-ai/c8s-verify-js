@@ -6,7 +6,7 @@
 // SNP hardware evidence (verified for real by the WASM verifier) but does not run
 // inside a TEE, so it cannot bind a live key exchange into a fresh hardware report.
 // Everything else — the X-Wing key exchange, the mesh identity proof, and the
-// AES-256-GCM over-encryption channel — is real. Because the recorded report_data
+// AES-256-GCM tunnel with its replay window and streamed responses — is real. Because the recorded report_data
 // can never match a fresh transcript, the demo explicitly disables freshness.
 
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http"
@@ -15,9 +15,10 @@ import { fileURLToPath } from "node:url"
 import { dirname, join, normalize, extname } from "node:path"
 import { Buffer } from "node:buffer"
 
-import { deriveChannel, xwingEncapsulate, XWING_EK_BYTES } from "../src/keyagreement.js"
-import { type Channel, type WireRecord } from "../src/channel.js"
-import { cborEncode, cborDecode, type CborValue } from "../src/cbor.js"
+import { deriveSession, xwingEncapsulate, XWING_EK_BYTES } from "../src/keyagreement.js"
+import { MAX_REQUEST_BYTES } from "../src/tunnel.js"
+import { TunnelServer, type ResponseWriter } from "../src/tunnel-server.js"
+import { cborEncode, type CborValue } from "../src/cbor.js"
 import {
   bytesToBase64Url,
   base64UrlToBytes,
@@ -88,7 +89,7 @@ async function genoaCrl(): Promise<Uint8Array> {
 
 // ---- session state ----------------------------------------------------------
 interface SessionEntry {
-  channel: Channel
+  server: TunnelServer
   createdAt: number
 }
 const sessions = new Map<string, SessionEntry>()
@@ -118,23 +119,51 @@ function text(res: ServerResponse, status: number, body: string, type = "text/pl
   })
   res.end(body)
 }
-function cbor(res: ServerResponse, status: number, obj: unknown): void {
-  const body = Buffer.from(cborEncode(obj))
-  res.writeHead(status, {
-    "content-type": "application/cbor",
-    "content-length": body.length,
+/** Seal a whole response: the head, then the body in frames, then the final frame. */
+async function sealed(
+  res: ServerResponse,
+  writer: ResponseWriter,
+  status: number,
+  headers: CborValue[],
+  body: Uint8Array,
+): Promise<void> {
+  // Sealed before the status is committed: a head too large for a frame throws.
+  const head = await writer.head(
+    cborEncode({
+      status,
+      headers,
+    }),
+    body.length === 0,
+  )
+  res.writeHead(200, {
+    "content-type": "application/octet-stream",
   })
-  res.end(body)
+  if (body.length === 0) {
+    res.end(head)
+    return
+  }
+  res.write(head)
+  res.write(await writer.write(body))
+  res.end(await writer.finish())
 }
-async function readBodyBytes(req: IncomingMessage): Promise<Uint8Array> {
+/** Read a request body, or undefined once it exceeds max bytes. */
+async function readBodyBytes(
+  req: IncomingMessage,
+  max = Number.MAX_SAFE_INTEGER,
+): Promise<Uint8Array | undefined> {
   const chunks: Buffer[] = []
+  let length = 0
   for await (const c of req) {
+    length += (c as Buffer).length
+    if (length > max) {
+      return undefined
+    }
     chunks.push(c as Buffer)
   }
   return new Uint8Array(Buffer.concat(chunks))
 }
 async function readBody(req: IncomingMessage): Promise<string> {
-  return Buffer.from(await readBodyBytes(req)).toString("utf8")
+  return Buffer.from((await readBodyBytes(req))!).toString("utf8")
 }
 
 const MIME: Record<string, string> = {
@@ -238,10 +267,10 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         hexToBytes(DEMO_ROUTE_DIGEST),
         leafKeyPem,
       )
-      const channel = await deriveChannel("server", sharedSecret, minted.transcript, sessionId)
+      const { requestSecret } = await deriveSession(sharedSecret, minted.transcript)
       const sessionIdB64 = bytesToBase64Url(sessionId)
       sessions.set(sessionIdB64, {
-        channel,
+        server: new TunnelServer(sessionId, requestSecret),
         createdAt: Date.now(),
       })
       const bundle: Record<string, unknown> = {
@@ -254,6 +283,7 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         xwing_ek: body.xwing_ek,
         xwing_ct: bytesToBase64Url(ct),
         session_id: sessionIdB64,
+        session_max_age: TTL_MS / 1000,
       }
       return json(res, 200, bundle)
     }
@@ -266,89 +296,106 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
       })
     }
 
-    // Over-encryption termination: open the sealed request envelope, "forward"
-    // to the backend (echo here), and seal the response back. A real LB forwards
-    // the reconstructed plaintext request to the upstream over the raTLS mesh.
+    // Over-encryption termination: open the sealed request, refuse a replay,
+    // "forward" to the backend (echo here), and stream the sealed response
+    // back. A real LB forwards the reconstructed plaintext request to the
+    // upstream over the raTLS mesh.
     if (req.method === "POST" && p === "/.well-known/c8s/tunnel") {
       const sid = req.headers["x-c8s-session"]
       const entry = typeof sid === "string" ? sessions.get(sid) : undefined
       if (!entry) {
         return json(res, 401, {
           error: "channel_error",
-          message: "no session",
+          message: "no over-encryption session",
         })
       }
-      const channel = entry.channel
-      let record: WireRecord
-      try {
-        record = cborDecode(await readBodyBytes(req)) as unknown as WireRecord
-      } catch {
-        return json(res, 400, {
+      const record = await readBodyBytes(req, MAX_REQUEST_BYTES)
+      if (record === undefined) {
+        return json(res, 413, {
           error: "channel_error",
-          message: "invalid record",
+          message: "tunnel record exceeds 8 MiB; send a smaller request",
         })
       }
-      let plaintext: Uint8Array
-      try {
-        plaintext = await channel.openRequest(record)
-      } catch {
-        return json(res, 400, {
-          error: "channel_error",
+      // The router's rules: authenticate, decode, replay window, clock.
+      // Refusals after authentication are sealed.
+      const admission = await entry.server.accept(record)
+      if ("unsealed" in admission) {
+        return json(res, admission.unsealed.status, {
+          error: admission.unsealed.code,
           message: "decrypt failed",
         })
       }
-      const env = cborDecode(plaintext) as {
-        method?: string
-        path?: string
-        headers?: CborValue
-        body?: Uint8Array
+      if ("refused" in admission) {
+        res.writeHead(200, {
+          "content-type": "application/octet-stream",
+        })
+        return res.end(admission.refused)
+      }
+      const { request: env, writer } = admission
+      // A request naming route digests is refused under any other manifest.
+      const routeDigest = hexToBytes(DEMO_ROUTE_DIGEST)
+      if (
+        env.expect?.route !== undefined &&
+        !env.expect.route.some((digest) => digest.every((b, i) => b === routeDigest[i]))
+      ) {
+        res.writeHead(200, {
+          "content-type": "application/octet-stream",
+        })
+        return res.end(
+          await writer.refuse({
+            status: 503,
+            code: "route_digest_changed",
+            routeDigest,
+          }),
+        )
       }
       // Mirror the router: exactly one sealed Host and no Upgrade, or 400; a
       // target not in origin form matches no route, 404.
-      const sealedNames = (Array.isArray(env.headers) ? env.headers : []).map((pair) =>
-        Array.isArray(pair) && typeof pair[0] === "string" ? pair[0].toLowerCase() : "",
-      )
+      const sealedNames = env.headers.map(([name]) => name.toLowerCase())
       const refusal: [number, string] | undefined =
         sealedNames.filter((name) => name === "host").length !== 1
           ? [400, "the sealed request must carry exactly one Host header"]
           : sealedNames.includes("upgrade")
             ? [400, "the tunnel does not carry protocol upgrades"]
-            : typeof env.path !== "string" || !env.path.startsWith("/")
+            : !env.path.startsWith("/")
               ? [404, "404 page not found"]
               : undefined
       if (refusal !== undefined) {
-        const sealed = await channel.sealResponse(
-          cborEncode({
-            status: refusal[0],
-            body: utf8ToBytes(refusal[1]),
-          }),
-          record.seq,
-        )
-        return cbor(res, 200, {
-          seq: sealed.seq,
-          ct: sealed.ct,
-        })
+        return await sealed(res, writer, refusal[0], [], utf8ToBytes(refusal[1]))
       }
-      const body = env.body ?? new Uint8Array(0)
+      // Server-sent events, one frame each, so a client can watch them arrive.
+      if (env.path === "/v1/stream") {
+        res.writeHead(200, {
+          "content-type": "application/octet-stream",
+        })
+        res.write(
+          await writer.head(
+            cborEncode({
+              status: 200,
+              headers: [["content-type", "text/event-stream"]],
+            }),
+          ),
+        )
+        for (let i = 1; i <= 3; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 100))
+          res.write(await writer.write(utf8ToBytes(`data: event ${i} of 3\n\n`)))
+        }
+        return res.end(await writer.finish())
+      }
+      const body = env.body
       const reply = utf8ToBytes(
         `LB enclave received ${body.length} bytes over the over-encrypted channel for ` +
           `${env.method} ${env.path}: ${JSON.stringify(bytesToUtf8(body))}`,
       )
       // Echo the request's header pairs after content-type, so a client can
       // see its duplicate fields survive the round trip.
-      const respEnv: Record<string, CborValue> = {
-        status: 200,
-        headers: [
-          ["content-type", "text/plain; charset=utf-8"],
-          ...(Array.isArray(env.headers) ? env.headers : []),
-        ],
-        body: reply,
-      }
-      const out = await channel.sealResponse(cborEncode(respEnv), record.seq)
-      return cbor(res, 200, {
-        seq: out.seq,
-        ct: out.ct,
-      })
+      return await sealed(
+        res,
+        writer,
+        200,
+        [["content-type", "text/plain; charset=utf-8"], ...env.headers],
+        reply,
+      )
     }
 
     if (req.method === "GET" && p === DEMO_SNP_CRL) {

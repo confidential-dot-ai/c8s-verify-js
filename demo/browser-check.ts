@@ -56,6 +56,7 @@ const STEP: Record<string, number> = {
   cert: 6,
   channel: 7,
   echo: 8,
+  stream: 9,
 }
 
 async function runOnce(
@@ -119,8 +120,9 @@ try {
   expect(ok.measure === "ok", "measurement in allowlist")
   expect(ok.binding === "warn", "freshness shown as warning (recorded fixture)")
   expect(ok.cert === "ok", "router certificate chains to pinned mesh CA")
-  expect(ok.channel === "ok", "X-Wing channel derivation completed")
+  expect(ok.channel === "ok", "X-Wing session secrets derived")
   expect(ok.echo === "ok", "over-encrypted echo round-tripped")
+  expect(ok.stream === "ok", "streamed response opened frame by frame")
 
   console.log("tamper path:")
   const bad = await runOnce(page, {
@@ -129,6 +131,7 @@ try {
   console.log("   states:", JSON.stringify(bad))
   expect(bad.wasm === "bad", "tampered evidence fails WASM verification (fail-closed)")
   expect(bad.echo !== "ok", "no channel established after failed verification")
+  expect(bad.stream !== "ok", "nothing streamed after failed verification")
 
   await browser.close()
 } finally {

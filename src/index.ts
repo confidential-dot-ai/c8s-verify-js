@@ -29,14 +29,22 @@ import {
   type VerifyPolicy,
 } from "./verify.js"
 import {
-  deriveChannel,
+  deriveSession,
   generateXWingKeyPair,
   xwingDecapsulate,
   type XWingKeyPair,
 } from "./keyagreement.js"
-import type { Channel, WireRecord } from "./channel.js"
-import { cborEncode, cborDecode } from "./cbor.js"
-import { bytesToBase64Url, bytesToUtf8, utf8ToBytes } from "./base64.js"
+import {
+  SESSION_MAX_AGE_LIMIT_SECONDS,
+  SESSION_MAX_AGE_SECONDS,
+  Tunnel,
+  originHost,
+  type PreparedRequest,
+  type RequestInit,
+  type TunnelResponse,
+} from "./tunnel.js"
+import type { Expect } from "./envelope.js"
+import { bytesToBase64Url } from "./base64.js"
 import { C8sVerifyError, fail } from "./errors.js"
 import type { TdxImage } from "./manifest.js"
 import type { RtmrPins } from "./pins.js"
@@ -128,6 +136,8 @@ export { decodePEM, decodeOnePEM, encodePEM } from "./pem.js"
 export { generateNonce } from "./nonce.js"
 export { initVerifier, collateralNeeded, evaluateEnvelope, verifyEnvelope } from "./wasm-loader.js"
 export type { Evidence, SnpEvidence, AzSnpEvidence, AzTdxEvidence, TdxEvidence } from "./hcl.js"
+export type { PreparedRequest, RequestInit, TunnelResponse } from "./tunnel.js"
+export type { Expect } from "./envelope.js"
 
 const WELL_KNOWN = "/.well-known/c8s"
 
@@ -172,6 +182,8 @@ export interface C8sClientOptions {
   workloadName?: string
   at?: Date
   fetch?: typeof fetch
+  /** The session clock, in Unix seconds: request timestamps and the erasure deadline. */
+  now?: () => number
   wellKnownPrefix?: string
   /**
    * Expected TDX RTMR[3] (96 hex chars), pinned out of band. Optional but
@@ -339,44 +351,26 @@ export function createPublishedClient(options: PublishedClientOptions): C8sClien
   return new C8sClient(options)
 }
 
-export interface RequestInit {
-  method?: string
-  /**
-   * Request headers: a plain record, or ordered [name, value] pairs when a
-   * field repeats (Cookie). Duplicate pairs reach the backend intact. Without
-   * a `Host` field, `Host` is the base URL's host; more than one is refused.
-   * Names and values must be strings.
-   */
-  headers?: Record<string, string> | [string, string][]
-  body?: string | Uint8Array
-}
-
-export interface TunnelResponse {
-  status: number
-  /** First value of each field. Use headersList for repeated fields. */
-  headers: Record<string, string>
-  /** Every header field in response order as [name, value] pairs. */
-  headersList: [string, string][]
-  bytes: Uint8Array
-  text: () => string
-}
-
-/** Response envelope decoded from a sealed tunnel record. */
-interface ResponseEnvelope {
-  status: number
-  headers?: [string, string][]
-  body?: Uint8Array
-}
-
 interface SessionOptions {
   baseUrl: string
   prefix: string
   fetch: typeof fetch
-  channel: Channel
-  sessionId: string
+  sessionId: Uint8Array
+  /** The request secret, as a non-extractable HKDF key. */
+  requestSecret: CryptoKey
+  /** Channel-binding exporter. */
+  exporter: Uint8Array
   attestation: AttestationResult
   /** The operator-signed manifest the evidence binds; requests it does not route are refused. */
   routes?: PublishedRoutes
+  /** Unix seconds of the handshake, from which the maximum age runs; default now. */
+  establishedAt?: number
+  /** The bundle's `session_max_age`, in seconds; default 5 hours, at most 24. */
+  maxAgeSeconds?: number
+  /** The bundle's `session_idle_ttl`, in seconds. */
+  idleTtlSeconds?: number
+  /** The clock, in Unix seconds. */
+  now?: () => number
 }
 
 export class C8sClient {
@@ -391,6 +385,7 @@ export class C8sClient {
   private readonly published: PublishedCache = {}
   private readonly operatorKeys: string = ""
   private readonly taCollateral?: CollateralPolicy
+  private readonly now: () => number
   private floor?: RouteFloor
 
   constructor(opts: C8sClientOptions) {
@@ -482,6 +477,7 @@ export class C8sClient {
       throw new C8sVerifyError("invalid_request", "no fetch implementation available")
     }
     this.fetch = f
+    this.now = opts.now ?? (() => Date.now() / 1000)
     this.policy = {
       measurements: opts.measurements,
       platform: opts.platform,
@@ -652,28 +648,34 @@ export class C8sClient {
    * derive the over-encrypted channel. The session is live on return.
    */
   async connect(): Promise<Session> {
+    const establishedAt = this.now()
     const keyPair = await generateXWingKeyPair()
+    let bundle: AttestationBundle | undefined
     const { attestation, routes } = await this.attest(
-      (nonce) => this.fetchAttestation(nonce, keyPair),
+      async (nonce) => (bundle = await this.fetchAttestation(nonce, keyPair)),
       (bundle, nonce, policy) =>
         verifyAttestationWith(verifiersOf(this), bundle, nonce, policy, keyPair.ek),
     )
     const sharedSecret = await xwingDecapsulate(keyPair, attestation.keyExchange.xwingCt)
-    const channel = await deriveChannel(
-      "client",
-      sharedSecret,
-      attestation.keyAgreementContext,
-      attestation.keyExchange.sessionId,
-    )
-
+    let session: Awaited<ReturnType<typeof deriveSession>>
+    try {
+      session = await deriveSession(sharedSecret, attestation.keyAgreementContext)
+    } finally {
+      sharedSecret.fill(0)
+    }
     return new Session({
       baseUrl: this.baseUrl,
       prefix: this.prefix,
       fetch: this.fetch,
-      channel,
-      sessionId: bytesToBase64Url(attestation.keyExchange.sessionId),
+      sessionId: attestation.keyExchange.sessionId,
+      requestSecret: session.requestSecret,
+      exporter: session.exporter,
       attestation,
       routes,
+      establishedAt,
+      maxAgeSeconds: lifetime(bundle?.session_max_age),
+      idleTtlSeconds: lifetime(bundle?.session_idle_ttl),
+      now: this.now,
     })
   }
 
@@ -799,170 +801,146 @@ export class C8sClient {
   }
 }
 
+/** A bundle's session lifetime in seconds, or undefined when absent or not a positive integer. */
+function lifetime(seconds: unknown): number | undefined {
+  return Number.isSafeInteger(seconds) && (seconds as number) > 0 ? (seconds as number) : undefined
+}
+
 /**
- * An established, verified, over-encrypted session with the LB.
+ * An established, verified, over-encrypted session with the LB. It erases its
+ * request secret once closed, once the router retires the session (401
+ * `channel_error`, sealed or not), and on its first use `maxAgeSeconds` or
+ * more after the handshake; later requests fail with `channel_error` without
+ * being sent.
  */
 export class Session {
   readonly baseUrl: string
   readonly prefix: string
-  private readonly _fetch: typeof fetch
-  readonly channel: Channel
   readonly sessionId: string
   /** Verification result: measurement, platform, cert info, warnings, ... */
   readonly attestation: AttestationResult
-  private readonly _host: string
-  private readonly _routes?: PublishedRoutes
-
-  constructor(o: SessionOptions) {
-    this.baseUrl = o.baseUrl
-    this._host = originHost(o.baseUrl)
-    this.prefix = o.prefix
-    this._fetch = o.fetch
-    this.channel = o.channel
-    this.sessionId = o.sessionId
-    this.attestation = o.attestation
-    this._routes = o.routes
-  }
-
   /**
    * Channel-binding exporter (32 bytes): derived by both ends from the shared
    * secret under the attested transcript, never sent on the wire. The sidecar
    * hands the backend the same value as the X-C8s-Exporter header, so an
    * application can bind bearer credentials to this exact channel.
    */
-  get exporter(): Uint8Array {
-    return this.channel.exporter
+  readonly exporter: Uint8Array
+  /**
+   * Seconds after the handshake at which the session's secret is erased: the
+   * bundle's `session_max_age`, at most 24 hours, else the router's default
+   * of 5 hours.
+   */
+  readonly maxAgeSeconds: number
+  /**
+   * The bundle's `session_idle_ttl`: seconds the router keeps an unused
+   * session. Only the router enforces it; schedule a request or a new
+   * handshake before it lapses.
+   */
+  readonly idleTtlSeconds?: number
+  private readonly tunnel: Tunnel
+
+  constructor(o: SessionOptions) {
+    const now = o.now ?? (() => Date.now() / 1000)
+    const routes = o.routes
+    this.maxAgeSeconds = Math.min(
+      o.maxAgeSeconds ?? SESSION_MAX_AGE_SECONDS,
+      SESSION_MAX_AGE_LIMIT_SECONDS,
+    )
+    this.idleTtlSeconds = o.idleTtlSeconds
+    this.tunnel = new Tunnel({
+      baseUrl: o.baseUrl,
+      prefix: o.prefix,
+      fetch: o.fetch,
+      sessionId: o.sessionId,
+      requestSecret: o.requestSecret,
+      expiresAt: (o.establishedAt ?? now()) + this.maxAgeSeconds,
+      now,
+      admit:
+        routes &&
+        ((host, path) => {
+          if (!routes.routes(host, path)) {
+            fail(
+              "route_unmatched",
+              `the attested route manifest (revision ${routes.revision}) routes no backend for ` +
+                `Host ${JSON.stringify(host)} and path ${JSON.stringify(path)}`,
+            )
+          }
+        }),
+    })
+    this.baseUrl = o.baseUrl
+    this.prefix = o.prefix
+    this.sessionId = this.tunnel.sessionId
+    this.attestation = o.attestation
+    this.exporter = o.exporter
   }
 
   /**
    * Make an over-encrypted request to the LB. The entire request — method, path,
-   * headers, and body — is sealed with AES-256-GCM and sent to the tunnel
-   * endpoint, so a TLS-terminating proxy in front of the LB sees only ciphertext.
-   * The LB enclave decrypts it, forwards the plaintext request to the backend
-   * (over the cluster raTLS mesh), and seals the response back.
+   * headers, and body — is sealed with AES-256-GCM under a key of its own and
+   * sent to the tunnel endpoint, so a TLS-terminating proxy in front of the LB
+   * sees only ciphertext. The LB enclave decrypts it, forwards the plaintext
+   * request to the backend (over the cluster raTLS mesh), and seals the response
+   * back frame by frame as the backend sends it.
+   *
+   * The promise resolves once the status and headers authenticate; read the body
+   * from `body`, `bytes()` or `text()`. A response cut short errors the body
+   * with `channel_error`. Any number of requests may be outstanding.
    *
    * The router routes by the sealed `Host` header, so `path` must be in origin
    * form (start with `/`) and the headers may carry at most one `Host`. With
    * `routeOperatorKeys`, a request the attested manifest routes to no backend
    * is refused (`route_unmatched`); connect again to attest a newer manifest.
+   * A sealed request over 8 MiB is refused (`invalid_request`).
+   *
+   * A refusal fails with `channel_error`. `details.sealed` says whether the
+   * router authenticated it: a sealed refusal carries `details.status`,
+   * `details.code` and, by code, `details.time`, `details.routeDigest` or
+   * `details.taCertPem`; an unsealed one, a non-200 outer response, carries
+   * `details.status` and, when the body is the router's JSON error envelope,
+   * `details.code`. An unsealed answer says nothing about whether the router
+   * ran the request. `fetch` is {@link Session.prepare} then `send`; with
+   * `repeatable`, a `clock_skew` refusal seals the request again once.
    */
-  async fetch(path: string, init: RequestInit = {}): Promise<TunnelResponse> {
-    if (typeof path !== "string" || !path.startsWith("/")) {
-      fail("invalid_request", `request path must start with "/", got ${JSON.stringify(path)}`)
-    }
-    const method = (init.method ?? "GET").toUpperCase()
-    const bodyBytes =
-      init.body === undefined
-        ? new Uint8Array(0)
-        : typeof init.body === "string"
-          ? utf8ToBytes(init.body)
-          : init.body
-    const headerPairs = withHost(
-      Array.isArray(init.headers) ? init.headers : Object.entries(init.headers ?? {}),
-      this._host,
-    )
-    if (this._routes !== undefined) {
-      const host = headerPairs.find(([name]) => name.toLowerCase() === "host")?.[1] ?? ""
-      if (!this._routes.routes(host, path)) {
-        fail(
-          "route_unmatched",
-          `the attested route manifest (revision ${this._routes.revision}) routes no backend for ` +
-            `Host ${JSON.stringify(host)} and path ${JSON.stringify(path)}`,
-        )
-      }
-    }
+  fetch(path: string, init: RequestInit = {}): Promise<TunnelResponse> {
+    return this.tunnel.fetch(path, init)
+  }
 
-    const envelope = {
-      method,
-      path,
-      headers: headerPairs,
-      body: bodyBytes,
-    }
-    const reqRecord = await this.channel.sealRequest(cborEncode(envelope))
+  /**
+   * Seal a request without sending it. Every `send()` posts the same bytes,
+   * and the router runs one request ID at most once: to retry a request that
+   * must not run twice, send the same prepared request again, never a new
+   * one. A `request_replayed` refusal then means an earlier copy was
+   * accepted, not that it ran, and its response is lost; `request_expired`
+   * says nothing about an earlier copy.
+   */
+  prepare(path: string, init: RequestInit = {}): Promise<PreparedRequest> {
+    return this.tunnel.prepare(path, init)
+  }
 
-    const res = await this._fetch(`${this.baseUrl}${this.prefix}/tunnel`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/cbor",
-        "x-c8s-session": this.sessionId,
-      },
-      body: cborEncode({
-        seq: reqRecord.seq,
-        ct: reqRecord.ct,
-      }),
-    })
-    if (!res.ok) {
-      fail("channel_error", `over-encrypted request returned HTTP ${res.status}`)
-    }
-    const respRecord = cborDecode(new Uint8Array(await res.arrayBuffer())) as unknown as WireRecord
-    const respEnvelope = cborDecode(
-      await this.channel.openResponse(respRecord, reqRecord.seq),
-    ) as unknown as ResponseEnvelope
-    const headersList = responseHeaderPairs(respEnvelope.headers)
-    const bytes = respEnvelope.body ?? new Uint8Array(0)
-    return {
-      status: respEnvelope.status,
-      headers: firstValues(headersList),
-      headersList,
-      bytes,
-      text: () => bytesToUtf8(bytes),
-    }
+  /**
+   * The digests later requests may be routed under, in place of those the
+   * handshake bound; a request's own `expect` replaces it. Set it after a
+   * `route_digest_changed` or `router_digest_changed` refusal once you have
+   * verified the new digest; sealing the request again is then safe.
+   */
+  get expect(): Expect | undefined {
+    return this.tunnel.expect
   }
-}
 
-/**
- * The Host a sealed request defaults to: the base URL's host, with its port
- * when non-default. A relative base URL resolves against the page.
- */
-function originHost(baseUrl: string): string {
-  let url: URL | undefined
-  try {
-    url = new URL(baseUrl)
-  } catch {
-    try {
-      const page: unknown = globalThis.location?.href
-      if (typeof page === "string") {
-        url = new URL(baseUrl, page)
-      }
-    } catch {
-      // Reported below with the expected form; a runtime may throw on `location`.
-    }
+  set expect(expect: Expect | undefined) {
+    this.tunnel.expect = expect
   }
-  if (url === undefined || !["http:", "https:"].includes(url.protocol) || url.host === "") {
-    fail(
-      "invalid_request",
-      `baseUrl ${JSON.stringify(baseUrl)} must be https://HOST[:PORT] (or http), or a path ` +
-        "resolved against the page",
-    )
-  }
-  return url.host
-}
 
-/** Return the request headers with exactly one Host field: the caller's, or `host` appended. */
-function withHost(pairs: [string, string][], host: string): [string, string][] {
-  let hosts = 0
-  for (const pair of pairs) {
-    if (!Array.isArray(pair) || typeof pair[0] !== "string" || typeof pair[1] !== "string") {
-      fail("invalid_request", "request headers must be [name, value] string pairs")
-    }
-    const name = pair[0].toLowerCase()
-    if (name === "upgrade") {
-      fail("invalid_request", "the tunnel carries one buffered response, not a protocol upgrade")
-    }
-    if (name === "host") {
-      if (pair[1].trim() === "") {
-        fail("invalid_request", "request Host header is empty")
-      }
-      hosts++
-    }
+  /** Why the session ended (`closed`, `expired` or `channel_error`), or undefined while live. */
+  get ended(): string | undefined {
+    return this.tunnel.ended
   }
-  if (hosts > 1) {
-    fail("invalid_request", `request carries ${hosts} Host headers; the router accepts one`)
+
+  /** Erase the request secret; later requests fail without being sent. */
+  close(): void {
+    this.tunnel.close()
   }
-  if (hosts === 1) {
-    return pairs
-  }
-  return [...pairs, ["Host", host]]
 }
 
 /** Read a response body, or undefined once it exceeds max bytes. */
@@ -992,36 +970,4 @@ async function readCapped(res: Response, max: number): Promise<Uint8Array | unde
     offset += chunk.length
   }
   return body
-}
-
-/** First value of each field, for the collapsed record view. */
-function firstValues(pairs: [string, string][]): Record<string, string> {
-  const out: Record<string, string> = {}
-  for (const [name, value] of pairs) {
-    if (!(name in out)) {
-      out[name] = value
-    }
-  }
-  return out
-}
-
-/** Validate a response envelope's header pair list, refusing anything else. */
-function responseHeaderPairs(headers: ResponseEnvelope["headers"]): [string, string][] {
-  if (headers === undefined || headers === null) {
-    return []
-  }
-  if (!Array.isArray(headers)) {
-    fail("channel_error", "malformed headers in response envelope")
-  }
-  for (const pair of headers) {
-    if (
-      !Array.isArray(pair) ||
-      pair.length !== 2 ||
-      typeof pair[0] !== "string" ||
-      typeof pair[1] !== "string"
-    ) {
-      fail("channel_error", "malformed header pair in response envelope")
-    }
-  }
-  return headers
 }

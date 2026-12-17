@@ -4,7 +4,7 @@ import { spawn, type ChildProcess } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { dirname, join } from "node:path"
 
-import { C8sClient as Client, type C8sClientOptions } from "../src/index.js"
+import { C8sClient as Client, C8sVerifyError, type C8sClientOptions } from "../src/index.js"
 import { DEMO_MEASUREMENTS, DEMO_REQUIRE_FRESHNESS, DEMO_ROUTE_DIGEST } from "../demo/config.js"
 import { loadFixtures } from "./helpers.js"
 import { fixtureCollateral, OCT_2026, pinClock } from "./collateral.js"
@@ -73,8 +73,9 @@ test("end-to-end: identity-bound attestation and transcript-keyed channel", asyn
       body: msg,
     })
     assert.equal(res.status, 200)
-    assert.match(res.text(), /over-encrypted channel/)
-    assert.ok(res.text().includes(JSON.stringify(msg)))
+    const text = await res.text()
+    assert.match(text, /over-encrypted channel/)
+    assert.ok(text.includes(JSON.stringify(msg)))
     assert.equal(res.headers["content-type"], "text/plain; charset=utf-8")
 
     // Duplicate header fields survive the tunnel in both directions: the
@@ -96,6 +97,22 @@ test("end-to-end: identity-bound attestation and transcript-keyed channel", asyn
     )
     assert.equal(dup.headers.cookie, "a=1") // collapsed view keeps the first value
 
+    // A request naming another route digest gets a sealed refusal carrying
+    // the applied one, and the session stays usable.
+    await assert.rejects(
+      session.fetch("/v1/echo", {
+        expect: {
+          route: [new Uint8Array(32)],
+        },
+      }),
+      (e: unknown) =>
+        e instanceof C8sVerifyError &&
+        e.details.sealed === true &&
+        e.details.code === "route_digest_changed" &&
+        Buffer.from(e.details.routeDigest as Uint8Array).toString("hex") === DEMO_ROUTE_DIGEST,
+    )
+    assert.equal((await session.fetch("/v1/echo")).status, 200)
+
     // The retired endpoint and the query selectors are explicit 400s — no
     // alias, no downgrade.
     const retired = await fetch(`http://localhost:${port}/.well-known/c8s/attestation?nonce=x`)
@@ -104,6 +121,36 @@ test("end-to-end: identity-bound attestation and transcript-keyed channel", asyn
       `http://localhost:${port}/.well-known/c8s/attest-pq?nonce=x&pq=false`,
     )
     assert.equal(selector.status, 400)
+
+    // The client's clock stamps requests and runs the session's deadline.
+    let now = Math.floor(Date.now() / 1000)
+    const clocked = await new C8sClient({
+      baseUrl: `http://localhost:${port}`,
+      measurements: DEMO_MEASUREMENTS,
+      requireFreshness: DEMO_REQUIRE_FRESHNESS,
+      meshCaPem,
+      routeDigests: [DEMO_ROUTE_DIGEST],
+      now: () => now,
+    }).connect()
+    assert.equal(
+      (
+        await clocked.fetch("/v1/echo", {
+          method: "POST",
+          body: "x",
+        })
+      ).status,
+      200,
+    )
+    // The mock's bundle sets session_max_age to 5 minutes.
+    assert.equal(clocked.maxAgeSeconds, 300)
+    now += clocked.maxAgeSeconds
+    await assert.rejects(
+      clocked.fetch("/v1/echo", {
+        method: "POST",
+        body: "x",
+      }),
+    )
+    assert.equal(clocked.ended, "expired")
   } finally {
     server.kill()
   }
