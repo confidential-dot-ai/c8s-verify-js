@@ -818,6 +818,11 @@ whose `error` is empty, is malformed. The codes:
 | 503 | `route_digest_changed` | `route_digest`: 32 bytes | another route manifest is applied |
 | 503 | `router_digest_changed` | `ta_cert_pem`: the mesh leaf and CA | the router's leaf renewed under another allowlist digest |
 
+A code's members are required: `time` is an unsigned integer, `route_digest`
+a 32-byte byte string and `ta_cert_pem` a non-empty text string. A refusal
+that lacks a member its code requires, or carries one of these members with
+another type, is malformed.
+
 `Session.fetch` surfaces a refusal as `channel_error` with
 `details.sealed: true`, `details.status`, `details.code` and, by code,
 `details.time`, `details.routeDigest` or `details.taCertPem`.
