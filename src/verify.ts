@@ -44,6 +44,7 @@ import {
 } from "./tdx-tcb.js"
 import {
   heldCollateral,
+  readSnpVceks,
   validateCollateral,
   type CallerCollateral,
   type TdxCollateral,
@@ -309,6 +310,15 @@ export interface VerifyPolicy {
    * `collateral_required`.
    */
   snpVlekCrl?: Uint8Array
+  /**
+   * AMD KDS VCEK certificates (DER), each keyed by the exact VCEK URL it
+   * answers, for evidence without a certificate chain. Bare `snp` only.
+   * Without the VCEK such evidence fails with `collateral_required`, naming the
+   * URL in `details.missing`. The verifier checks each certificate against the
+   * bundled AMD roots and the report; evidence with its own chain does not use
+   * these.
+   */
+  snpVceks?: Readonly<Record<string, Uint8Array>>
   /**
    * Intel PCS collateral for the quote, fetched by the caller (Intel PCS sends
    * no CORS headers, so the browser cannot fetch it). TDX platforms only, and
@@ -671,6 +681,7 @@ export function validateCollateralPolicy(
   const caller = {
     snpCrl: o.snpCrl,
     snpVlekCrl: o.snpVlekCrl,
+    snpVceks: readSnpVceks(platform, o.snpVceks),
     tdxCollateral: o.tdxCollateral,
   }
   validateCollateral(isSnpPlatform(platform), isTdxPlatform(platform), platform, caller)
@@ -2444,6 +2455,8 @@ export interface VerifyEvidenceOptions {
   snpCrl?: Uint8Array
   /** DER AMD KDS VLEK CRL; see {@link VerifyPolicy.snpVlekCrl}. SNP only. */
   snpVlekCrl?: Uint8Array
+  /** VCEKs by AMD KDS URL; see {@link VerifyPolicy.snpVceks}. Bare SNP only. */
+  snpVceks?: Readonly<Record<string, Uint8Array>>
   /** Intel PCS collateral for the quote; see {@link VerifyPolicy.tdxCollateral}. TDX only. */
   tdxCollateral?: TdxCollateral
   /** Accepted TDX TCB statuses; see {@link VerifyPolicy.tdxTcbStatuses}. */

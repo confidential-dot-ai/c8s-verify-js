@@ -4,7 +4,7 @@ import { verifyEvidence, type EvidenceResult, type VerifyEvidenceOptions } from 
 
 const IMAGE_AND_REPORT = ["measurements", "expectedReportData", "initDataHash"] as const
 const AZURE_SNP = [...IMAGE_AND_REPORT, "minTcb", "snpCrl", "snpVlekCrl"] as const
-const SNP = [...AZURE_SNP, "generation", "hostDataBinding"] as const
+const SNP = [...AZURE_SNP, "generation", "hostDataBinding", "snpVceks"] as const
 const TDX = [
   ...IMAGE_AND_REPORT,
   "tdxCollateral",

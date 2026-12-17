@@ -8,7 +8,7 @@
 // extractor (c8s/pkg/attestclient/snpreport.go).
 //
 // This unwrap supports the *degraded* az-snp path: the WASM verifier's `snp`
-// platform understands only a bare SNP report (`attestation_report` + `cert_chain.vcek`)
+// platform understands only a bare SNP report (`attestation_report`, with or without `cert_chain`)
 // and has no notion of the HCL envelope, so we unwrap the HCL report down to the
 // raw SNP report it expects. The (host-controlled, untrusted) header is only used
 // to *locate* bytes, with bounds checks so we never read out of range —
@@ -28,7 +28,8 @@ import { fail } from "./errors.js"
 /** Bare SEV-SNP evidence: the shape the WASM verifier's `snp` platform consumes. */
 export interface SnpEvidence {
   attestation_report: string
-  cert_chain: { vcek: string }
+  /** Absent or null: the verifier asks for the VCEK, see `snpVceks`. */
+  cert_chain?: { vcek: string } | null
 }
 
 /** Azure HCL-wrapped (az-snp) evidence, as emitted by the c8s Go extractor. */
@@ -99,9 +100,8 @@ export function snpReportFromHcl(hcl: Uint8Array): Uint8Array {
 }
 
 /**
- * Convert az-snp evidence (HCL report + VCEK) into the bare-SNP evidence shape
- * the WASM verifier expects: `{ attestation_report, cert_chain: { vcek } }`,
- * both standard base64. The TPM quote and version are dropped — the WASM
+ * Convert az-snp evidence (HCL report + VCEK) into bare-SNP evidence
+ * `{ attestation_report, cert_chain: { vcek } }`, both standard base64. The TPM quote and version are dropped — the WASM
  * verifies the hardware report only (see module note).
  */
 export function hclEvidenceToSnp(evidence: AzSnpEvidence): SnpEvidence {

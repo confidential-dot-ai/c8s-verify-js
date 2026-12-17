@@ -384,18 +384,27 @@ verifier names (`report_data_match`, `tcb_status_accepted`,
 `connect` fails the same way, before any channel exists. For a report rather
 than a decision, `evaluateEnvelope` returns the verdict with `passed: false`.
 
-**Revocation collateral.** WASM does no network I/O, and neither AMD KDS nor
-Intel PCS sends CORS headers, so the caller fetches the collateral (server-side
-or through a cache) and passes the bytes. Every verdict needs it: without it,
-verification fails with `collateral_required`, naming the vendor URLs in
-`details.missing`. The bytes need no transport trust; the verifier checks
-each piece against its bundled vendor roots.
+**Revocation collateral.** WASM does no network I/O, so the caller fetches the
+collateral and passes the bytes. Intel PCS sends no CORS headers, so a browser
+fetches its collateral through a server or a cache. Every verdict needs
+collateral: without it, verification fails with `collateral_required`, naming
+the vendor URLs in `details.missing`. The bytes need no transport trust; the
+verifier checks each piece against its bundled vendor roots.
 
 - `snpCrl` (SEV-SNP): the DER AMD KDS CRL for the deployment's generation,
   `https://kdsintf.amd.com/vcek/v1/<product>/crl`.
 - `snpVlekCrl` (SEV-SNP, VLEK-signed reports): the DER AMD KDS VLEK CRL,
   `https://kdsintf.amd.com/vlek/v1/<product>/crl`. The VCEK CRL never answers
   for it.
+- `snpVceks` (bare SEV-SNP, evidence without `cert_chain`): VCEK certificates
+  in DER, keyed by the AMD KDS URL each answers. Fetch the VCEK URL a
+  `collateral_required` refusal names in `details.missing` and store the body
+  under that exact URL. The URL is built from the report before the report
+  is verified, so bound how many such URLs you fetch. A certificate the
+  verifier refuses (another chip or TCB, a bad signature) fails with
+  `verification_failed`. The map is
+  collateral, not a host allowlist: evidence that carries its own chain is
+  judged on that chain alone.
 - `tdxCollateral` (TDX, `tdx` and `az-tdx`): the Intel PCS v4 collateral for
   the quote's platform: the TCB Info for its FMSPC, the TD QE Identity, the
   PCK CRL of the CA that issued its PCK certificate (bodies verbatim, issuer
@@ -441,7 +450,7 @@ If you obtain TEE evidence through your own transport, choose the verifier for
 
 | Expected platform | Function | Collateral |
 | --- | --- | --- |
-| AMD SEV-SNP | `verifySnpEvidence` | AMD CRL |
+| AMD SEV-SNP | `verifySnpEvidence` | AMD CRL; the VCEK for evidence without a chain |
 | Intel TDX | `verifyTdxEvidence` | Intel PCS |
 | Azure SEV-SNP with vTPM | `verifyAzureSnpEvidence` | AMD CRL |
 | Azure TDX with vTPM | `verifyAzureTdxEvidence` | Intel PCS |
