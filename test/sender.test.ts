@@ -181,6 +181,8 @@ test("a sender seals each request to the key anew and names every digest of its 
   assert.notEqual(a, b, "each request encapsulates anew")
   for (const init of r.inits) {
     assert.equal(init.redirect, "manual")
+    assert.equal(init.credentials, "omit")
+    assert.equal(init.referrerPolicy, "no-referrer")
   }
   assert.equal(s.ended, undefined)
 })

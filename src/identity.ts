@@ -1,12 +1,12 @@
 import { subtle } from "./crypto-env.js"
 import {
-  base64UrlToBytes,
   bytesToBase64Url,
   concatBytes,
   constantTimeEqual,
+  strictBase64UrlToBytes,
   utf8ToBytes,
 } from "./base64.js"
-import { C8sVerifyError, fail } from "./errors.js"
+import { C8sVerifyError, fail, quoteWire } from "./errors.js"
 import { NONCE_BYTES } from "./nonce.js"
 import { verifyECDSASignature, type Certificate } from "./x509.js"
 import { XWING_CT_BYTES, XWING_EK_BYTES } from "./xwing.js"
@@ -190,9 +190,11 @@ export function assertTranscriptLength(transcriptHash: Uint8Array): void {
 
 function decodeProofField(value: string): Uint8Array {
   try {
-    return base64UrlToBytes(value)
+    return strictBase64UrlToBytes(value)
   } catch (cause) {
-    fail("identity_binding", "mesh identity proof fields must be base64url", { cause })
+    fail("identity_binding", "mesh identity proof fields must be canonical unpadded base64url", {
+      cause,
+    })
   }
 }
 
@@ -223,7 +225,10 @@ export async function verifyMeshIdentityProof(
 ): Promise<void> {
   assertTranscriptLength(transcriptHash)
   if (proof.algorithm !== IDENTITY_PROOF_ALGORITHM) {
-    fail("identity_binding", `unsupported mesh identity proof algorithm ${proof.algorithm}`)
+    fail(
+      "identity_binding",
+      `unsupported mesh identity proof algorithm ${quoteWire(proof.algorithm)}`,
+    )
   }
 
   if (!constantTimeEqual(decodeProofField(proof.leaf_sha256), await sha256(leaf.der))) {

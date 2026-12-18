@@ -9,6 +9,7 @@ import { dirname, join } from "node:path"
 
 import { C8sClient, type C8sClientOptions, type SnpMinTcb } from "../src/index.js"
 import {
+  injectVerifiers,
   verifyAttestation,
   verifyAttestLB,
   verifyEvidence,
@@ -23,7 +24,13 @@ import type { Evidence } from "../src/evidence-types.js"
 import type { XWingKeyPair } from "../src/keyagreement.js"
 import { collateralNeeded, verifyEnvelope } from "../src/wasm-loader.js"
 import { DEMO_MEASUREMENTS } from "../demo/config.js"
-import { buildBundle, buildLBBundle, loadFixtures, TEST_ROUTE_DIGEST } from "./helpers.js"
+import {
+  acceptingFreshness,
+  buildBundle,
+  buildLBBundle,
+  loadFixtures,
+  TEST_ROUTE_DIGEST,
+} from "./helpers.js"
 import { fixtureCollateral, OCT_2026, pinClock, snpCrl } from "./collateral.js"
 
 pinClock(OCT_2026)
@@ -53,11 +60,13 @@ const TDX = {
   snpCrl: undefined,
   platform: "tdx",
   measurements: [TDX_MRTD],
+  allowIncompleteTdxImage: true,
 }
 const SNP = {
   platform: "snp",
   measurements: DEMO_MEASUREMENTS,
   snpCrl: snpCrl("genoa"),
+  allowUnpinned: true,
 }
 
 const code = (want: C8sErrorCode) => (e: unknown) => e instanceof C8sVerifyError && e.code === want
@@ -107,7 +116,6 @@ async function clientOptions(o: Partial<C8sClientOptions> = {}): Promise<C8sClie
     ...fixtureCollateral(),
     baseUrl: "http://lb.test",
     measurements: DEMO_MEASUREMENTS,
-    requireFreshness: false,
     meshCaPem: (await loadFixtures()).meshCaPem,
     fetch: () => Promise.reject(new Error("no network")),
     ...o,
@@ -221,7 +229,10 @@ test("the client enforces the TDX TCB statuses it validated at construction", as
     platform: "tdx",
   })
   const tdxTcbStatuses: NonNullable<C8sClientOptions["tdxTcbStatuses"]> = ["OutOfDate"]
-  const client = new C8sClient(await clientOptions({ ...TDX, tdxTcbStatuses, fetch }))
+  const client = injectVerifiers(
+    new C8sClient(await clientOptions({ ...TDX, tdxTcbStatuses, fetch })),
+    acceptingFreshness(),
+  )
   tdxTcbStatuses[0] = "UpToDate"
   await assert.rejects(client.attestLB(LEAF), code("tcb_denied"))
 })
@@ -315,7 +326,10 @@ test("a minTcb inherited from a prototype is still enforced", async () => {
 test("the client enforces the minTcb it validated at construction", async () => {
   const minTcb = shifting(HIGH_TCB, "microcode", 255, 0)
   const fetch = lbNode()
-  const client = new C8sClient(await clientOptions({ minTcb, fetch }))
+  const client = injectVerifiers(
+    new C8sClient(await clientOptions({ minTcb, fetch })),
+    acceptingFreshness(),
+  )
   await assert.rejects(client.attestLB(LEAF), code("tcb_denied"))
 })
 
@@ -614,7 +628,10 @@ test("connect keys the session to the session_id it verified", async () => {
       return shifting(bundle, "session_id", verified, "AAAAAAAAAAAAAAAAAAAAAA")
     }
   }
-  const session = await new Shifting(await clientOptions({ fetch })).connect()
+  const session = await injectVerifiers(
+    new Shifting(await clientOptions({ fetch })),
+    acceptingFreshness(),
+  ).connect()
   assert.equal(session.sessionId, verified)
   await assert.rejects(session.fetch("/"), /tunnel closed/)
   assert.deepEqual(headers, [verified])
@@ -630,7 +647,10 @@ test("connect takes the session lifetimes from the bundle, capping the maximum a
       const { bundle } = await buildBundle(base64UrlToBytes(nonce), { clientKeyPair })
       return Response.json({ ...bundle, ...lifetimes })
     }
-    const session = await new C8sClient(await clientOptions({ fetch })).connect()
+    const session = await injectVerifiers(
+      new C8sClient(await clientOptions({ fetch })),
+      acceptingFreshness(),
+    ).connect()
     return [session.maxAgeSeconds, session.idleTtlSeconds]
   }
   assert.deepEqual(await connectWith({}), [5 * 60 * 60, undefined])

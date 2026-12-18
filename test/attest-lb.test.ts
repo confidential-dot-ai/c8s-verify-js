@@ -255,6 +255,7 @@ test("attestLB re-fetches a mismatched route publication and raises the floor", 
   )
   const r = await client.attestLB(LEAF)
   assert.equal(r.routePolicy, "operator-signed")
+  assert.ok(!r.warnings.some((w) => w.includes("route policy is unverified")))
   assert.equal(r.routeRevision, r13.revision)
   assert.equal(r.routeDigest, r13.route_digest)
   assert.deepEqual(client.routeFloor, {
@@ -294,4 +295,34 @@ test("attestLB retries once when the first route publication is below the floor"
     revision: r13.revision,
     digest: r13.route_digest,
   })
+})
+
+test("verifyAttestLB reports leafObserved and warns when the serving leaf was not observed", async () => {
+  const nonce = generateNonce()
+  const { bundle, meshCaPem } = await buildLBBundle(nonce, LEAF)
+  const unobserved = await verifyAttestLB(bundle, nonce, policy(meshCaPem))
+  assert.equal(unobserved.leafObserved, false)
+  assert.ok(unobserved.warnings.some((w) => w.includes("unpinned")))
+
+  const observed = await verifyAttestLB(bundle, nonce, policy(meshCaPem), {
+    observedServingLeafSha256: LEAF,
+  })
+  assert.equal(observed.leafObserved, true)
+  assert.ok(!observed.warnings.some((w) => w.includes("unpinned")))
+})
+
+test("verifyAttestLB rejects padded or non-canonical base64url fields", async () => {
+  const nonce = generateNonce()
+  const { bundle, meshCaPem } = await buildLBBundle(nonce, LEAF)
+  const padded = structuredClone(bundle)
+  padded.serving_leaf_sha256 = `${padded.serving_leaf_sha256}=`
+  await assert.rejects(verifyAttestLB(padded, nonce, policy(meshCaPem)), code("invalid_request"))
+
+  const badTrailing = structuredClone(bundle)
+  // Flip an unused trailing bit on the 43-char base64url encoding of 32 bytes (43 % 4 === 3 -> 2 trailing bits).
+  badTrailing.serving_leaf_sha256 = `${badTrailing.serving_leaf_sha256!.slice(0, -1)}B`
+  await assert.rejects(
+    verifyAttestLB(badTrailing, nonce, policy(meshCaPem)),
+    code("invalid_request"),
+  )
 })

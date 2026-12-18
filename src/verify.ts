@@ -4,17 +4,17 @@
 
 import * as z from "zod/mini"
 import { collateralNeeded, verifyEnvelope } from "./wasm-loader.js"
-import { verifyCertChain, type Certificate, type ChainResult } from "./x509.js"
+import { assertsCA, verifyCertChain, type Certificate, type ChainResult } from "./x509.js"
 import { decodePEM } from "./pem.js"
 import {
   bytesToBase64,
   bytesToHex,
   base64ToBytes,
-  base64UrlToBytes,
   constantTimeEqual,
   hexToBytes,
+  strictBase64UrlToBytes,
 } from "./base64.js"
-import { C8sVerifyError, fail } from "./errors.js"
+import { C8sVerifyError, fail, quoteWire } from "./errors.js"
 import { CALLER_REGISTER_HEX, CANONICAL_REGISTER_HEX } from "./formats.js"
 import { validateNamedPlatform, validatePlatform } from "./platforms.js"
 import type { Evidence, SnpEvidence } from "./evidence-types.js"
@@ -267,15 +267,20 @@ export interface VerifyPolicy {
    * both is rejected. All three registers or none: a partial tuple is
    * rejected rather than partially enforced.
    *
-   * Required for a TDX deployment-class verdict (no `meshCaPem`), where the
-   * measurement policy is the entire anchor; with a pinned mesh CA it is
-   * strongly recommended, and its absence is a prominent warning.
+   * Required for TDX verification unless `allowIncompleteTdxImage: true` is
+   * set, since MRTD alone covers only the TDVF firmware.
    *
    * TDX only — SNP's launch measurement already covers the full image and has
    * no runtime-register equivalent, so combining this with any other platform
    * is rejected rather than silently ignored.
    */
   tdxImage?: TdxImage
+  /**
+   * Allow an MRTD-only TDX policy (`measurements` without `tdxImage` or both
+   * `rtmrs[1]` and `rtmrs[2]`). Default false: incomplete TDX image policies
+   * fail with `measurement_incomplete`, even when `meshCaPem` is pinned.
+   */
+  allowIncompleteTdxImage?: boolean
   /**
    * Accepted route digests, each 64 lowercase hex characters: SHA-256 of a
    * route manifest, as `c8s routes digest` prints it. Optional. When set, a
@@ -502,6 +507,10 @@ export interface AttestationResult extends EvidenceResult {
 
 /** The policy-history judgement; see {@link AttestationResult.verdict}. */
 export type Verdict = "verified" | "partial"
+
+/** Warning added to verdicts whose route digest was not verified by a route policy. */
+export const UNVERIFIED_ROUTE_WARNING =
+  "route policy is unverified: no routeDigests or routeOperatorKeys checked the route manifest the router applied"
 
 /** Fail with `policy_history_unproven` on a `"partial"` verdict. */
 export function requireVerified(result: { verdict: Verdict; notProven?: string[] }): void {
@@ -1410,6 +1419,12 @@ function validatePolicy(policy: VerifyPolicy): CheckedPolicy {
     validateTdxImagePlatform(policy.platform ?? "snp")
     requireTdxImage("tdxImage", policy.tdxImage)
   }
+  if (
+    policy.allowIncompleteTdxImage !== undefined &&
+    typeof policy.allowIncompleteTdxImage !== "boolean"
+  ) {
+    fail("invalid_request", "allowIncompleteTdxImage must be a boolean when set")
+  }
   const routeDigests = copyList(policy.routeDigests)
   validateRouteDigests(routeDigests)
   if (acceptedMeasurements(policy.measurements, policy.tdxImage).length === 0) {
@@ -1513,9 +1528,11 @@ function decodeKeyExchange(
 
   let echoed: Uint8Array
   try {
-    echoed = base64UrlToBytes(fields.nonce)
+    echoed = strictBase64UrlToBytes(fields.nonce)
   } catch (cause) {
-    fail("invalid_request", "attestation bundle nonce is not base64url", { cause })
+    fail("invalid_request", "attestation bundle nonce is not canonical unpadded base64url", {
+      cause,
+    })
   }
   if (!constantTimeEqual(echoed, sentNonce)) {
     fail("nonce_mismatch", "attestation bundle nonce does not match the nonce we sent")
@@ -1524,12 +1541,16 @@ function decodeKeyExchange(
   let decoded: KeyExchangeEcho
   try {
     decoded = {
-      xwingEk: base64UrlToBytes(fields.xwing_ek),
-      xwingCt: base64UrlToBytes(fields.xwing_ct),
-      sessionId: base64UrlToBytes(fields.session_id),
+      xwingEk: strictBase64UrlToBytes(fields.xwing_ek),
+      xwingCt: strictBase64UrlToBytes(fields.xwing_ct),
+      sessionId: strictBase64UrlToBytes(fields.session_id),
     }
   } catch (cause) {
-    fail("invalid_request", "attestation bundle key-exchange fields are not base64url", { cause })
+    fail(
+      "invalid_request",
+      "attestation bundle key-exchange fields are not canonical unpadded base64url",
+      { cause },
+    )
   }
   // Exactly like the nonce echo: a live client sent its own encapsulation key
   // and must see it committed, or the evidence speaks for someone else's
@@ -1584,7 +1605,7 @@ function parseIdentityFields(bundle: AttestationBundle, binding: HandshakeBindin
   if (version !== binding.version) {
     fail(
       "identity_binding",
-      `attestation response has version ${JSON.stringify(version)}, want ${binding.version}`,
+      `attestation response has version ${quoteWire(version)}, want ${binding.version}`,
     )
   }
   const proof = parseIdentityProof(bundle)
@@ -1779,7 +1800,7 @@ function enforceSandboxId(leaf: Certificate, want: string | undefined): string |
       "sandbox_denied",
       got === undefined
         ? "the mesh leaf carries no sandbox ID, but sandboxId is pinned"
-        : `the mesh leaf names sandbox ${JSON.stringify(got)}, not the pinned ${JSON.stringify(want)}`,
+        : `the mesh leaf names sandbox ${quoteWire(got)}, not the pinned ${quoteWire(want)}`,
       {
         details: {
           expected: want,
@@ -1896,8 +1917,8 @@ async function verifyWorkloadPolicy(
   if (policy.workloadName !== undefined && stamp.name !== policy.workloadName) {
     fail(
       "workload_denied",
-      `mesh leaf is stamped for workload ${JSON.stringify(stamp.name)}, not the pinned ` +
-        JSON.stringify(policy.workloadName),
+      `mesh leaf is stamped for workload ${quoteWire(stamp.name)}, not the pinned ` +
+        quoteWire(policy.workloadName),
       {
         details: {
           stamped: stamp.name,
@@ -1977,6 +1998,12 @@ export interface LBAttestationResult extends Omit<
    * a client that reuses it must compare every connection's leaf to it.
    */
   servingLeafSha256: string
+  /**
+   * Whether the caller supplied `observedServingLeafSha256` from its own TLS
+   * connection and it matched the attested leaf. When false, the verdict
+   * proves only the returned evidence and does not pin subsequent traffic.
+   */
+  leafObserved: boolean
 }
 
 export interface AttestLBOptions {
@@ -2034,9 +2061,16 @@ export async function verifyAttestLBWith(
     },
     opts.live === true,
   )
+  const leafObserved = opts.observedServingLeafSha256 !== undefined
+  if (!leafObserved) {
+    verdict.warnings.push(
+      "serving leaf was not observed on this connection (unpinned): attest-lb does not protect traffic unless the caller pins servingLeafSha256 on every TLS connection",
+    )
+  }
   return {
     ...verdict,
     servingLeafSha256: bytesToHex(servingLeafSha256),
+    leafObserved,
   }
 }
 
@@ -2059,12 +2093,16 @@ function decodeServingLeaf(
   let echoed: Uint8Array
   let named: Uint8Array
   try {
-    echoed = base64UrlToBytes(fields.data.nonce)
-    named = base64UrlToBytes(fields.data.serving_leaf_sha256)
+    echoed = strictBase64UrlToBytes(fields.data.nonce)
+    named = strictBase64UrlToBytes(fields.data.serving_leaf_sha256)
   } catch (cause) {
-    fail("invalid_request", "attest-lb bundle nonce or serving_leaf_sha256 is not base64url", {
-      cause,
-    })
+    fail(
+      "invalid_request",
+      "attest-lb bundle nonce or serving_leaf_sha256 is not canonical unpadded base64url",
+      {
+        cause,
+      },
+    )
   }
   if (!constantTimeEqual(echoed, sentNonce)) {
     fail("nonce_mismatch", "attestation bundle nonce does not match the nonce we sent")
@@ -2082,7 +2120,7 @@ function decodeServingLeaf(
   if (frontDoorMode !== "ta" && frontDoorMode !== "acme") {
     fail(
       "identity_binding",
-      `attest-lb requires a TEE-held serving key (front-door mode ta or acme), got ${JSON.stringify(frontDoorMode)}`,
+      `attest-lb requires a TEE-held serving key (front-door mode ta or acme), got ${quoteWire(frontDoorMode)}`,
     )
   }
   return {
@@ -2131,8 +2169,8 @@ async function verifyBundle(
   if (generation !== undefined && declared !== generation) {
     fail(
       "verification_failed",
-      `attestation bundle declares SNP generation ${JSON.stringify(declared)}, ` +
-        `not the pinned ${JSON.stringify(generation)}`,
+      `attestation bundle declares SNP generation ${quoteWire(declared)}, ` +
+        `not the pinned ${quoteWire(generation)}`,
       {
         details: {
           declared,
@@ -2151,7 +2189,7 @@ async function verifyBundle(
   ) {
     fail(
       "verification_failed",
-      `attestation bundle declares no SNP generation: ${JSON.stringify(declared)}`,
+      `attestation bundle declares no SNP generation: ${quoteWire(declared)}`,
     )
   }
   const result = await verifyHardware(verifiers, {
@@ -2195,6 +2233,11 @@ async function verifyBundle(
   // Only a live check binds the quote to this nonce: a saved bundle may
   // predate a policy the operator pushed since.
   const fresh = requireFreshness && live
+  if (isSnpPlatform(wantPlatform) && collateral.minTcb === undefined) {
+    warnings.push(
+      "no SEV-SNP minTcb floor set: platform firmware SPLs were not checked against a minimum TCB",
+    )
+  }
   const notProven =
     rtmr3 === undefined
       ? []
@@ -2211,29 +2254,34 @@ async function verifyBundle(
         )
 
   // On TDX, MRTD covers only the TDVF firmware — the guest kernel and rootfs
-  // live in RTMR[1]/RTMR[2] — so without the tdxImage tuple the measurement
-  // policy is not platform-complete. A derived-CA (deployment-class) verdict
-  // rests entirely on the measurement policy identifying the deployment, so
-  // there the incomplete policy is rejected outright; with a pinned mesh CA
-  // cluster identity does not depend on the measurement pins, so the gap is a
-  // prominent warning instead.
+  // live in RTMR[1]/RTMR[2] — so without the tdxImage tuple (or both manual
+  // image registers) the measurement policy is not platform-complete. Fail
+  // closed unless the caller explicitly opts in with allowIncompleteTdxImage.
   if (isTdxPlatform(wantPlatform) && !imageComplete(policy.tdxImage, registers)) {
-    if (policy.meshCaPem === undefined) {
+    if (policy.allowIncompleteTdxImage !== true) {
       fail(
         "measurement_incomplete",
-        "TDX deployment-class verdict requires a platform-complete image pin: MRTD alone " +
-          "covers only the TDVF firmware, leaving the guest kernel and rootfs (RTMR[1]/" +
-          "RTMR[2]) unmeasured, so `measurements` is not a complete TDX image policy. Pass " +
+        "TDX verification requires a platform-complete image pin: MRTD alone covers only " +
+          "the TDVF firmware, leaving the guest kernel and rootfs (RTMR[1]/RTMR[2]) " +
+          "unmeasured, so `measurements` is not a complete TDX image policy. Pass " +
           "tdxImage with the mrtd+rtmr1+rtmr2 tuple from the image build's manifest (see " +
-          "parseImageManifest), or pin meshCaPem for a specific-cluster verdict",
+          "parseImageManifest), or set allowIncompleteTdxImage: true to opt in",
       )
     }
     warnings.push(
       "TDX measurement policy is not platform-complete: only MRTD (and optionally RTMR[3]) " +
         "is pinned, not RTMR[1]/RTMR[2], so the guest kernel and rootfs are not covered by " +
-        "the image pin; cluster identity rests on the meshCaPem pin alone. Pass tdxImage " +
-        "with the mrtd+rtmr1+rtmr2 tuple from the image build's manifest to close the gap",
+        "the image pin. Pass tdxImage with the mrtd+rtmr1+rtmr2 tuple from the image " +
+        "build's manifest to close the gap",
     )
+  }
+  if (isSnpPlatform(wantPlatform) && collateral.minTcb === undefined) {
+    warnings.push(
+      "no SEV-SNP minTcb floor set: platform firmware SPLs were not checked against a minimum TCB",
+    )
+  }
+  if (routeDigests === undefined) {
+    warnings.push(UNVERIFIED_ROUTE_WARNING)
   }
 
   const verdict: BundleVerdict = {
@@ -2331,6 +2379,12 @@ export async function routerDigest(
       failure = e
       continue
     }
+    if (assertsCA(chain.leaf)) {
+      fail(
+        "cert_chain",
+        "router leaf certificate asserts basicConstraints cA=TRUE and cannot be used as a leaf",
+      )
+    }
     return stampedDigest(chain.leaf)?.slice() ?? new Uint8Array(0)
   }
   throw failure
@@ -2360,9 +2414,15 @@ export interface VerifyEvidenceOptions {
   measurements?: string[]
   /**
    * raw bytes the freshness anchor must equal (e.g. SHA-384(pubkey ‖ nonce));
-   * when provided, a mismatch fails closed: the hardware quote's report_data.
+   * required unless `allowUnpinned` is true. Must be a non-empty `Uint8Array`.
+   * Shorter values are zero-padded to the report field.
    */
   expectedReportData?: Uint8Array
+  /**
+   * Allow omitting `measurements`/`tdxImage` or `expectedReportData` (default
+   * false). When false, missing either fails with `invalid_request`.
+   */
+  allowUnpinned?: boolean
   /** default "snp"; set "tdx" for bare-metal Intel TDX DCAP evidence */
   platform?: string
   /**
@@ -2528,6 +2588,31 @@ export async function verifyEvidenceWith(
   const allow = acceptedMeasurements(opts.measurements, opts.tdxImage).map((m) => m.toLowerCase())
   const collateral = validateCollateralPolicy(wantPlatform, opts)
   const expected = opts.expectedReportData
+  if (expected !== undefined) {
+    if (!(expected instanceof Uint8Array)) {
+      fail("invalid_request", "expectedReportData must be a Uint8Array")
+    }
+    if (expected.length === 0) {
+      fail("invalid_request", "expectedReportData must not be empty")
+    }
+  }
+  if (opts.allowUnpinned !== undefined && typeof opts.allowUnpinned !== "boolean") {
+    fail("invalid_request", "allowUnpinned must be a boolean when set")
+  }
+  if (opts.allowUnpinned !== true) {
+    if (allow.length === 0) {
+      fail(
+        "invalid_request",
+        "verifyEvidence requires measurements (or tdxImage on TDX) unless allowUnpinned is true",
+      )
+    }
+    if (expected === undefined) {
+      fail(
+        "invalid_request",
+        "verifyEvidence requires expectedReportData unless allowUnpinned is true",
+      )
+    }
+  }
 
   const result = await verifyHardware(verifiers, {
     ...collateral,
@@ -2588,6 +2673,11 @@ export async function verifyEvidenceWith(
   } else {
     warnings.push(
       "no expectedReportData provided — report_data freshness/key binding was not verified",
+    )
+  }
+  if (isSnpPlatform(wantPlatform) && collateral.minTcb === undefined) {
+    warnings.push(
+      "no SEV-SNP minTcb floor set: platform firmware SPLs were not checked against a minimum TCB",
     )
   }
   const notProven =

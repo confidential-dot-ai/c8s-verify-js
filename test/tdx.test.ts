@@ -30,9 +30,13 @@ function verifyEvidence(evidence: Evidence, opts: VerifyEvidenceOptions) {
     tdx
       ? {
           tdxCollateral: TDX_COLLATERAL,
+          allowUnpinned: true,
           ...opts,
         }
-      : opts,
+      : {
+          allowUnpinned: true,
+          ...opts,
+        },
   )
 }
 
@@ -312,7 +316,15 @@ test("verifyTdxEvidence matches TDX image and deployment checks and missing-pin 
     tdxImage: TDX_IMAGE,
     expectedRtmr3: TDX_RTMR3,
   }
-  for (const options of [{}, pinned]) {
+  for (const options of [
+    {
+      allowUnpinned: true,
+    },
+    {
+      ...pinned,
+      allowUnpinned: true,
+    },
+  ]) {
     assert.deepEqual(
       await verifyTdxEvidence(evidence, {
         tdxCollateral: TDX_COLLATERAL,
@@ -327,6 +339,7 @@ test("verifyTdxEvidence matches TDX image and deployment checks and missing-pin 
   await assert.rejects(
     verifyTdxEvidence(evidence, {
       tdxCollateral: TDX_COLLATERAL,
+      allowUnpinned: true,
       expectedRtmr3: "ff".repeat(48),
     }),
     (e: unknown) => e instanceof C8sVerifyError && e.code === "rtmr3_denied",

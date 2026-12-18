@@ -237,7 +237,7 @@ test("a self-signed genesis accepting an unbound Trust Authority image is refuse
   )
   await assert.rejects(
     derive(f, at, undefined, pem(operator)),
-    deniedWith(/entry unbound leaves RTMR\[1\] or RTMR\[2\] unpinned, or binds no launch file/),
+    deniedWith(/entry "unbound" leaves RTMR\[1\] or RTMR\[2\] unpinned, or binds no launch file/),
   )
 })
 
@@ -426,7 +426,7 @@ test("a refresh that finishes after a newer one does not roll the kept chain bac
   assert.ok(kept.chain === head)
 })
 
-test("connect judges the evidence's age on the local clock, not on at", async () => {
+test("connect refuses at, and attestLB judges evidence age on the local clock, not on at", async () => {
   const { at } = await recorded()
   const client = new C8sClient({
     baseUrl: "https://router.test",
@@ -435,7 +435,14 @@ test("connect judges the evidence's age on the local clock, not on at", async ()
     at,
     fetch: await served(),
   })
-  await assert.rejects(client.connect(), deniedWith(/more than 1800s/))
+  await assert.rejects(
+    client.connect(),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "invalid_request" &&
+      e.message.includes("at is not allowed on connect()"),
+  )
+  await assert.rejects(client.attestLB(), deniedWith(/more than 1800s/))
 })
 
 // The fixture TD's Intel collateral, current at OCT_2026.
@@ -1071,16 +1078,19 @@ test("taImages requires operatorKeys", async () => {
   )
 })
 
-// taImages derives meshCaPem from the chain at connect, so a recorded-evidence
-// client may still turn freshness off.
-test("a taImages client accepts requireFreshness:false", async () => {
-  const client = new C8sClient({
-    baseUrl: PREFIX,
-    taImages: await read("ta-images.json"),
-    operatorKeys: await read("operator-keys.pem"),
-    requireFreshness: false,
-  })
-  assert.equal(client.policy.requireFreshness, false)
+test("a taImages client refuses requireFreshness:false", async () => {
+  const taImages = await read("ta-images.json")
+  const operatorKeys = await read("operator-keys.pem")
+  assert.throws(
+    () =>
+      new C8sClient({
+        baseUrl: PREFIX,
+        taImages,
+        operatorKeys,
+        requireFreshness: false,
+      }),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+  )
 })
 
 test("a launch file taImages pins must be the accepted build's", async () => {
@@ -1580,4 +1590,62 @@ test("chainFloor option validation on C8sClient", async () => {
       JSON.stringify(bad),
     )
   }
+})
+
+test("taImages carrying approver_key is refused with invalid_request", async () => {
+  const doc = JSON.parse(await read("ta-images.json"))
+  delete doc.measurements[0].launch_file
+  delete doc.measurements[0].launch_file_digest
+  doc.measurements[0].approver_key = "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n"
+  const taImagesJson = JSON.stringify(doc)
+  const operatorKeys = await read("operator-keys.pem")
+  const isInvalid = (e: unknown) =>
+    e instanceof C8sVerifyError &&
+    e.code === "invalid_request" &&
+    e.message.includes("approver_key")
+  assert.throws(
+    () =>
+      new C8sClient({
+        baseUrl: PREFIX,
+        taImages: taImagesJson,
+        operatorKeys,
+      }),
+    isInvalid,
+  )
+  const parsed = parseImages(taImagesJson, "taImages")
+  await assert.rejects(derive(await served(), (await recorded()).at, parsed), isInvalid)
+})
+
+test("published fetches omit credentials, drop referrer, and refuse redirects", async () => {
+  const seen: RequestInit[] = []
+  const base = await served()
+  const spy: typeof fetch = (input, init) => {
+    seen.push(init ?? {})
+    return base(input, init)
+  }
+  await derive(spy, (await recorded()).at)
+  assert.ok(seen.length >= 2)
+  for (const init of seen) {
+    assert.equal(init.redirect, "manual")
+    assert.equal(init.credentials, "omit")
+    assert.equal(init.referrerPolicy, "no-referrer")
+  }
+})
+
+test("oversized wire strings in published documents produce bounded quoted error messages", async () => {
+  const huge = "x".repeat(1 << 20)
+  const { at } = await recorded()
+  const f = await served((name, page) => {
+    if (name !== "ca-evidence.json") {
+      return page
+    }
+    const ev = JSON.parse(page) as Record<string, unknown>
+    ev.cluster = huge
+    return JSON.stringify(ev)
+  })
+  await assert.rejects(
+    derive(f, at),
+    (e: unknown) =>
+      e instanceof C8sVerifyError && e.code === "published_denied" && e.message.length < 300,
+  )
 })

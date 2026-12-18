@@ -15,7 +15,7 @@ import { sha256, sha384 } from "@noble/hashes/sha2.js"
 import { parse as parseYaml } from "yaml"
 import { bytesToHex, concatBytes, hexToBytes, utf8ToBytes } from "./base64.js"
 import { subtle } from "./crypto-env.js"
-import { C8sVerifyError, fail } from "./errors.js"
+import { C8sVerifyError, fail, quoteWire } from "./errors.js"
 import { CANONICAL_REGISTER_HEX } from "./formats.js"
 import type { TdxImage } from "./manifest.js"
 import { readCapped } from "./body.js"
@@ -40,6 +40,7 @@ import {
   checkEvidence,
   MAX_AGE,
   readEvidence,
+  rejectTaApproverKey,
   verifyTAEvidence,
   type CAEvidence,
 } from "./ta-evidence.js"
@@ -221,7 +222,7 @@ export function parseImages(doc: string | Uint8Array, at: string): ImagePin[] {
     ])
     const version = str(top("schema_version"), "schema_version")
     if (!["1", "2", "3"].includes(version)) {
-      throw new Error(`schema_version ${version}`)
+      throw new Error(`schema_version ${quoteWire(version)}`)
     }
     if (str(top("tee"), "tee") !== "tdx") {
       fail("unsupported", `${at}: only a tdx measurements document is supported`)
@@ -414,7 +415,7 @@ async function apply(state: State | undefined, entry: SignedEntry): Promise<Stat
       denied("entry 0 must be a genesis at seq 0")
     }
     if (!LABEL.test(b.cluster)) {
-      denied(`cluster ${JSON.stringify(b.cluster)} is not an RFC1123 label`)
+      denied(`cluster ${quoteWire(b.cluster)} is not an RFC1123 label`)
     }
     const get = payload(["endpoints", "members", "operator_keys", "ca_key", "accepted"])
     const { endpoints, memberKeys, operatorPem, caPem } = decoding(at, () => ({
@@ -449,7 +450,7 @@ async function apply(state: State | undefined, entry: SignedEntry): Promise<Stat
     return next
   }
   if (b.cluster !== state.cluster) {
-    denied(`entry of cluster ${b.cluster}, not ${state.cluster}`)
+    denied(`entry of cluster ${quoteWire(b.cluster)}, not ${quoteWire(state.cluster)}`)
   }
   const head = state.hashes[state.seq]
   if (b.seq !== state.seq + 1 || b.prev !== head) {
@@ -516,7 +517,7 @@ async function apply(state: State | undefined, entry: SignedEntry): Promise<Stat
       )
       const unbound = nodes.find((image) => seedOf(image) === undefined)
       if (unbound !== undefined) {
-        denied(`${at}: entry ${JSON.stringify(unbound.name)} binds no launch`)
+        denied(`${at}: entry ${quoteWire(unbound.name)} binds no launch`)
       }
       next.nodes = nodes
       break
@@ -530,10 +531,10 @@ async function apply(state: State | undefined, entry: SignedEntry): Promise<Stat
         decoding(at, () => hash(sealed, "sealed"))
       }
       if (!canonicalSecretPath(path)) {
-        denied(`${at}: secret path ${JSON.stringify(path)} is not canonical`)
+        denied(`${at}: secret path ${quoteWire(path)} is not canonical`)
       }
       if (deletes && !state.secrets.has(path)) {
-        denied(`${at}: no secret at ${path} to delete`)
+        denied(`${at}: no secret at ${quoteWire(path)} to delete`)
       }
       next.secrets = new Set(state.secrets)
       if (deletes) {
@@ -559,11 +560,11 @@ function checkEndpoints(endpoints: string[]): void {
     const [, host, port] = /^([^:]*):([0-9]+)$/.exec(endpoint) ?? []
     const dns = host?.length <= 253 && host.split(".").every((label) => LABEL.test(label))
     if (!(IPV4.test(host ?? "") || dns) || !(Number(port) > 0 && Number(port) < 65536)) {
-      denied(`genesis endpoint ${JSON.stringify(endpoint)} is not <IPv4 or DNS name>:<port>`)
+      denied(`genesis endpoint ${quoteWire(endpoint)} is not <IPv4 or DNS name>:<port>`)
     }
     const dialled = `${host}:${Number(port)}`
     if (seen.has(dialled)) {
-      denied(`genesis endpoint ${JSON.stringify(endpoint)} is listed twice`)
+      denied(`genesis endpoint ${quoteWire(endpoint)} is listed twice`)
     }
     seen.add(dialled)
   }
@@ -613,7 +614,7 @@ function acceptedImages(value: JsonValue | undefined, at: string): TAImage[] {
   const images: TAImage[] = []
   for (const b of builds) {
     if (!SEMVER.test(b.version)) {
-      denied(`${at}: build version ${b.version} is not a semantic version`)
+      denied(`${at}: build version ${quoteWire(b.version)} is not a semantic version`)
     }
     const pins = parseImages(b.measurements, `${at}: build ${b.version}`)
     // taidentity.CheckPins: a Trust Authority is pinned to its image and the
@@ -626,7 +627,7 @@ function acceptedImages(value: JsonValue | undefined, at: string): TAImage[] {
     if (!pins.every(bound)) {
       const name = pins.find((image) => !bound(image))?.name
       denied(
-        `${at}: build ${b.version} entry ${name} leaves RTMR[1] or RTMR[2] unpinned, or binds no launch file or another one`,
+        `${at}: build ${b.version} entry ${quoteWire(name)} leaves RTMR[1] or RTMR[2] unpinned, or binds no launch file or another one`,
       )
     }
     if (images.length > 0 && pins[0].launchFile !== images[0].launchFile) {
@@ -654,6 +655,8 @@ async function getBytes(f: typeof fetch, url: string, max: number): Promise<Uint
       // The endpoints are fixed paths of the router: a redirect is refused as
       // any other status. Not "error", which Workers rejects without a flag.
       redirect: "manual",
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
     })
   } catch (e) {
     throw new C8sVerifyError("published_denied", `GET ${url} failed`, {
@@ -862,6 +865,7 @@ export async function publishedPolicy(
   chainFloor?: ChainFloor,
 ): Promise<PublishedPolicy> {
   const floor = parseChainFloor(chainFloor)
+  rejectTaApproverKey(taImages)
   const clock = typeof now === "function" ? now : () => now
   // Each answer is one the cache committed: a check that another committed
   // ahead of extends what that one kept, so it never answers from a head
@@ -897,7 +901,7 @@ export async function publishedPolicy(
   const node = state.nodes[0]
   const nodeSeed = seedOf(node)
   if (node.rtmr1 === undefined || node.rtmr2 === undefined || nodeSeed === undefined) {
-    denied(`node image ${JSON.stringify(node.name)} leaves RTMR[1] or RTMR[2] unpinned`)
+    denied(`node image ${quoteWire(node.name)} leaves RTMR[1] or RTMR[2] unpinned`)
   }
   const seed = seedAllowlist(state)
   return {

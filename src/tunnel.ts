@@ -9,7 +9,7 @@
 
 import { randomBytes, subtle } from "./crypto-env.js"
 import { bytesToBase64Url, bytesToUtf8, concatBytes, utf8ToBytes } from "./base64.js"
-import { C8sVerifyError, fail } from "./errors.js"
+import { C8sVerifyError, fail, quoteWire } from "./errors.js"
 import {
   checkExpect,
   decodeResponseHead,
@@ -548,7 +548,7 @@ export interface TunnelOptions {
   seal?: (plaintext: Uint8Array, requestId: Uint8Array, timestamp: bigint) => Promise<SealedRequest>
   /** Bytes `seal` puts before the session layout of a request body. */
   sealedPrefixBytes?: number
-  /** The `redirect` mode of every tunnel POST; default the runtime's. */
+  /** The `redirect` mode of every tunnel POST; default `"manual"`. */
   redirect?: RequestRedirect
   /** Unix seconds from which the session is erased. */
   expiresAt: number
@@ -585,7 +585,7 @@ export class Tunnel {
   private readonly onEnd?: () => void
   private readonly seal?: TunnelOptions["seal"]
   private readonly sealedPrefixBytes: number
-  private readonly redirect?: RequestRedirect
+  private readonly redirect: RequestRedirect
   private secret?: CryptoKey
   private endedBy?: string
   private _expect?: Expect
@@ -610,7 +610,7 @@ export class Tunnel {
     this.secret = o.requestSecret
     this.seal = o.seal
     this.sealedPrefixBytes = o.sealedPrefixBytes ?? 0
-    this.redirect = o.redirect
+    this.redirect = o.redirect ?? "manual"
     this.expiresAt = o.expiresAt
     this.followDigests = o.followDigests === true
     this.now = o.now ?? (() => Date.now() / 1000)
@@ -722,7 +722,7 @@ export class Tunnel {
   /** Seal one request without sending it; see `Session.prepare`. */
   async prepare(path: string, init: RequestInit = {}): Promise<PreparedRequest> {
     if (typeof path !== "string" || !path.startsWith("/")) {
-      fail("invalid_request", `request path must start with "/", got ${JSON.stringify(path)}`)
+      fail("invalid_request", `request path must start with "/", got ${quoteWire(path)}`)
     }
     const method = (init.method ?? "GET").toUpperCase()
     const body =
@@ -781,9 +781,9 @@ export class Tunnel {
       },
       body: sealed.body,
       signal,
-      ...(this.redirect !== undefined && {
-        redirect: this.redirect,
-      }),
+      redirect: this.redirect,
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
     })
     if (res.status !== 200) {
       const err = await this.outerError(res)
