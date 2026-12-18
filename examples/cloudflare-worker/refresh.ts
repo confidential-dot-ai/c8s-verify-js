@@ -8,8 +8,10 @@ export interface Refresher {
   get(key: string): Promise<string | undefined>;
   delete(key: string): Promise<void>;
   store(record: KeyRecord): Promise<void>;
-  /** Run a verified handshake and return its key record. */
+  /** Run a verified handshake and return its key record, signed. */
   handshake(): Promise<KeyRecord>;
+  /** Whether a stored record may stay in use: it parses, its lifetime is bounded, and its signature verifies. */
+  valid(raw: string): Promise<boolean>;
   /** The clock, in Unix seconds. */
   now(): number;
 }
@@ -18,14 +20,14 @@ export interface Refresher {
 export type Outcome = "handshake" | "kept";
 
 /**
- * One run: replace the stored record when absent, nearing expiry, retired, or
- * signalled for any digest change, then drop the signals it answered. The
+ * One run: replace the stored record when absent, invalid, nearing expiry,
+ * retired, or signalled for any digest change, then drop the signals it answered. The
  * stored record is replaced only by one a full attested handshake verified: a
  * failed handshake leaves it, and the signals, for the next run.
  */
 export async function refresh(r: Refresher): Promise<Outcome> {
   const rawRecord = await r.get(KEY_KEY);
-  const record = parseRecord(rawRecord);
+  const record = rawRecord !== undefined && (await r.valid(rawRecord)) ? parseRecord(rawRecord) : undefined;
   const rawRetired = await r.get(RETIRED_KEY);
   const rawSignal = await r.get(SIGNAL_KEY);
   const retired = aboutRecord(record, parseSignal(rawRetired)) !== undefined;

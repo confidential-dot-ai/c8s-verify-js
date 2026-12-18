@@ -1,7 +1,7 @@
 // The KV values tunnel-worker.ts reads and refresh-key.ts writes. It imports
 // nothing, so the Worker, the refresher and the tests share it.
 
-/** Holds a key record. It holds no secret, but whoever writes it picks the key the Worker seals to. */
+/** Holds a signed key record. It holds no secret; the Worker uses it only if signed with the refresher's key. */
 export const KEY_KEY = "c8s:key";
 /** Holds a digest {@link Signal}, the Worker's note to the refresher. */
 export const SIGNAL_KEY = "c8s:signal";
@@ -81,6 +81,8 @@ export interface KeyRecord {
   /** Router digests, hex, the handshake verified. */
   routerDigests: string[];
   expiresAt: number;
+  /** Ed25519 signature by the refresher's record key, base64url. */
+  signature?: string;
 }
 
 /** What the Worker learned about the record in KV, for the refresher to act on. */

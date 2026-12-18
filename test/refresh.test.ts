@@ -5,6 +5,8 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 
 import { refresh } from "../examples/cloudflare-worker/refresh.js"
+import { bytesToBase64Url } from "../src/base64.js"
+import { signKeyRecord, verifyKeyRecord } from "../src/router-key.js"
 import {
   KEY_KEY,
   RETIRED_KEY,
@@ -36,8 +38,11 @@ const fresh = (): KeyRecord => ({
   expiresAt: NOW + 7200,
 })
 
-/** A refresher over KV holding `values`. */
-function refresher(values: Record<string, unknown>) {
+/** A refresher over KV holding `values`; `valid` checks a stored record, every one by default. */
+function refresher(
+  values: Record<string, unknown>,
+  valid: (raw: string) => Promise<boolean> = () => Promise.resolve(true),
+) {
   const kv = new Map(
     Object.entries(values).map(([k, v]) => [k, typeof v === "string" ? v : JSON.stringify(v)]),
   )
@@ -58,6 +63,7 @@ function refresher(values: Record<string, unknown>) {
       calls.handshakes++
       return Promise.resolve(fresh())
     },
+    valid,
     now: () => NOW + 60,
   }
   const stored = () => JSON.parse(kv.get(KEY_KEY) ?? "null") as KeyRecord | null
@@ -266,5 +272,73 @@ test("key-store helpers validate https URLs and persisted chain floors", () => {
     }),
   ]) {
     assert.throws(() => parseChainFloor(bad), /invalid chain floor/, bad)
+  }
+})
+
+test("refresh replaces a stored record the record check refuses, and keeps one it accepts", async () => {
+  const pair = (await crypto.subtle.generateKey(
+    {
+      name: "Ed25519",
+    },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair
+  const recordKey = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey))
+  const valid = async (raw: string) => {
+    try {
+      await verifyKeyRecord(JSON.parse(raw), {
+        recordKey,
+        now: () => NOW + 60,
+      })
+      return true
+    } catch {
+      return false
+    }
+  }
+  const real = (expiresAt: number) => ({
+    ...record(),
+    version: 1 as const,
+    keyId: bytesToBase64Url(new Uint8Array(16).fill(7)),
+    xwingEk: bytesToBase64Url(new Uint8Array(1216).fill(9)),
+    expiresAt,
+  })
+  const kept = await signKeyRecord(real(NOW + 3600), pair.privateKey)
+  const { r, calls } = refresher(
+    {
+      [KEY_KEY]: kept,
+    },
+    valid,
+  )
+  assert.equal(await refresh(r), "kept")
+  assert.equal(calls.handshakes, 0)
+
+  const { privateKey: otherKey } = (await crypto.subtle.generateKey(
+    {
+      name: "Ed25519",
+    },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair
+  for (const [name, value] of [
+    ["an over-long record", await signKeyRecord(real(NOW + 10 * 365 * 86400), pair.privateKey)],
+    ["an unsigned record", real(NOW + 3600)],
+    ["a record signed by another key", await signKeyRecord(real(NOW + 3600), otherKey)],
+    [
+      "an altered record",
+      {
+        ...kept,
+        expiresAt: NOW + 3000,
+      },
+    ],
+  ] as const) {
+    const { r, calls, stored } = refresher(
+      {
+        [KEY_KEY]: value,
+      },
+      valid,
+    )
+    assert.equal(await refresh(r), "handshake", name)
+    assert.equal(calls.handshakes, 1, name)
+    assert.deepEqual(stored(), fresh(), name)
   }
 })
