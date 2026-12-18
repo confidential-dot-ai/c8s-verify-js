@@ -225,16 +225,16 @@ authenticated: anything on the path to the router could have sent it.
 - **Upgrade order.** On first setup, upgrade the router first: a router
   without router keys leaves `router_key` out of the bundle, and the
   refresher's `connect` fails with `key_binding`. Then deploy the Worker, then
-  the refresher. A Worker that requires signed records answers
-  `record_invalid` until the refresher stores a signed one, which it does on
-  its next run.
+  the refresher. The Worker answers `record_missing` until the refresher
+  stores the first record.
 - **Migrating live senders.** The report data commits the router key, so a
   refresher and a router fail every handshake when only one of them follows
-  that rule. Until both do, the refresher cannot replace the record, and a
-  router restart ends the stored key: senders answer `sender_ended` until a
-  new record lands. Upgrade the router and the refresher together, run the
-  refresher once, and check that a sealed request returns `200` before you
-  send traffic again.
+  that rule. A Worker that requires signed records refuses an unsigned one,
+  and an older Worker refuses a signed one, both with `record_invalid`. Stop
+  traffic, then upgrade the router, deploy the Worker with
+  `RECORD_PUBLIC_KEY`, and upgrade the refresher with the matching
+  `RECORD_SIGNING_KEY`. Run the refresher once, wait out KV propagation, and
+  check that a sealed request returns `200` before you send traffic again.
 
 ## Liveness gate only
 
