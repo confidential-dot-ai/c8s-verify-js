@@ -1,4 +1,4 @@
-import { test, type TestContext } from "node:test"
+import { mock, test, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import { createHash, generateKeyPairSync, sign, X509Certificate } from "node:crypto"
 import { readFile } from "node:fs/promises"
@@ -119,6 +119,28 @@ test("a router's publication pins the check its recorded bundle passes", async (
 
 const deniedWith = (pattern: RegExp) => (e: unknown) =>
   e instanceof C8sVerifyError && e.code === "published_denied" && pattern.test(e.message)
+
+test("evidence age is judged on the clock read after the log is fetched", async (t) => {
+  const { at } = await recorded()
+  pinClock(at, t)
+  const f = await served()
+  const late: typeof fetch = async (input, init) => {
+    // The router holds the log answer past the evidence's maximum age.
+    mock.timers.setTime(at.getTime() + 31 * 60_000)
+    return f(input, init)
+  }
+  await assert.rejects(
+    publishedPolicy(
+      verifiersOf({}),
+      late,
+      PREFIX,
+      await taImages(),
+      await read("operator-keys.pem"),
+      RECORDED,
+    ),
+    deniedWith(/evidence was taken \d+s ago/),
+  )
+})
 
 test("an entry whose signature does not verify fails the chain", async () => {
   const { at } = await recorded()

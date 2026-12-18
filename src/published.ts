@@ -714,27 +714,28 @@ async function refresh(
   operatorKeys: string,
   collateral: CollateralPolicy,
   kept: PublishedCache,
-  now: Date,
+  now: () => Date,
   renew: boolean,
 ): Promise<{ chain: Chain; ca: Uint8Array; committed: boolean }> {
   const start = { ...kept }
   // A kept chain keeps its genesis, so only a new one needs the keys.
   const trusted = start.chain === undefined ? await parseKeys(operatorKeys, "operatorKeys") : []
   const chain = await readChain(f, url, trusted, start.chain)
-  // Evidence age is judged on this clock, as checkEvidence judges it.
+  // Evidence age is judged on the clock read after the fetch it follows, as
+  // checkEvidence judges it, so a slow answer cannot stretch it.
   let evidence = start.evidence
   if (
     evidence === undefined ||
     start.accepted !== chain.state.accepted ||
-    Math.floor(now.getTime() / 1000) - evidence.issuedAt > (renew ? REVERIFY_AGE : MAX_AGE)
+    Math.floor(now().getTime() / 1000) - evidence.issuedAt > (renew ? REVERIFY_AGE : MAX_AGE)
   ) {
     evidence = readEvidence(await getBytes(f, `${url}/ca-evidence`, MAX_EVIDENCE_BYTES))
-    const { reportData } = checkEvidence(chain.state, evidence, now)
+    const { reportData } = checkEvidence(chain.state, evidence, now())
     await verifyTAEvidence(verifiers, chain.state, taImages, evidence, reportData, collateral)
   }
   // Kept evidence skips the quote check while the chain accepts the same
   // builds, but must still bind to this chain and stay fresh.
-  const { ca } = checkEvidence(chain.state, evidence, now)
+  const { ca } = checkEvidence(chain.state, evidence, now())
   const committed = kept.chain === start.chain && kept.evidence === start.evidence
   if (committed) {
     kept.chain = chain
@@ -757,7 +758,8 @@ async function refresh(
  * CA key against the Trust Authority images the caller accepts, then derive
  * the router check's pins (c8s verify --ta-images): the evidence's mesh CA,
  * the chain's node image and allowlist history, its allowlist and its route
- * digest. `url` is the router's /.well-known/c8s prefix.
+ * digest. `url` is the router's /.well-known/c8s prefix. `now` is a fixed
+ * time or a clock, read after each fetch; default the system clock.
  */
 export async function publishedPolicy(
   verifiers: Verifiers,
@@ -767,15 +769,26 @@ export async function publishedPolicy(
   operatorKeys: string,
   collateral: CollateralPolicy = {},
   kept: PublishedCache = {},
-  now = new Date(),
+  now: Date | (() => Date) = () => new Date(),
 ): Promise<PublishedPolicy> {
+  const clock = typeof now === "function" ? now : () => now
   // Each answer is one the cache committed: a check that another committed
   // ahead of extends what that one kept, so it never answers from a head
   // older than, or diverging from, the cache's.
   let checked
   let renew = true
   do {
-    checked = await refresh(verifiers, f, url, taImages, operatorKeys, collateral, kept, now, renew)
+    checked = await refresh(
+      verifiers,
+      f,
+      url,
+      taImages,
+      operatorKeys,
+      collateral,
+      kept,
+      clock,
+      renew,
+    )
     renew = false
   } while (!checked.committed)
   const { state, policies } = checked.chain
