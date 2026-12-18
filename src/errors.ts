@@ -44,6 +44,11 @@ export type C8sErrorCode =
   | "cert_chain"
   | "identity_binding"
   | "key_binding"
+  // A key record a sender may not use: it expires further ahead than a record
+  // lasts, the clock is not a finite number, or a required signature is
+  // missing or does not verify. details.reason: "lifetime", "clock",
+  // "unsigned" or "signature".
+  | "key_record_denied"
   | "channel_error"
   // Matched-workload policy: enforcing a workload/allowlist pin against the
   // stamp on the chain-verified mesh leaf. "_denied" means a check ran and

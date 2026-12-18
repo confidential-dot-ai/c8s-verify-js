@@ -7,7 +7,13 @@
 // sender entry point can use it.
 
 import { subtle } from "./crypto-env.js"
-import { base64UrlToBytes, bytesToBase64Url, concatBytes, utf8ToBytes } from "./base64.js"
+import {
+  base64UrlToBytes,
+  bytesToBase64Url,
+  concatBytes,
+  strictBase64UrlToBytes,
+  utf8ToBytes,
+} from "./base64.js"
 import { C8sVerifyError, fail } from "./errors.js"
 
 /** A router key ID: the shape of a session ID. */
@@ -16,8 +22,12 @@ export const KEY_EK_BYTES = 1216
 export const KEY_CT_BYTES = 1120
 /** The only {@link KeyRecord} format this version reads and writes. */
 export const KEY_RECORD_VERSION = 1
-/** How long a key record lasts after the handshake unless the caller says otherwise. */
+/** How long a key record lasts after the handshake unless the caller says otherwise, and at most. */
 export const KEY_RECORD_LIFETIME_SECONDS = 60 * 60
+/** How far the writer's clock may run ahead of a reader's: a reader refuses a record expiring later than this plus the lifetime from now. */
+export const KEY_RECORD_CLOCK_ALLOWANCE_SECONDS = 120
+const SIGNATURE_BYTES = 64
+const ED25519_KEY_BYTES = 32
 /** The most digests of each kind a request names. */
 const MAX_DIGESTS = 8
 const ROUTE_DIGEST_BYTES = 32
@@ -26,6 +36,7 @@ const TRANSCRIPT_BYTES = 48
 const STATEMENT_DOMAIN = utf8ToBytes("c8s/router-key/v1")
 const INFO_KEY_REQUEST_SECRET = utf8ToBytes("c8s-verify/v2/request-key")
 const INFO_EXPORTER = utf8ToBytes("c8s-verify/v1/exporter")
+const RECORD_SIGNATURE_DOMAIN = utf8ToBytes("c8s/key-record/v1")
 
 function lengthPrefixed(field: Uint8Array): Uint8Array {
   const out = new Uint8Array(4 + field.length)
@@ -111,6 +122,8 @@ export interface KeyRecord {
   routerDigests: string[]
   /** Whole Unix seconds from which senders refuse the record. */
   expiresAt: number
+  /** Ed25519 signature over the record, base64url; see {@link signKeyRecord}. */
+  signature?: string
 }
 
 /** Options for {@link parseKeyRecord}. */
@@ -129,11 +142,16 @@ export interface ParsedKeyRecord {
   routeDigests: Uint8Array[]
   routerDigests: Uint8Array[]
   expiresAt: number
+  signature?: Uint8Array
 }
 
 const RECORD_FIELDS = ["version", "keyId", "xwingEk", "routeDigests", "routerDigests", "expiresAt"]
 
-/** Validate a key record: its fields and no other, each of its type and length. */
+/**
+ * Validate a key record: its fields, an optional `signature` and no other,
+ * each of its type and length. It checks neither expiry nor signature; see
+ * {@link verifyKeyRecord}.
+ */
 export function parseKeyRecord(
   record: unknown,
   options: ParseKeyRecordOptions = {},
@@ -142,7 +160,7 @@ export function parseKeyRecord(
     fail("invalid_request", "a key record must be an object")
   }
   const keys = Object.keys(record)
-  const unknown = keys.filter((k) => !RECORD_FIELDS.includes(k))
+  const unknown = keys.filter((k) => !RECORD_FIELDS.includes(k) && k !== "signature")
   const missing = RECORD_FIELDS.filter((k) => !keys.includes(k))
   if (unknown.length > 0 || missing.length > 0) {
     fail(
@@ -175,7 +193,191 @@ export function parseKeyRecord(
       !allowUnstamped,
     ),
     expiresAt: r.expiresAt,
+    ...(r.signature !== undefined && {
+      signature: strictBase64Url(r.signature, SIGNATURE_BYTES, "signature"),
+    }),
   }
+}
+
+/** Options for {@link verifyKeyRecord}. */
+export interface VerifyKeyRecordOptions extends ParseKeyRecordOptions {
+  /** The clock, in Unix seconds; default the system clock. */
+  now?: () => number
+  /**
+   * The Ed25519 public key the record must be signed with: 32 raw bytes, or
+   * their unpadded base64url. Without it the record is used unsigned, and
+   * whoever can write it is trusted.
+   */
+  recordKey?: Uint8Array | string
+}
+
+/**
+ * Check what {@link verifyKeyRecord} checks except the signature, which only
+ * needs to be present when `recordKey` is set. Returns the clock reading.
+ */
+export function checkKeyRecord(parsed: ParsedKeyRecord, options: VerifyKeyRecordOptions): number {
+  const now = (options.now ?? (() => Date.now() / 1000))()
+  if (!Number.isFinite(now)) {
+    fail("key_record_denied", "the clock is not a finite number of seconds", {
+      details: {
+        reason: "clock",
+      },
+    })
+  }
+  if (!(now < parsed.expiresAt)) {
+    fail("channel_error", "the key record expired: verify the router again", {
+      details: {
+        ended: "expired",
+      },
+    })
+  }
+  if (parsed.expiresAt > now + KEY_RECORD_LIFETIME_SECONDS + KEY_RECORD_CLOCK_ALLOWANCE_SECONDS) {
+    fail(
+      "key_record_denied",
+      `the key record expires more than ${KEY_RECORD_LIFETIME_SECONDS} seconds from now`,
+      {
+        details: {
+          reason: "lifetime",
+        },
+      },
+    )
+  }
+  if (options.recordKey !== undefined && parsed.signature === undefined) {
+    fail("key_record_denied", "the key record is not signed", {
+      details: {
+        reason: "unsigned",
+      },
+    })
+  }
+  return now
+}
+
+/**
+ * Validate a key record for use, as `openSender` does: its format, that it
+ * has not expired and expires at most {@link KEY_RECORD_LIFETIME_SECONDS}
+ * (plus {@link KEY_RECORD_CLOCK_ALLOWANCE_SECONDS}) from now, and, with
+ * `recordKey`, its signature. Fails with `invalid_request` on the format,
+ * `channel_error` on expiry, and `key_record_denied` otherwise.
+ */
+export async function verifyKeyRecord(
+  record: unknown,
+  options: VerifyKeyRecordOptions = {},
+): Promise<ParsedKeyRecord> {
+  const parsed = parseKeyRecord(record, options)
+  checkKeyRecord(parsed, options)
+  if (options.recordKey !== undefined) {
+    await verifyRecordSignature(parsed, options.recordKey)
+  }
+  return parsed
+}
+
+/** Fail with `key_record_denied` unless `parsed` carries a signature by `recordKey`. */
+export async function verifyRecordSignature(
+  parsed: ParsedKeyRecord,
+  recordKey: Uint8Array | string,
+): Promise<void> {
+  const key = await importRecordKey(recordKey)
+  const ok =
+    parsed.signature !== undefined &&
+    (await subtle().verify(
+      {
+        name: "Ed25519",
+      },
+      key,
+      parsed.signature,
+      recordSignedBytes(parsed),
+    ))
+  if (!ok) {
+    fail("key_record_denied", "the key record's signature does not verify", {
+      details: {
+        reason: parsed.signature === undefined ? "unsigned" : "signature",
+      },
+    })
+  }
+}
+
+async function importRecordKey(recordKey: Uint8Array | string): Promise<CryptoKey> {
+  const wrong = (cause?: unknown) =>
+    new C8sVerifyError(
+      "invalid_request",
+      `recordKey must be a ${ED25519_KEY_BYTES}-byte Ed25519 public key, raw or unpadded base64url`,
+      { cause },
+    )
+  let raw: Uint8Array
+  try {
+    raw = typeof recordKey === "string" ? strictBase64UrlToBytes(recordKey) : recordKey
+  } catch (e) {
+    throw wrong(e)
+  }
+  if (!(raw instanceof Uint8Array) || raw.length !== ED25519_KEY_BYTES) {
+    throw wrong()
+  }
+  try {
+    return await subtle().importKey(
+      "raw",
+      raw,
+      {
+        name: "Ed25519",
+      },
+      false,
+      ["verify"],
+    )
+  } catch (e) {
+    throw wrong(e)
+  }
+}
+
+/**
+ * Sign a key record with an Ed25519 private key (a WebCrypto `CryptoKey`
+ * that allows `sign`), for senders opened with `recordKey`. Returns the
+ * record with `signature` set; an existing signature is replaced.
+ */
+export async function signKeyRecord(record: KeyRecord, privateKey: CryptoKey): Promise<KeyRecord> {
+  const unsigned = { ...record }
+  delete unsigned.signature
+  const parsed = parseKeyRecord(unsigned, {
+    allowUnstampedRouter: true,
+  })
+  const signature = await subtle().sign(
+    {
+      name: "Ed25519",
+    },
+    privateKey,
+    recordSignedBytes(parsed),
+  )
+  return {
+    ...unsigned,
+    signature: bytesToBase64Url(new Uint8Array(signature)),
+  }
+}
+
+/**
+ * The bytes a record signature covers: the domain label, then every field
+ * in order, each length-prefixed. A digest list is a 4-byte count, then
+ * each digest length-prefixed.
+ */
+export function recordSignedBytes(parsed: ParsedKeyRecord): Uint8Array {
+  const version = new Uint8Array(4)
+  new DataView(version.buffer).setUint32(0, KEY_RECORD_VERSION, false)
+  const expiresAt = new Uint8Array(8)
+  new DataView(expiresAt.buffer).setBigUint64(0, BigInt(parsed.expiresAt), false)
+  return concatBytes(
+    ...[
+      RECORD_SIGNATURE_DOMAIN,
+      version,
+      parsed.keyId,
+      parsed.xwingEk,
+      digestList(parsed.routeDigests),
+      digestList(parsed.routerDigests),
+      expiresAt,
+    ].map(lengthPrefixed),
+  )
+}
+
+function digestList(list: Uint8Array[]): Uint8Array {
+  const count = new Uint8Array(4)
+  new DataView(count.buffer).setUint32(0, list.length, false)
+  return concatBytes(count, ...list.map(lengthPrefixed))
 }
 
 /** A list of 1 to 8 distinct lowercase hex digests whose byte lengths `size` accepts. */
