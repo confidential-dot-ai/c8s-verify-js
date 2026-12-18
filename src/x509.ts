@@ -164,7 +164,11 @@ export function parseCertificate(der: Uint8Array, maxBytes = MAX_CERTIFICATE_BYT
     throw new C8sVerifyError("invalid_cert", "malformed tbsCertificate")
   }
 
-  const [notBeforeNode, notAfterNode] = readChildren(der, validity)
+  const times = validity.tag === TAG.SEQUENCE ? readChildren(der, validity) : []
+  if (times.length !== 2) {
+    throw new C8sVerifyError("invalid_cert", "certificate validity is not two times")
+  }
+  const [notBeforeNode, notAfterNode] = times
   const notBefore = decodeTime(notBeforeNode)
   const notAfter = decodeTime(notAfterNode)
 

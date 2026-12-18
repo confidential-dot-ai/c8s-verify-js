@@ -323,6 +323,17 @@ function synthCert(...trailing: number[][]): Uint8Array {
 
 const extBlock = (...exts: number[][]): number[] => T(0xa3, SEQ(...exts))
 
+test("rejects a validity that does not hold exactly two times", () => {
+  const spki = SEQ(SEQ(T(0x06, [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01])), T(0x03, [0x00, 0x04]))
+  for (const validity of [SEQ(UTC("260101000000Z")), SEQ(), OCT([0x00])]) {
+    const tbs = SEQ(T(0xa0, INT(2)), INT(1), SEQ(), SEQ(), validity, SEQ(), spki)
+    assert.throws(
+      () => parseCertificate(new Uint8Array(SEQ(tbs, SEQ(), T(0x03, [0x00, 0x30, 0x00])))),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_cert",
+    )
+  }
+})
+
 test("the shipped matched-workload OID is what the DER encoding decodes to", () => {
   const cert = parseCertificate(synthCert(extBlock(SEQ(OID_MW_DER, OCT([0xcc])))))
   assert.deepEqual([...cert.extensions.keys()], [MW_OID_STR])
