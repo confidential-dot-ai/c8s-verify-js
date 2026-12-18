@@ -695,6 +695,8 @@ export type CollateralPolicy = Pick<VerifyEvidenceOptions, "tdxCollateral" | "td
 /**
  * Extend the kept chain and evidence, as one snapshot, and commit both once
  * they verify unless another check committed since the snapshot was taken.
+ * `renew` fetches evidence past REVERIFY_AGE. A retry passes false and reuses
+ * what the winning check committed, which still has to bind and be in MAX_AGE.
  */
 async function refresh(
   verifiers: Verifiers,
@@ -705,6 +707,7 @@ async function refresh(
   collateral: CollateralPolicy,
   kept: PublishedCache,
   now: Date,
+  renew: boolean,
 ): Promise<{ chain: Chain; ca: Uint8Array; committed: boolean }> {
   const start = { ...kept }
   // A kept chain keeps its genesis, so only a new one needs the keys.
@@ -712,7 +715,10 @@ async function refresh(
   const chain = await readChain(f, url, trusted, start.chain)
   // Evidence age is judged on this clock.
   let evidence = start.evidence
-  if (evidence === undefined || now.getTime() / 1000 - evidence.issuedAt > REVERIFY_AGE) {
+  if (
+    evidence === undefined ||
+    (renew && now.getTime() / 1000 - evidence.issuedAt > REVERIFY_AGE)
+  ) {
     evidence = readEvidence(await getBytes(f, `${url}/ca-evidence`, MAX_EVIDENCE_BYTES))
     const { reportData } = checkEvidence(chain.state, evidence, now)
     await verifyTAEvidence(verifiers, chain.state, taImages, evidence, reportData, collateral)
@@ -755,10 +761,12 @@ export async function publishedPolicy(
   // Each answer is one the cache committed: a check that another committed
   // ahead of extends what that one kept, so it never answers from a head
   // older than, or diverging from, the cache's.
-  let checked = await refresh(verifiers, f, url, taImages, operatorKeys, collateral, kept, now)
-  while (!checked.committed) {
-    checked = await refresh(verifiers, f, url, taImages, operatorKeys, collateral, kept, now)
-  }
+  let checked
+  let renew = true
+  do {
+    checked = await refresh(verifiers, f, url, taImages, operatorKeys, collateral, kept, now, renew)
+    renew = false
+  } while (!checked.committed)
   const { state, policies } = checked.chain
   const { ca } = checked
   if (state.nodes === undefined) {

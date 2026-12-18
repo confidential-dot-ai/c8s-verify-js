@@ -1097,9 +1097,8 @@ test(
     unblock()
     const [delayed] = await Promise.allSettled([slow])
     assert.deepEqual(kept.evidence?.head, newerHead)
-    if (delayed.status === "fulfilled") {
-      assert.deepEqual(delayed.value.routeDigests, fast.routeDigests)
-    }
+    assert.equal(delayed.status, "fulfilled")
+    assert.deepEqual(delayed.value.routeDigests, fast.routeDigests)
   },
 )
 
@@ -1150,10 +1149,7 @@ for (const extra of [0, 1]) {
       await ready
       const accepted = await derive(first.fetch)
       unblock()
-      await assert.rejects(
-        delayed,
-        (e: unknown) => e instanceof C8sVerifyError && e.code === "published_denied",
-      )
+      await assert.rejects(delayed, deniedWith(/diverges from the kept chain/))
       assert.deepEqual((await derive(first.fetch)).routeDigests, accepted.routeDigests)
     },
   )
@@ -1186,4 +1182,42 @@ test("parallel checks of an unchanged warm chain do not invalidate each other", 
     assert.deepEqual(result.routeDigests, expected.routeDigests)
   }
   assert.ok(reads <= parallel, `${parallel} checks made ${reads} requests`)
+})
+
+test("parallel checks of evidence due for renewal fetch it at most once each", async () => {
+  const { at } = await recorded()
+  const issued = JSON.parse(await read("ca-evidence.json")).issued_at
+  // Past REVERIFY_AGE, within MAX_AGE: every check renews, and each renewal commits.
+  const due = new Date((issued + 25 * 60) * 1000)
+  assert.ok(due > at)
+  const f = await served()
+  const images = await taImages()
+  const keys = await read("operator-keys.pem")
+  const kept: PublishedCache = {}
+  const check = (get: typeof fetch) =>
+    publishedPolicy(verifiersOf({}), get, PREFIX, images, keys, RECORDED, kept, due)
+  const expected = await check(f)
+  let reads = 0
+  let renewals = 0
+  const count: typeof fetch = (input, init) => {
+    reads++
+    if ((input instanceof Request ? input.url : String(input)).endsWith("/ca-evidence")) {
+      renewals++
+    }
+    return f(input, init)
+  }
+  const parallel = 16
+  const results = await Promise.all(
+    Array.from(
+      {
+        length: parallel,
+      },
+      () => check(count),
+    ),
+  )
+  for (const result of results) {
+    assert.deepEqual(result.routeDigests, expected.routeDigests)
+  }
+  assert.ok(renewals <= parallel, `${parallel} checks fetched evidence ${renewals} times`)
+  assert.ok(reads <= 4 * parallel, `${parallel} checks made ${reads} requests`)
 })
