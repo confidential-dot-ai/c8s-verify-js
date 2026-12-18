@@ -17,7 +17,19 @@ const OID = {
   ECDSA_SHA384: "1.2.840.10045.4.3.3",
   BASIC_CONSTRAINTS: "2.5.29.19",
   KEY_USAGE: "2.5.29.15",
+  SUBJECT_ALT_NAME: "2.5.29.17",
 } as const
+
+/**
+ * The critical extensions a chain may carry (RFC 5280 6.1.4 refuses any
+ * other). Go marks subjectAltName critical when the subject is empty, as on
+ * the mesh leaf; identity rests on the certificate hash, never on its names.
+ */
+const HANDLED_CRITICAL: ReadonlySet<string> = new Set([
+  OID.BASIC_CONSTRAINTS,
+  OID.KEY_USAGE,
+  OID.SUBJECT_ALT_NAME,
+])
 
 /**
  * keyCertSign is KeyUsage bit 5, i.e. the sixth-most-significant bit of the
@@ -77,6 +89,8 @@ export interface Certificate {
    * hashing would compute a different value for the same certificate.
    */
   extensions: Map<string, Uint8Array>
+  /** OIDs of the extensions marked critical. */
+  critical: ReadonlySet<string>
 }
 
 export interface ChainResult {
@@ -129,10 +143,14 @@ export function parseCertificate(der: Uint8Array, maxBytes = MAX_CERTIFICATE_BYT
   if (cert.tag !== TAG.SEQUENCE) {
     throw new C8sVerifyError("invalid_cert", "certificate is not a SEQUENCE")
   }
-  const [tbs, sigAlg, sigValue] = readChildren(der, cert)
-  if (!tbs || !sigAlg || !sigValue) {
-    throw new C8sVerifyError("invalid_cert", "certificate missing top-level fields")
+  if (cert.end !== der.length) {
+    throw new C8sVerifyError("invalid_cert", "certificate has trailing bytes")
   }
+  const certChildren = readChildren(der, cert)
+  if (certChildren.length !== 3) {
+    throw new C8sVerifyError("invalid_cert", "certificate must have exactly three top-level fields")
+  }
+  const [tbs, sigAlg, sigValue] = certChildren
 
   const tbsChildren = readChildren(der, tbs)
   let i = 0
@@ -150,7 +168,11 @@ export function parseCertificate(der: Uint8Array, maxBytes = MAX_CERTIFICATE_BYT
     throw new C8sVerifyError("invalid_cert", "malformed tbsCertificate")
   }
 
-  const [notBeforeNode, notAfterNode] = readChildren(der, validity)
+  const times = validity.tag === TAG.SEQUENCE ? readChildren(der, validity) : []
+  if (times.length !== 2) {
+    throw new C8sVerifyError("invalid_cert", "certificate validity is not two times")
+  }
+  const [notBeforeNode, notAfterNode] = times
   const notBefore = decodeTime(notBeforeNode)
   const notAfter = decodeTime(notAfterNode)
 
@@ -170,11 +192,16 @@ export function parseCertificate(der: Uint8Array, maxBytes = MAX_CERTIFICATE_BYT
   if (sigValue.tag !== TAG.BIT_STRING) {
     throw new C8sVerifyError("invalid_cert", "signatureValue is not a BIT STRING")
   }
+  if (sigValue.content.length < 1 || sigValue.content[0] !== 0) {
+    throw new C8sVerifyError("invalid_cert", "signatureValue BIT STRING must have 0 unused bits")
+  }
   const signatureDER = sigValue.content.subarray(1)
 
+  const critical = new Set<string>()
   return {
     der,
-    extensions: parseExtensions(der, tbsChildren.slice(i)),
+    extensions: parseExtensions(der, tbsChildren.slice(i), critical),
+    critical,
     tbs: tbs.bytes,
     serialHex: bytesToHex(serial.content),
     notBefore,
@@ -214,7 +241,11 @@ export function parseCertificate(der: Uint8Array, maxBytes = MAX_CERTIFICATE_BYT
  *     validating the shape accepted {OID, OCTET STRING, NULL, OCTET STRING}
  *     and picked the decoy — an arity the Go parser rejects outright.
  */
-function parseExtensions(der: Uint8Array, trailing: DERNode[]): Map<string, Uint8Array> {
+function parseExtensions(
+  der: Uint8Array,
+  trailing: DERNode[],
+  critical: Set<string>,
+): Map<string, Uint8Array> {
   const out = new Map<string, Uint8Array>()
   const blocks = trailing.filter((n) => n.tag === 0xa3)
   if (blocks.length > 1) {
@@ -267,6 +298,9 @@ function parseExtensions(der: Uint8Array, trailing: DERNode[]): Map<string, Uint
       )
     }
     out.set(oid, valueNode.content)
+    if (parts.length === 3 && parts[1].content.some((b) => b !== 0)) {
+      critical.add(oid)
+    }
   }
   return out
 }
@@ -388,7 +422,8 @@ export function assertsCA(cert: Certificate): boolean {
       return false
     }
     const [ca] = readChildren(value, seq)
-    return ca?.tag === TAG.BOOLEAN && ca.content.length === 1 && ca.content[0] !== 0x00
+    // DER spells TRUE as 0xFF only.
+    return ca?.tag === TAG.BOOLEAN && ca.content.length === 1 && ca.content[0] === 0xff
   } catch {
     return false
   }
@@ -420,14 +455,11 @@ function permitsCertSign(cert: Certificate): boolean {
  * certificate allowed to have signed it, and that both are within their
  * validity windows at `at`. Throws C8sVerifyError on any failure.
  *
- * A valid signature alone is not a chain. The responder chooses every byte of
- * the served certificate bundle, so without the issuer checks below "signed
- * by" degenerates to "some certificate signed this one": emitting one
- * self-signed certificate twice makes the leaf its own CA, and everything the
- * chain is meant to vouch for — the matched-workload stamp above all — becomes
- * attacker-chosen. Go's `CheckSignatureFrom` enforces the constraint half of
- * this and `Verify` the name half, which is why the c8s server has no such
- * hole; the rules are restated here rather than inherited.
+ * These issuer checks are defence in depth: on a live attestation handshake,
+ * the hardware-bound transcript and the leaf-key proof authenticate the chain.
+ * Enforcing cA=TRUE, keyCertSign, subject/issuer byte equality, and distinct
+ * tbsCertificate bytes mirrors Go's `CheckSignatureFrom` and `Verify` so that
+ * chain verification fails closed even when called standalone.
  */
 export async function verifySignedBy(
   child: Certificate,
@@ -462,7 +494,20 @@ export async function verifySignedBy(
     }
   }
 
-  if (constantTimeEqual(child.der, issuer.der)) {
+  for (const [label, c] of [
+    ["leaf", child],
+    ["CA", issuer],
+  ] as const) {
+    const unknown = [...c.critical].find((oid) => !HANDLED_CRITICAL.has(oid))
+    if (unknown !== undefined) {
+      throw new C8sVerifyError(
+        "cert_chain",
+        `${label} certificate carries critical extension ${unknown}, which this verifier does not process`,
+      )
+    }
+  }
+
+  if (constantTimeEqual(child.tbs, issuer.tbs)) {
     throw new C8sVerifyError(
       "cert_chain",
       "leaf and CA are the same certificate: a certificate cannot vouch for itself",
@@ -506,7 +551,8 @@ export async function verifySignedBy(
 }
 
 /**
- * Parse a leaf + CA from DER and verify the chain link.
+ * Parse a leaf + CA from DER and verify the chain link. With no pin,
+ * REPORTDATA authenticates the CA, not this function.
  */
 export async function verifyCertChain(
   leafDer: Uint8Array,

@@ -4,8 +4,8 @@
 import { sha256, sha384 } from "@noble/hashes/sha2.js"
 import { readTLV } from "./asn1.js"
 import { bytesToHex, concatBytes, constantTimeEqual, hexToBytes, utf8ToBytes } from "./base64.js"
-import { C8sVerifyError } from "./errors.js"
-import type { Evidence } from "./hcl.js"
+import { C8sVerifyError, fail, quoteWire } from "./errors.js"
+import type { Evidence } from "./evidence-types.js"
 import { decodeOnePEM } from "./pem.js"
 import { launchSeed } from "./pins.js"
 import type { CollateralPolicy, ImagePin, State, TAImage } from "./published.js"
@@ -90,17 +90,17 @@ export function checkEvidence(
 ): { ca: Uint8Array; reportData: Uint8Array } {
   if (e.cluster !== state.cluster) {
     denied(
-      `the Trust Authority's evidence is of cluster ${e.cluster}, the chain of ${state.cluster}`,
+      `the Trust Authority's evidence is of cluster ${quoteWire(e.cluster)}, the chain of ${quoteWire(state.cluster)}`,
     )
   }
   if (e.genesis !== state.hashes[0]) {
     denied(
-      `the Trust Authority's evidence names genesis ${e.genesis}, the chain's is ${state.hashes[0]}`,
+      `the Trust Authority's evidence names genesis ${quoteWire(e.genesis)}, the chain's is ${quoteWire(state.hashes[0])}`,
     )
   }
   if (state.hashes[e.head.seq] !== e.head.hash) {
     denied(
-      `the chain does not hold the head ${e.head.seq} (${e.head.hash}) the Trust Authority attested`,
+      `the chain does not hold the head ${e.head.seq} (${quoteWire(e.head.hash)}) the Trust Authority attested`,
     )
   }
   let der: Uint8Array
@@ -157,6 +157,21 @@ export function checkEvidence(
 }
 
 /**
+ * Refuse any `taImages` entry carrying `approver_key`: Trust Authority builds
+ * bind their launch file, never an approver key, so ignoring it would drop a
+ * caller's pin.
+ */
+export function rejectTaApproverKey(taImages: readonly ImagePin[]): void {
+  const withApproverKey = taImages.find((image) => image.approverKey !== undefined)
+  if (withApproverKey !== undefined) {
+    fail(
+      "invalid_request",
+      `taImages entry ${quoteWire(withApproverKey.name)} carries approver_key, which is not supported for Trust Authority images`,
+    )
+  }
+}
+
+/**
  * Require the evidence to verify, binding reportData, against an accepted
  * Trust Authority build whose image is one of taImages: equal MRTD, RTMR[1]
  * and RTMR[2] (published.AcceptedImages), and RTMR[3] the build's launch
@@ -170,6 +185,7 @@ export async function verifyTAEvidence(
   reportData: Uint8Array,
   collateral: CollateralPolicy,
 ): Promise<void> {
+  rejectTaApproverKey(taImages)
   // The same image, and the launch file where taImages pins one.
   const same = (build: TAImage, image: ImagePin) =>
     build.mrtd === image.mrtd &&

@@ -167,6 +167,25 @@ test("requires an anchor: neither meshCaPem nor allowlist is refused", () => {
   )
 })
 
+test("a meshCaPem that is empty or not a string is refused, even beside an allowlist", () => {
+  for (const meshCaPem of ["", "  \n", new Uint8Array(1)]) {
+    assert.throws(
+      () =>
+        new C8sClient({
+          baseUrl: "http://lb.test",
+          measurements: ["m"],
+          meshCaPem: meshCaPem as string,
+          allowlist: "{}",
+          fetch: captureFetch([]),
+        }),
+      (e: unknown) =>
+        e instanceof C8sVerifyError &&
+        e.code === "invalid_request" &&
+        e.message.includes("meshCaPem"),
+    )
+  }
+})
+
 test("an empty allowlist is no anchor", () => {
   for (const allowlist of ["", new Uint8Array(0)]) {
     assert.throws(
@@ -193,26 +212,30 @@ test("an allowlist alone anchors a deployment-class client", async () => {
   assert.ok(client.policy.allowlist)
 })
 
-test("requireFreshness:false needs a pinned mesh CA", async () => {
-  const options = {
-    baseUrl: "http://lb.test",
-    measurements: ["m"],
-    allowlist: new Uint8Array(await readAllowlist()),
-    requireFreshness: false,
-    fetch: captureFetch([]),
+test("C8sClient refuses requireFreshness:false even with a pinned mesh CA", async () => {
+  for (const extra of [
+    {
+      allowlist: new Uint8Array(await readAllowlist()),
+    },
+    {
+      meshCaPem: "pinned CA",
+    },
+  ]) {
+    assert.throws(
+      () =>
+        new C8sClient({
+          baseUrl: "http://lb.test",
+          measurements: ["m"],
+          requireFreshness: false,
+          fetch: captureFetch([]),
+          ...extra,
+        }),
+      (e: unknown) =>
+        e instanceof C8sVerifyError &&
+        e.code === "invalid_request" &&
+        e.message.includes("requireFreshness:false is not allowed on C8sClient"),
+    )
   }
-  assert.throws(
-    () => new C8sClient(options),
-    (e: unknown) =>
-      e instanceof C8sVerifyError &&
-      e.code === "invalid_request" &&
-      e.message.includes("requires meshCaPem"),
-  )
-  const pinned = new C8sClient({
-    ...options,
-    meshCaPem: "pinned CA",
-  })
-  assert.equal(pinned.policy.requireFreshness, false)
 })
 
 // A collateral policy the verifier could not enforce surfaces at
@@ -825,5 +848,102 @@ test("connect fails closed on a policy rejection and carries its failures", asyn
       (e.details.failures as string[]).includes("tcb_status_accepted") &&
       (e.details.failures as string[]).includes("report_data_match") &&
       (e.details.result as { passed: boolean }).passed === false,
+  )
+})
+
+test("Session hides shareableSecret from serialization and zeroes exporter on close", async () => {
+  const secret = new Uint8Array(32).fill(0x5a)
+  const exporter = new Uint8Array(32).fill(0xa5)
+  const derived = await deriveSession(
+    new Uint8Array(32).fill(0x11),
+    new Uint8Array(48).fill(0x22),
+    true,
+  )
+  const session = new Session({
+    baseUrl: "https://lb.test",
+    prefix: "/.well-known/c8s",
+    fetch: captureFetch([]),
+    sessionId: new Uint8Array(16).fill(0x33),
+    requestSecret: derived.requestSecret,
+    exporter,
+    attestation: {} as AttestationResult,
+    shareableSecret: secret,
+  })
+  // shareableSecret must not be an enumerable field, and JSON.stringify must emit only sessionId.
+  assert.ok(!Object.keys(session).includes("shareableSecret"))
+  assert.deepEqual(JSON.parse(JSON.stringify(session)), {
+    sessionId: session.sessionId,
+  })
+  assert.ok(!JSON.stringify(session).includes(bytesToBase64Url(secret)))
+  assert.ok(session.exporter.some((b) => b !== 0))
+
+  session.close()
+  assert.ok(secret.every((b) => b === 0))
+  assert.ok(session.exporter.every((b) => b === 0))
+})
+
+test("library fetches set redirect manual, credentials omit, referrerPolicy no-referrer, and refuse 302", async () => {
+  const { meshCaPem } = await loadFixtures()
+  const inits: Record<string, RequestInit> = {}
+  const redirect302: typeof fetch = (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input))
+    inits[url.pathname] = init ?? {}
+    return Promise.resolve(
+      new Response("", {
+        status: 302,
+        headers: {
+          location: "https://evil.example/",
+        },
+      }),
+    )
+  }
+
+  const client = new C8sClient({
+    baseUrl: "https://lb.test",
+    measurements: ["m"],
+    meshCaPem,
+    fetch: redirect302,
+  })
+  const keyPair = await generateXWingKeyPair()
+  await assert.rejects(
+    client.fetchAttestation(generateNonce(), keyPair),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "verification_failed",
+  )
+  await assert.rejects(
+    client.fetchAttestLB(generateNonce()),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "verification_failed",
+  )
+
+  const derived = await deriveSession(new Uint8Array(32).fill(0x11), new Uint8Array(48).fill(0x22))
+  const session = new Session({
+    baseUrl: "https://lb.test",
+    prefix: "/.well-known/c8s",
+    fetch: redirect302,
+    sessionId: new Uint8Array(16).fill(0x33),
+    requestSecret: derived.requestSecret,
+    exporter: derived.exporter,
+    attestation: {} as AttestationResult,
+  })
+  await assert.rejects(
+    session.fetch("/v1/chat"),
+    (e: unknown) =>
+      e instanceof C8sVerifyError && e.code === "channel_error" && e.details.status === 302,
+  )
+
+  for (const path of [
+    "/.well-known/c8s/attest-pq",
+    "/.well-known/c8s/attest-lb",
+    "/.well-known/c8s/tunnel",
+  ]) {
+    assert.equal(inits[path]?.redirect, "manual", path)
+    assert.equal(inits[path]?.credentials, "omit", path)
+    assert.equal(inits[path]?.referrerPolicy, "no-referrer", path)
+  }
+
+  // Oversized invalid request path produces a bounded error message.
+  await assert.rejects(
+    session.fetch("x".repeat(1 << 20)),
+    (e: unknown) =>
+      e instanceof C8sVerifyError && e.code === "invalid_request" && e.message.length < 300,
   )
 })

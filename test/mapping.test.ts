@@ -6,6 +6,7 @@ import assert from "node:assert/strict"
 
 import { verifyEvidenceWith, type Verifiers, type VerifyEvidenceOptions } from "../src/verify.js"
 import { C8sVerifyError } from "../src/errors.js"
+import type { Evidence } from "../src/evidence-types.js"
 import { bytesToBase64, hexToBytes } from "../src/base64.js"
 import { snpCrl, tdxCollateral } from "./collateral.js"
 
@@ -79,6 +80,7 @@ test("each option reaches the verifier under its platform's param", async () => 
       name: "snp HOSTDATA binding",
       options: {
         ...SNP,
+        allowUnpinned: true,
         hostDataBinding: {
           anchorDigest: HEX32("ee"),
         },
@@ -87,19 +89,6 @@ test("each option reaches the verifier under its platform's param", async () => 
         host_data_binding: {
           anchor_digest: b64(HEX32("ee")),
         },
-      },
-    },
-    {
-      name: "az-snp init data and launch digest",
-      options: {
-        ...SNP,
-        platform: "az-snp",
-        initDataHash: HEX32("aa"),
-        measurements: [HEX48("bb")],
-      },
-      want: {
-        host_data: b64(HEX32("aa")),
-        launch_digest: [b64(HEX48("bb"))],
       },
     },
     {
@@ -129,6 +118,7 @@ test("each option reaches the verifier under its platform's param", async () => 
         ...TDX,
         platform: "tdx",
         tdxImage: IMAGE,
+        allowUnpinned: true,
         rtmr3Binding: {
           anchorDigest: HEX48("05"),
           extends: [DIGEST],
@@ -148,6 +138,7 @@ test("each option reaches the verifier under its platform's param", async () => 
         ...TDX,
         platform: "tdx",
         tdxImage: IMAGE,
+        allowUnpinned: true,
         rtmr3Binding: {
           anchorDigest: HEX48("05"),
           journal: [DIGEST],
@@ -157,29 +148,10 @@ test("each option reaches the verifier under its platform's param", async () => 
         rtmr3_binding: undefined,
       },
     },
-    {
-      name: "az-tdx pins",
-      options: {
-        ...TDX,
-        platform: "az-tdx",
-        expectedReportData: REPORT_DATA,
-        initDataHash: HEX32("aa"),
-        tdxImage: IMAGE,
-        expectedRtmr3: HEX48("04"),
-      },
-      want: {
-        report_data: bytesToBase64(REPORT_DATA),
-        init_data: b64(HEX32("aa")),
-        mrtd: [b64(IMAGE.mrtd)],
-        rtmr1: [b64(IMAGE.rtmr1)],
-        rtmr2: [b64(IMAGE.rtmr2)],
-        rtmr3: [b64(HEX48("04"))],
-      },
-    },
   ]
   for (const c of cases) {
     const { verifiers, policies } = capturing()
-    await assert.rejects(verifyEvidenceWith(verifiers, {}, c.options), c.name)
+    await assert.rejects(verifyEvidenceWith(verifiers, {} as Evidence, c.options), c.name)
     const platform = c.options.platform ?? "snp"
     assert.deepEqual(Object.keys(policies()), [platform], c.name)
     const params = policies()[platform] as Record<string, unknown>
@@ -315,7 +287,7 @@ test("each verifier answer maps to its c8s-verify error code", async () => {
     },
     {
       name: "other platform",
-      thrown: Object.assign(new Error("az-tdx"), {
+      thrown: Object.assign(new Error("dstack"), {
         kind: "platform_not_allowed",
       }),
       want: "verification_failed",
@@ -348,15 +320,12 @@ test("each verifier answer maps to its c8s-verify error code", async () => {
       },
     }
     await assert.rejects(
-      verifyEvidenceWith(
-        verifiers,
-        {},
-        {
-          ...TDX,
-          platform: "tdx",
-          tdxImage: IMAGE,
-        },
-      ),
+      verifyEvidenceWith(verifiers, {} as Evidence, {
+        ...TDX,
+        platform: "tdx",
+        tdxImage: IMAGE,
+        allowUnpinned: true,
+      }),
       (e: unknown) => {
         assert.ok(e instanceof C8sVerifyError, c.name)
         assert.equal(e.code, c.want, c.name)
@@ -444,15 +413,12 @@ test("a passing verdict without current collateral fails closed", async () => {
       collateralNeeded: () => Promise.resolve("[]"),
       verify: () => Promise.resolve(JSON.stringify(verdict(c.collateral))),
     }
-    const run = verifyEvidenceWith(
-      verifiers,
-      {},
-      {
-        ...TDX,
-        platform: "tdx",
-        tdxImage: IMAGE,
-      },
-    )
+    const run = verifyEvidenceWith(verifiers, {} as Evidence, {
+      ...TDX,
+      platform: "tdx",
+      tdxImage: IMAGE,
+      allowUnpinned: true,
+    })
     if (c.want === undefined) {
       assert.equal((await run).ok, true, c.name)
       continue
@@ -506,11 +472,12 @@ test("a held RTMR[3] binding without a well-formed RTMR[3] fails closed", async 
             }),
           ),
       },
-      {},
+      {} as Evidence,
       {
         ...TDX,
         platform: "tdx",
         tdxImage: IMAGE,
+        allowUnpinned: true,
         rtmr3Binding: {
           anchorDigest: HEX48("05"),
         },

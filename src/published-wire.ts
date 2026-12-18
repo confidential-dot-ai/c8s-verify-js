@@ -1,6 +1,6 @@
 // Readers of the JSON documents a router publishes.
 
-import { C8sVerifyError, fail } from "./errors.js"
+import { C8sVerifyError, fail, quoteWire } from "./errors.js"
 import type { JsonValue } from "./strict-json.js"
 
 const HASH = /^[0-9a-f]{64}$/
@@ -37,12 +37,12 @@ export function members(
   }
   for (const name of required) {
     if (!value.members.has(name)) {
-      throw new Invalid(`${at}: missing member ${JSON.stringify(name)}`)
+      throw new Invalid(`${at}: missing member ${quoteWire(name)}`)
     }
   }
   for (const name of [...value.members.keys()].sort()) {
     if (!required.includes(name) && !optional.includes(name)) {
-      throw new Invalid(`${at}: unknown member ${JSON.stringify(name)}`)
+      throw new Invalid(`${at}: unknown member ${quoteWire(name)}`)
     }
   }
   return value.members

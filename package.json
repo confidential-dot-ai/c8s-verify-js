@@ -32,6 +32,10 @@
       "types": "./dist/holder.d.ts",
       "default": "./dist/holder.js"
     },
+    "./sender": {
+      "types": "./dist/sender.d.ts",
+      "default": "./dist/sender.js"
+    },
     "./wasm": "./dist/wasm/attestation_wasm_bg.wasm",
     "./wasm/attestation_wasm_bg.wasm": "./dist/wasm/attestation_wasm_bg.wasm",
     "./package.json": "./package.json"
@@ -45,8 +49,13 @@
     "LICENSE-APACHE",
     "LICENSE-MIT",
     "PROTOCOL.md",
-    "README.md"
+    "README.md",
+    "THREAT-MODEL.md"
   ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
   "scripts": {
     "build:wasm": "bash scripts/build-wasm.sh",
     "build": "tsc -p tsconfig.build.json && node scripts/copy-assets.mjs",
@@ -61,14 +70,14 @@
     "demo": "node --import tsx demo/server.ts",
     "build:demo": "tsc -p tsconfig.demo.json && node scripts/copy-assets.mjs dist-demo/src",
     "browser-check": "npm run build:demo && node --import tsx demo/browser-check.ts",
-    "worker-check": "node --import tsx test/worker/check.ts",
+    "worker-check": "node --import tsx test/worker/check.ts && node --import tsx test/worker/sender-check.ts",
     "gen-fixtures": "bash demo/gen-fixtures.sh",
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@noble/hashes": "^2.4.0",
+    "@noble/hashes": "2.5.0",
     "@noble/post-quantum": "0.8.0",
-    "yaml": "^2.9.1",
+    "yaml": "2.9.1",
     "zod": "4.6.7"
   },
   "engines": {

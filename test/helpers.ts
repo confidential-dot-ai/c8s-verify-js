@@ -16,9 +16,9 @@ import {
 import { DEMO_ROUTE_DIGEST } from "../demo/config.js"
 import type { AttestationBundle, Verifiers } from "../src/verify.js"
 import { collateralNeeded, verifyEnvelope } from "../src/wasm-loader.js"
-import type { Evidence } from "../src/hcl.js"
+import type { Evidence } from "../src/evidence-types.js"
 import { decodePEM } from "../src/pem.js"
-import { mintIdentityProof, mintLBIdentityProof } from "./mint-identity.js"
+import { mintIdentityProof, mintLBIdentityProof, mintRouterKey } from "./mint-identity.js"
 
 // Run from source via tsx (see package.json); this file lives at test/, so the
 // repo root is one directory up (test/ -> repo root).
@@ -108,6 +108,8 @@ export async function buildBundle(
     transcriptFrontDoorMode?: string
     // routeDigest is the digest the transcript commits (default TEST_ROUTE_DIGEST).
     routeDigest?: Uint8Array
+    // routerKey is committed by the transcript and served as router_key.
+    routerKey?: { keyId: Uint8Array; xwingEk: Uint8Array }
   } = {},
 ): Promise<BuiltBundle> {
   const fixtures = await loadFixtures()
@@ -139,6 +141,7 @@ export async function buildBundle(
     caDer,
     opts.routeDigest ?? TEST_ROUTE_DIGEST,
     leafKeyPem,
+    opts.routerKey,
   )
   const bundle: AttestationBundle = {
     ...minted.bundleFields,
@@ -151,6 +154,14 @@ export async function buildBundle(
     xwing_ek: bytesToBase64Url(clientKeyPair.ek),
     xwing_ct: bytesToBase64Url(ct),
     session_id: bytesToBase64Url(sessionId),
+    ...(opts.routerKey !== undefined && {
+      router_key: await mintRouterKey(
+        opts.routerKey.keyId,
+        opts.routerKey.xwingEk,
+        minted.transcript,
+        leafKeyPem,
+      ),
+    }),
   }
   return {
     bundle,
@@ -245,6 +256,33 @@ export function quoting(q: Quoted): Verifiers {
       if (init_data !== undefined) {
         out.init_data_match = "initDataMatch" in q ? q.initDataMatch : true
       }
+      return JSON.stringify(out)
+    },
+  }
+}
+
+/**
+ * Real WASM hardware verifier that checks signature, endorsement chain,
+ * collateral, measurements, TCB, and bindings while standing in for the live
+ * report_data check against recorded fixtures.
+ */
+export function acceptingFreshness(): Verifiers {
+  return {
+    collateralNeeded,
+    async verify(envelope, policiesJson, collateral) {
+      const policies = JSON.parse(policiesJson) as Record<string, Record<string, unknown>>
+      const [platform] = Object.keys(policies)
+      const { report_data, ...params } = policies[platform]
+      const out = JSON.parse(
+        await verifyEnvelope(
+          envelope,
+          JSON.stringify({
+            [platform]: params,
+          }),
+          collateral,
+        ),
+      )
+      out.report_data_match = report_data === undefined ? null : true
       return JSON.stringify(out)
     },
   }

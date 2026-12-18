@@ -74,6 +74,16 @@ export function snpCrl(generation: "milan" | "genoa" | "turin"): Uint8Array {
   return new Uint8Array(readFileSync(join(OCT, `amd_crl_${generation}.der`)))
 }
 
+/**
+ * A bare TDX quote from a host Intel grades OutOfDate under the
+ * {@link OCT_2026} collateral (FMSPC b0c06f000000).
+ */
+export function outOfDateTdxEvidence(): { quote: string } {
+  return {
+    quote: readFileSync(join(DATA, "tdx_quote_live.dat")).toString("base64"),
+  }
+}
+
 /** Intel PCS collateral for `fmspc`, current at {@link OCT_2026}. */
 export function tdxCollateral(fmspc: string): TdxCollateral {
   const text = (f: string) => readFileSync(join(OCT, f), "utf8")
@@ -139,19 +149,9 @@ export function fixtureCollateral(platform = "snp"): {
       return {
         snpCrl: snpCrl("genoa"),
       }
-    case "az-snp":
-      return {
-        snpCrl: snpCrl("milan"),
-      }
     case "tdx":
       return {
         tdxCollateral: tdxCollateral("00a06d080000"),
-      }
-    case "az-tdx":
-      // Intel grades the az-tdx fixture's TDX module OutOfDate.
-      return {
-        tdxCollateral: tdxCollateral("00806f050000"),
-        tdxTcbStatuses: ["UpToDate", "OutOfDate"],
       }
     default:
       return {}

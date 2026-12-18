@@ -1,4 +1,4 @@
-import { test, type TestContext } from "node:test"
+import { mock, test, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import { createHash, generateKeyPairSync, sign, X509Certificate } from "node:crypto"
 import { readFile } from "node:fs/promises"
@@ -120,6 +120,48 @@ test("a router's publication pins the check its recorded bundle passes", async (
 const deniedWith = (pattern: RegExp) => (e: unknown) =>
   e instanceof C8sVerifyError && e.code === "published_denied" && pattern.test(e.message)
 
+test("evidence age is judged on the clock read after the log is fetched", async (t) => {
+  const { at } = await recorded()
+  pinClock(at, t)
+  const f = await served()
+  const late: typeof fetch = async (input, init) => {
+    // The router holds the log answer past the evidence's maximum age.
+    mock.timers.setTime(at.getTime() + 31 * 60_000)
+    return f(input, init)
+  }
+  await assert.rejects(
+    publishedPolicy(
+      verifiersOf({}),
+      late,
+      PREFIX,
+      await taImages(),
+      await read("operator-keys.pem"),
+      RECORDED,
+    ),
+    deniedWith(/evidence was taken \d+s ago/),
+  )
+})
+
+test("a redirect from the router is refused, not followed", async () => {
+  const { at } = await recorded()
+  const f = await served()
+  const followed: string[] = []
+  const redirecting: typeof fetch = async (input, init) => {
+    if (init?.redirect !== "manual") {
+      followed.push(input instanceof Request ? input.url : String(input))
+      return f(input, init)
+    }
+    return new Response(null, {
+      status: 302,
+      headers: {
+        location: "https://elsewhere.test/",
+      },
+    })
+  }
+  await assert.rejects(derive(redirecting, at), deniedWith(/log\?from=0 returned HTTP 302/))
+  assert.deepEqual(followed, [])
+})
+
 test("an entry whose signature does not verify fails the chain", async () => {
   const { at } = await recorded()
   const f = await served((name, body) => {
@@ -195,7 +237,7 @@ test("a self-signed genesis accepting an unbound Trust Authority image is refuse
   )
   await assert.rejects(
     derive(f, at, undefined, pem(operator)),
-    deniedWith(/entry unbound leaves RTMR\[1\] or RTMR\[2\] unpinned, or binds no launch file/),
+    deniedWith(/entry "unbound" leaves RTMR\[1\] or RTMR\[2\] unpinned, or binds no launch file/),
   )
 })
 
@@ -218,6 +260,29 @@ test("evidence naming a head the chain does not hold is refused", async () => {
     return JSON.stringify(e)
   })
   await assert.rejects(derive(f, at), deniedWith(/does not hold the head/))
+})
+
+test("evidence naming a platform this library does not route is refused", async () => {
+  const { at } = await recorded()
+  for (const platform of ["az-tdx", "az-snp", "gcp-tdx"]) {
+    const f = await served((name, body) => {
+      if (name !== "ca-evidence.json") {
+        return body
+      }
+      const e = JSON.parse(body)
+      const envelope = JSON.parse(Buffer.from(e.evidence, "base64").toString())
+      e.evidence = Buffer.from(JSON.stringify({ ...envelope, platform })).toString("base64")
+      return JSON.stringify(e)
+    })
+    await assert.rejects(
+      derive(f, at),
+      (e: unknown) =>
+        deniedWith(/unsupported platform/)(e) &&
+        (e as C8sVerifyError).cause instanceof C8sVerifyError &&
+        ((e as C8sVerifyError).cause as C8sVerifyError).code === "invalid_request",
+      platform,
+    )
+  }
 })
 
 test("evidence of a Trust Authority image the caller does not accept is refused", async () => {
@@ -361,7 +426,7 @@ test("a refresh that finishes after a newer one does not roll the kept chain bac
   assert.ok(kept.chain === head)
 })
 
-test("connect judges the evidence's age on the local clock, not on at", async () => {
+test("connect refuses at, and attestLB judges evidence age on the local clock, not on at", async () => {
   const { at } = await recorded()
   const client = new C8sClient({
     baseUrl: "https://router.test",
@@ -370,7 +435,14 @@ test("connect judges the evidence's age on the local clock, not on at", async ()
     at,
     fetch: await served(),
   })
-  await assert.rejects(client.connect(), deniedWith(/more than 1800s/))
+  await assert.rejects(
+    client.connect(),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "invalid_request" &&
+      e.message.includes("at is not allowed on connect()"),
+  )
+  await assert.rejects(client.attestLB(), deniedWith(/more than 1800s/))
 })
 
 // The fixture TD's Intel collateral, current at OCT_2026.
@@ -1006,16 +1078,19 @@ test("taImages requires operatorKeys", async () => {
   )
 })
 
-// taImages derives meshCaPem from the chain at connect, so a recorded-evidence
-// client may still turn freshness off.
-test("a taImages client accepts requireFreshness:false", async () => {
-  const client = new C8sClient({
-    baseUrl: PREFIX,
-    taImages: await read("ta-images.json"),
-    operatorKeys: await read("operator-keys.pem"),
-    requireFreshness: false,
-  })
-  assert.equal(client.policy.requireFreshness, false)
+test("a taImages client refuses requireFreshness:false", async () => {
+  const taImages = await read("ta-images.json")
+  const operatorKeys = await read("operator-keys.pem")
+  assert.throws(
+    () =>
+      new C8sClient({
+        baseUrl: PREFIX,
+        taImages,
+        operatorKeys,
+        requireFreshness: false,
+      }),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+  )
 })
 
 test("a launch file taImages pins must be the accepted build's", async () => {
@@ -1306,4 +1381,271 @@ test("kept evidence is verified again once the chain stops accepting its build",
     ],
   })
   await assert.rejects(derive(c.fetch), deniedWith(/no Trust Authority build the chain accepts/))
+})
+
+test("chainFloor refuses a truncated chain with fresh evidence at an older head, a fork, or another genesis", async (t) => {
+  pinClock(OCT_2026, t)
+  const c = await syntheticCluster()
+  c.add("nodes", {
+    nodes: c.image({
+      launch_file_digest: NODE_LAUNCH,
+    }),
+  })
+  c.routes("revision 1")
+  // Snapshot a frozen/truncated view at seq 2 carrying fresh /ca-evidence at seq 2.
+  const snapshotResp = await c.fetch(`${PREFIX}/log?from=0`)
+  const truncatedLog = (await snapshotResp.json()) as {
+    entries: unknown[]
+    head: { seq: number; hash: string }
+  }
+  assert.equal(truncatedLog.entries.length, 3)
+  const truncatedFetch: typeof fetch = async (input, init) => {
+    const url = (input as string).slice(PREFIX.length)
+    const from = /^\/log\?from=(\d+)$/.exec(url)?.[1]
+    if (from !== undefined) {
+      return Response.json({
+        entries: truncatedLog.entries.slice(Number(from)),
+        head: truncatedLog.head,
+      })
+    }
+    const res = await c.fetch(input, init)
+    if (url === "/ca-evidence") {
+      return Response.json({
+        ...(await res.json()),
+        head: {
+          seq: 2,
+          hash: c.hashes[2],
+        },
+        issued_at: Math.floor(Date.now() / 1000),
+      })
+    }
+    return res
+  }
+
+  // Advance the real chain to seq 3 and capture the verified checkpoint.
+  c.routes("revision 2")
+  const firstClient = createPublishedClient({
+    baseUrl: "https://router.test",
+    taImages: c.image({}),
+    operatorKeys: c.operatorPem,
+    fetch: c.fetch,
+    ...SYNTHETIC,
+  })
+  assert.equal(firstClient.chainFloor, undefined)
+  const firstSession = await injectVerifiers(firstClient, c.verifiers).connect()
+  assert.equal(firstSession.attestation.verdict, "verified")
+  const checkpoint = firstClient.chainFloor
+  assert.deepEqual(checkpoint, {
+    genesis: c.hashes[0],
+    seq: 3,
+    hash: c.hashes[3],
+  })
+
+  // Sanity check: the truncated view has fresh, valid evidence at seq 2 so a cold
+  // client without a chainFloor accepts it.
+  const withoutFloor = await publishedPolicy(
+    c.verifiers,
+    truncatedFetch,
+    PREFIX,
+    parseImages(c.image({}), "t"),
+    c.operatorPem,
+    SYNTHETIC,
+  )
+  assert.deepEqual(withoutFloor.chainHead, {
+    genesis: c.hashes[0],
+    seq: 2,
+    hash: c.hashes[2],
+  })
+
+  // A cold client seeded with the persisted chainFloor refuses the truncated
+  // chain even though its evidence is fresh.
+  const coldWithFloor = createPublishedClient({
+    baseUrl: "https://router.test",
+    taImages: c.image({}),
+    operatorKeys: c.operatorPem,
+    chainFloor: checkpoint,
+    fetch: truncatedFetch,
+    ...SYNTHETIC,
+  })
+  assert.deepEqual(coldWithFloor.chainFloor, checkpoint)
+  await assert.rejects(
+    injectVerifiers(coldWithFloor, c.verifiers).connect(),
+    deniedWith(/does not reach the chain floor 3/),
+  )
+
+  // A head with a diverging hash at floor.seq is refused.
+  await assert.rejects(
+    publishedPolicy(
+      c.verifiers,
+      c.fetch,
+      PREFIX,
+      parseImages(c.image({}), "t"),
+      c.operatorPem,
+      SYNTHETIC,
+      {},
+      undefined,
+      {
+        genesis: c.hashes[0],
+        seq: 3,
+        hash: "ff".repeat(32),
+      },
+    ),
+    deniedWith(/does not reach the chain floor 3/),
+  )
+
+  // A chain with a different genesis is refused even when signed by a trusted key.
+  await assert.rejects(
+    publishedPolicy(
+      c.verifiers,
+      c.fetch,
+      PREFIX,
+      parseImages(c.image({}), "t"),
+      c.operatorPem,
+      SYNTHETIC,
+      {},
+      undefined,
+      {
+        genesis: "ee".repeat(32),
+        seq: 0,
+        hash: "ee".repeat(32),
+      },
+    ),
+    deniedWith(/does not match the chain floor genesis/),
+  )
+
+  // A chain at or beyond the checkpoint succeeds and advances client.chainFloor.
+  c.routes("revision 3")
+  const resumed = createPublishedClient({
+    baseUrl: "https://router.test",
+    taImages: c.image({}),
+    operatorKeys: c.operatorPem,
+    chainFloor: checkpoint,
+    fetch: c.fetch,
+    ...SYNTHETIC,
+  })
+  await injectVerifiers(resumed, c.verifiers).connect()
+  assert.deepEqual(resumed.chainFloor, {
+    genesis: c.hashes[0],
+    seq: 4,
+    hash: c.hashes[4],
+  })
+})
+
+test("chainFloor option validation on C8sClient", async () => {
+  const taImages = await read("ta-images.json")
+  const operatorKeys = await read("operator-keys.pem")
+  const valid = {
+    genesis: "01".repeat(32),
+    seq: 2,
+    hash: "02".repeat(32),
+  }
+  assert.throws(
+    () =>
+      new C8sClient({
+        baseUrl: PREFIX,
+        meshCaPem: "pinned CA",
+        chainFloor: valid,
+      }),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "invalid_request" &&
+      e.message.includes("chainFloor requires taImages"),
+  )
+  for (const bad of [
+    null,
+    "floor",
+    [],
+    {
+      ...valid,
+      seq: -1,
+    },
+    {
+      ...valid,
+      seq: 1.5,
+    },
+    {
+      ...valid,
+      genesis: "ZZ".repeat(32),
+    },
+    {
+      ...valid,
+      hash: "02".repeat(31),
+    },
+    // seq 0 must match genesis
+    {
+      genesis: "01".repeat(32),
+      seq: 0,
+      hash: "02".repeat(32),
+    },
+  ]) {
+    assert.throws(
+      () =>
+        new C8sClient({
+          baseUrl: PREFIX,
+          taImages,
+          operatorKeys,
+          chainFloor: bad as never,
+        }),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+      JSON.stringify(bad),
+    )
+  }
+})
+
+test("taImages carrying approver_key is refused with invalid_request", async () => {
+  const doc = JSON.parse(await read("ta-images.json"))
+  delete doc.measurements[0].launch_file
+  delete doc.measurements[0].launch_file_digest
+  doc.measurements[0].approver_key = "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n"
+  const taImagesJson = JSON.stringify(doc)
+  const operatorKeys = await read("operator-keys.pem")
+  const isInvalid = (e: unknown) =>
+    e instanceof C8sVerifyError &&
+    e.code === "invalid_request" &&
+    e.message.includes("approver_key")
+  assert.throws(
+    () =>
+      new C8sClient({
+        baseUrl: PREFIX,
+        taImages: taImagesJson,
+        operatorKeys,
+      }),
+    isInvalid,
+  )
+  const parsed = parseImages(taImagesJson, "taImages")
+  await assert.rejects(derive(await served(), (await recorded()).at, parsed), isInvalid)
+})
+
+test("published fetches omit credentials, drop referrer, and refuse redirects", async () => {
+  const seen: RequestInit[] = []
+  const base = await served()
+  const spy: typeof fetch = (input, init) => {
+    seen.push(init ?? {})
+    return base(input, init)
+  }
+  await derive(spy, (await recorded()).at)
+  assert.ok(seen.length >= 2)
+  for (const init of seen) {
+    assert.equal(init.redirect, "manual")
+    assert.equal(init.credentials, "omit")
+    assert.equal(init.referrerPolicy, "no-referrer")
+  }
+})
+
+test("oversized wire strings in published documents produce bounded quoted error messages", async () => {
+  const huge = "x".repeat(1 << 20)
+  const { at } = await recorded()
+  const f = await served((name, page) => {
+    if (name !== "ca-evidence.json") {
+      return page
+    }
+    const ev = JSON.parse(page) as Record<string, unknown>
+    ev.cluster = huge
+    return JSON.stringify(ev)
+  })
+  await assert.rejects(
+    derive(f, at),
+    (e: unknown) =>
+      e instanceof C8sVerifyError && e.code === "published_denied" && e.message.length < 300,
+  )
 })

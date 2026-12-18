@@ -5,16 +5,21 @@ import { fileURLToPath } from "node:url"
 import { dirname, join } from "node:path"
 
 import { C8sClient as Client, C8sVerifyError, type C8sClientOptions } from "../src/index.js"
+import { generateKeyPairSync, sign } from "node:crypto"
+
 import { openHolder } from "../src/holder.js"
-import { hexToBytes } from "../src/base64.js"
-import { DEMO_MEASUREMENTS, DEMO_REQUIRE_FRESHNESS, DEMO_ROUTE_DIGEST } from "../demo/config.js"
-import { loadFixtures } from "./helpers.js"
+import { openSender } from "../src/sender.js"
+import { base64UrlToBytes, bytesToBase64Url, hexToBytes } from "../src/base64.js"
+import { DEMO_MEASUREMENTS, DEMO_ROUTE_DIGEST } from "../demo/config.js"
+import { injectVerifiers } from "../src/verify.js"
+import { acceptingFreshness, loadFixtures } from "./helpers.js"
 import { fixtureCollateral, OCT_2026, pinClock } from "./collateral.js"
 
-/** C8sClient with the recorded collateral of its fixture. */
+/** C8sClient with the recorded collateral of its fixture and freshness stand-in for the mock's recorded SNP report. */
 class C8sClient extends Client {
   constructor(o: C8sClientOptions) {
     super({ ...fixtureCollateral(o.platform), ...o })
+    injectVerifiers(this, acceptingFreshness())
   }
 }
 
@@ -56,7 +61,6 @@ test("end-to-end: identity-bound attestation and transcript-keyed channel", asyn
     const client = new C8sClient({
       baseUrl: `http://localhost:${port}`,
       measurements: DEMO_MEASUREMENTS,
-      requireFreshness: DEMO_REQUIRE_FRESHNESS,
       meshCaPem,
       routeDigests: [DEMO_ROUTE_DIGEST],
     })
@@ -67,7 +71,7 @@ test("end-to-end: identity-bound attestation and transcript-keyed channel", asyn
     assert.equal(session.followDigests, true)
     assert.equal(session.attestation.platform, "snp")
     assert.equal(session.attestation.measurement, DEMO_MEASUREMENTS[0])
-    assert.equal(session.attestation.identityBound, false) // recorded evidence
+    assert.equal(session.attestation.identityBound, true)
     assert.equal(session.attestation.keyAgreementContext.length, 48)
     assert.equal(session.attestation.cert.subjectCN, "lb.demo.c8s.local")
     assert.equal(session.attestation.trustClass, "specific-cluster") // meshCaPem pinned
@@ -123,7 +127,6 @@ test("end-to-end: identity-bound attestation and transcript-keyed channel", asyn
     const shareable = await new C8sClient({
       baseUrl: `http://localhost:${port}`,
       measurements: DEMO_MEASUREMENTS,
-      requireFreshness: DEMO_REQUIRE_FRESHNESS,
       meshCaPem,
       routeDigests: [DEMO_ROUTE_DIGEST],
     }).connect({
@@ -163,7 +166,6 @@ test("end-to-end: identity-bound attestation and transcript-keyed channel", asyn
     const clocked = await new C8sClient({
       baseUrl: `http://localhost:${port}`,
       measurements: DEMO_MEASUREMENTS,
-      requireFreshness: DEMO_REQUIRE_FRESHNESS,
       meshCaPem,
       routeDigests: [DEMO_ROUTE_DIGEST],
       now: () => now,
@@ -227,7 +229,6 @@ test("end-to-end: strict and following sessions, and a host that flips the kind"
       new C8sClient({
         baseUrl: `http://localhost:${port}`,
         measurements: DEMO_MEASUREMENTS,
-        requireFreshness: DEMO_REQUIRE_FRESHNESS,
         meshCaPem,
         routeDigests: [DEMO_ROUTE_DIGEST],
         fetch: rewriting(rewrite),
@@ -315,7 +316,9 @@ test("end-to-end: strict and following sessions, and a host that flips the kind"
       client({
         request: (body) => (body.follow_digests = true),
       }).connect(),
-      bundleCheck(/carries follow_digests true, but the handshake asked for a strict session/),
+      bundleCheck(
+        /carries follow_digests \(type boolean\), but the handshake asked for a strict session/,
+      ),
     )
     await assert.rejects(
       client({
@@ -323,13 +326,13 @@ test("end-to-end: strict and following sessions, and a host that flips the kind"
       }).connect({
         followDigests: true,
       }),
-      bundleCheck(/follow_digests is "true", want true/),
+      bundleCheck(/follow_digests has type string, want true/),
     )
     await assert.rejects(
       client({
         bundle: (bundle) => (bundle.follow_digests = false),
       }).connect(),
-      bundleCheck(/carries follow_digests false/),
+      bundleCheck(/carries follow_digests \(type boolean\)/),
     )
 
     // One that forges the bundle as well connects, but no request authenticates.
@@ -361,6 +364,334 @@ test("end-to-end: strict and following sessions, and a host that flips the kind"
           e.details.status === 400 &&
           e.details.code === "channel_error",
       )
+    }
+  } finally {
+    server.kill()
+  }
+})
+
+test("end-to-end: a router key, its record and senders", async () => {
+  const port = 8900 + Math.floor(Math.random() * 200)
+  const server = await startServer(port)
+  const baseUrl = `http://localhost:${port}`
+  // The mock stamps and checks key requests with its own clock, which the
+  // file's pinned Date does not reach.
+  const now = () => (performance.timeOrigin + performance.now()) / 1000
+  try {
+    const { meshCaPem } = await loadFixtures()
+    const client = (rewrite: Rewrite = {}) =>
+      new C8sClient({
+        baseUrl,
+        measurements: DEMO_MEASUREMENTS,
+        meshCaPem,
+        routeDigests: [DEMO_ROUTE_DIGEST],
+        fetch: rewriting(rewrite),
+        now,
+      })
+    const sent: Record<string, unknown>[] = []
+    const session = await client({
+      request: (body) => void sent.push({ ...body }),
+    }).connect({
+      routerKey: true,
+    })
+    assert.equal(sent[0].router_key, true)
+    assert.ok(session.routerKey)
+    assert.equal(session.routerKey.xwingEk.length, 1216)
+    // Without a workloadName pin, and with the demo's unstamped leaf,
+    // keyRecord() refuses unless opted out of both.
+    assert.throws(
+      () =>
+        session.keyRecord({
+          allowUnstampedRouter: true,
+        }),
+      (e: unknown) =>
+        e instanceof C8sVerifyError &&
+        e.code === "invalid_request" &&
+        e.message.includes("workloadName"),
+    )
+    assert.throws(
+      () =>
+        session.keyRecord({
+          allowUnpinnedWorkload: true,
+        }),
+      (e: unknown) =>
+        e instanceof C8sVerifyError && e.code === "invalid_request" && e.message.includes("stamp"),
+    )
+    const record = session.keyRecord({
+      allowUnstampedRouter: true,
+      allowUnpinnedWorkload: true,
+    })
+    assert.deepEqual(record.routeDigests, [DEMO_ROUTE_DIGEST])
+    assert.deepEqual(record.routerDigests, [""], "the demo leaf is unstamped")
+    assert.equal(record.keyId, session.routerKey.keyId)
+    assert.notEqual(record.keyId, session.sessionId)
+    assert.ok(record.expiresAt - now() > 3590 && record.expiresAt - now() <= 3600)
+    assert.equal(
+      session.keyRecord({
+        lifetimeSeconds: 60,
+        allowUnstampedRouter: true,
+        allowUnpinnedWorkload: true,
+      }).expiresAt,
+      record.expiresAt - 3540,
+    )
+    for (const lifetimeSeconds of [0, -1, 1.5, 3601, Infinity]) {
+      assert.throws(
+        () =>
+          session.keyRecord({
+            lifetimeSeconds,
+            allowUnstampedRouter: true,
+            allowUnpinnedWorkload: true,
+          }),
+        /lifetimeSeconds/,
+      )
+    }
+
+    // A session without a verified route policy cannot mint a key record.
+    const unverifiedRouteSession = await new C8sClient({
+      baseUrl,
+      measurements: DEMO_MEASUREMENTS,
+      meshCaPem,
+      now,
+    }).connect({
+      routerKey: true,
+    })
+    assert.equal(unverifiedRouteSession.attestation.routePolicy, "unverified")
+    assert.throws(
+      () =>
+        unverifiedRouteSession.keyRecord({
+          allowUnstampedRouter: true,
+          allowUnpinnedWorkload: true,
+        }),
+      (e: unknown) =>
+        e instanceof C8sVerifyError &&
+        e.code === "invalid_request" &&
+        e.message.includes("verified route policy"),
+    )
+    unverifiedRouteSession.close()
+
+    // Two senders from one record, and the session, against the same router.
+    const stored = JSON.parse(JSON.stringify(record)) as unknown
+    assert.throws(
+      () => openSender(stored, { baseUrl, now }),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+    )
+    const [a, b] = [
+      openSender(stored, {
+        baseUrl,
+        now,
+        allowUnstampedRouter: true,
+      }),
+      openSender(stored, {
+        baseUrl,
+        now,
+        allowUnstampedRouter: true,
+      }),
+    ]
+    const res = await a.fetch("/v1/echo", {
+      method: "POST",
+      body: "sealed to the key",
+    })
+    assert.equal(res.status, 200)
+    assert.ok((await res.text()).includes(JSON.stringify("sealed to the key")))
+    const stream = await b.fetch("/v1/stream")
+    assert.equal(stream.headers["content-type"], "text/event-stream")
+    assert.equal((await stream.text()).split("\n\n").length, 4)
+    assert.equal((await session.fetch("/v1/echo")).status, 200)
+
+    // The same sealed bytes twice: the router runs them once.
+    const prepared = await a.prepare("/v1/echo", {
+      method: "POST",
+      body: "once",
+    })
+    const sentOnce = await prepared.send()
+    await sentOnce.bytes()
+    await assert.rejects(prepared.send(), /answered/)
+
+    // A record whose digests the router does not apply is refused sealed, and
+    // the sender stays live.
+    const refusedWith = (code: string) => (e: unknown) =>
+      e instanceof C8sVerifyError && e.details.sealed === true && e.details.code === code
+    await assert.rejects(
+      openSender(
+        {
+          ...record,
+          routeDigests: ["01".repeat(32)],
+        },
+        {
+          baseUrl,
+          now,
+          allowUnstampedRouter: true,
+        },
+      ).fetch("/v1/echo"),
+      refusedWith("route_digest_changed"),
+    )
+    const otherRouter = openSender(
+      {
+        ...record,
+        routerDigests: ["02".repeat(32)],
+      },
+      { baseUrl, now },
+    )
+    await assert.rejects(
+      otherRouter.fetch("/v1/echo"),
+      (e: unknown) =>
+        refusedWith("router_digest_changed")(e) &&
+        typeof (e as C8sVerifyError).details.taCertPem === "string",
+    )
+    assert.equal(otherRouter.ended, undefined)
+
+    // A record with a flipped key: nothing authenticates at the router. The
+    // flipped byte is in the ML-KEM seed, so the key still encapsulates.
+    const ek = base64UrlToBytes(record.xwingEk)
+    ek[1152] ^= 1
+    await assert.rejects(
+      openSender(
+        {
+          ...record,
+          xwingEk: bytesToBase64Url(ek),
+        },
+        {
+          baseUrl,
+          now,
+          allowUnstampedRouter: true,
+        },
+      ).fetch("/v1/echo"),
+      (e: unknown) =>
+        e instanceof C8sVerifyError &&
+        e.details.sealed === false &&
+        e.details.status === 400 &&
+        e.details.code === "channel_error",
+    )
+
+    // A session that did not ask has no key.
+    const unasked = await client().connect()
+    assert.equal(unasked.routerKey, undefined)
+    assert.throws(() => unasked.keyRecord(), /connect with \{ routerKey: true \}/)
+
+    // A host that adds or removes the request member, or forges the key or
+    // its proof, fails the handshake.
+    const keyBinding = (message: RegExp) => (e: unknown) =>
+      e instanceof C8sVerifyError && e.code === "key_binding" && message.test(e.message)
+    const identityBinding = (e: unknown) =>
+      e instanceof C8sVerifyError && e.code === "identity_binding"
+    await assert.rejects(
+      client({
+        request: (body) => (body.router_key = true),
+      }).connect(),
+      identityBinding,
+    )
+    await assert.rejects(
+      client({
+        request: (body) => delete body.router_key,
+      }).connect({
+        routerKey: true,
+      }),
+      keyBinding(/has no router_key/),
+    )
+    let earlier: Record<string, unknown> | undefined
+    await client({
+      bundle: (bundle) => void (earlier = bundle.router_key as Record<string, unknown>),
+    }).connect({
+      routerKey: true,
+    })
+    const stranger = generateKeyPairSync("ec", {
+      namedCurve: "P-256",
+    }).privateKey
+    // The transcript commits the key, so another key fails the identity proof.
+    const swapped: [string, (key: Record<string, unknown>) => void][] = [
+      [
+        "another key",
+        (key) => {
+          const flipped = base64UrlToBytes(key.xwing_ek as string)
+          flipped[1] ^= 1
+          key.xwing_ek = bytesToBase64Url(flipped)
+        },
+      ],
+      ["another key ID", (key) => (key.key_id = bytesToBase64Url(new Uint8Array(16)))],
+    ]
+    for (const [name, swap] of swapped) {
+      await assert.rejects(
+        client({
+          bundle: (bundle) => swap(bundle.router_key as Record<string, unknown>),
+        }).connect({
+          routerKey: true,
+        }),
+        identityBinding,
+        name,
+      )
+    }
+    const forged: [string, (key: Record<string, unknown>) => void][] = [
+      ["a proof over another transcript", (key) => (key.proof = earlier!.proof)],
+      [
+        "a proof by another key",
+        (key) =>
+          (key.proof = bytesToBase64Url(
+            sign("sha384", new Uint8Array(48), {
+              key: stranger,
+              dsaEncoding: "der",
+            }),
+          )),
+      ],
+    ]
+    for (const [name, forge] of forged) {
+      await assert.rejects(
+        client({
+          bundle: (bundle) => forge(bundle.router_key as Record<string, unknown>),
+        }).connect({
+          routerKey: true,
+        }),
+        keyBinding(/router key proof does not verify with the mesh leaf/),
+        name,
+      )
+    }
+
+    for (const [name, value] of [
+      [
+        "a short key",
+        {
+          ...earlier,
+          xwing_ek: bytesToBase64Url(new Uint8Array(1215)),
+        },
+      ],
+      [
+        "a padded key ID",
+        {
+          ...earlier,
+          key_id: `${earlier!.key_id as string}==`,
+        },
+      ],
+      [
+        "no proof",
+        {
+          ...earlier,
+          proof: undefined,
+        },
+      ],
+      ["a string", "key"],
+    ] as const) {
+      await assert.rejects(
+        client({
+          bundle: (bundle) => (bundle.router_key = value),
+        }).connect({
+          routerKey: true,
+        }),
+        keyBinding(/router_key/),
+        name,
+      )
+    }
+
+    // The router refuses every other type of the request member before any key work.
+    for (const value of ["true", null, 1, {}]) {
+      const answer = await fetch(`${baseUrl}/.well-known/c8s/attest-pq`, {
+        method: "POST",
+        body: JSON.stringify({
+          nonce: bytesToBase64Url(new Uint8Array(32)),
+          xwing_ek: bytesToBase64Url(new Uint8Array(1216)),
+          router_key: value,
+        }),
+      })
+      assert.equal(answer.status, 400, JSON.stringify(value))
+      assert.match(((await answer.json()) as { message: string }).message, /router_key/)
     }
   } finally {
     server.kill()

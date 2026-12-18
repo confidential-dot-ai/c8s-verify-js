@@ -20,10 +20,10 @@ const client = createPublishedClient({
 const session = await client.connect();
 ```
 
-- **Cluster identity:** `operatorKeys` makes it *your* cluster. Because TA images are public, the chain's genesis must be signed by one of `operatorKeys` (a genesis that only lists your key, signed by another, is refused).
+- **Cluster identity and operator authority:** Published trust identifies a cluster by its operator key alone. Use one operator key per cluster: a key that signed two genesis entries makes those clusters interchangeable to a client. In published trust, the holder of an `operatorKeys` key chooses the node image, the allowlist, and the routes. To set your own pins, use pinned trust (`createPinnedClient`) instead. Because TA images are public, the chain's genesis must be signed by one of `operatorKeys` (a genesis that only lists your key, signed by another, is refused).
 - **What each `connect()` verifies:** checks the genesis signature against `operatorKeys` before decoding anything in it, walks the chain from genesis, checks signatures and links, requires CA evidence naming the chain's cluster, genesis, and a held head, carrying exactly one CA certificate for the genesis mesh CA key, at most 30 minutes old, and verifying against an image in `taImages` (MRTD, RTMR[1], RTMR[2], optional launch file, and RTMR[3] = launch file). It then verifies the router with that CA as `meshCaPem`, the chain's node image as `tdxImage`, its launch binding as the RTMR[3] seed, its allowlist and route digest, and the TA seed plus all chain allowlists as `pinPolicies`. Passing derived options, `routeFloor`, or bad `operatorKeys` throws `invalid_request`; non-TDX `taImages` or multi-node-image chains throw `unsupported`; TA chain/CA-evidence failures, including a log page or CA evidence over its limit ([client limits](../PROTOCOL.md#client-limits)), throw `published_denied`; router checks throw their normal error codes.
 - **Caching and refresh:** the client caches the verified chain and CA evidence, fetching only entries after the kept head (failing without replacing the chain if the log diverges). It re-verifies CA evidence at 20 minutes, or as soon as the chain changes its accepted Trust Authority builds, and refuses it past 30 minutes (local clock). On a route digest mismatch, it reads new entries once and re-checks the evidence.
-- **Limits:** TDX-only; the chain must pin exactly one node image; allowlists are hashed as published (matching canonical digests when written by `c8s ta`); browsers need a publicly trusted TLS cert and CORS on `/.well-known/c8s/`.
+- **Limits:** TDX-only; one FMSPC and PCK CA per client (build one client per platform, plus optional `taCollateral` when the TA runs on another platform); the chain must pin exactly one node image; allowlists are hashed as published (matching canonical digests when written by `c8s ta`); browsers need a publicly trusted TLS cert and CORS on `/.well-known/c8s/`.
 
 ## Pinned trust
 
@@ -33,7 +33,7 @@ const session = await client.connect();
 
 | Anchor | `attestation.trustClass` | Properties and caveats |
 |---|---|---|
-| `meshCaPem` | `"specific-cluster"` | Unique per cluster, generated inside the TA's TEE. Rotates on reinstall or single-TA restart. Prefer **one** PEM block: multiple blocks are each trusted independently (useful only during CA rotation). |
+| `meshCaPem` | `"specific-cluster"` | Unique per cluster. A mesh CA pin names the cluster; it does not show that the CA key is held by an attested Trust Authority (published trust does). Rotates on reinstall or single-TA restart. Prefer **one** PEM block: multiple blocks are each trusted independently (useful only during CA rotation). |
 | `allowlist` | `"deployment-class"` | Exact canonical bytes (e.g. from `GET /allowlist`; strings are UTF-8 encoded verbatim — never re-serialize JSON). Derives the mesh CA from the hardware-bound transcript and enforces the leaf's matched-workload stamp. Proves an instance of the measured deployment, not a specific cluster; refuses `requireFreshness: false` without `meshCaPem`. |
 | `operatorPublicKeyPem` / `expectedRtmr3` (TDX) | *(with anchor above)* | Cluster-unique RTMR[3] seed (`SHA-384(0x00*48 ‖ SHA-384(operator PEM))`). Publishable in advance; survives reinstalls and image rebuilds. Rejected on SNP. |
 
@@ -41,11 +41,11 @@ Pinning `meshCaPem` + `allowlist` (and on TDX, RTMR[3]) is strictly stronger tha
 
 ### Platform, image, and register pins
 
-Supported `platform` tags: `"snp"` (default for `createPinnedClient`), `"az-snp"`, `"tdx"`, `"az-tdx"`.
+Supported `platform` tags: `"snp"` (default for `createPinnedClient`) and `"tdx"`.
 
 | Option | `c8s verify` flag | Platforms | Checks and constraints |
 |---|---|---|---|
-| `measurements` | `--measurement` | All | Non-empty list of hex SHA-384 launch digests. On TDX covers TDVF (`MRTD`) only — warns with `meshCaPem`, fails with `measurement_incomplete` without it. Excludes `tdxImage`. |
+| `measurements` | `--measurement` | All | Non-empty list of hex SHA-384 launch digests. On TDX covers TDVF (`MRTD`) only — fails with `measurement_incomplete` unless `allowIncompleteTdxImage: true` is set (which warns). Excludes `tdxImage`. |
 | `tdxImage` | `--image-manifest` | TDX | Complete `{ mrtd, rtmr1, rtmr2 }` tuple (96 lowercase hex each; use `parseImageManifest(bytes)`). Replaces `measurements`; `mrtd` mismatch throws `measurement_denied`, `rtmr1`/`rtmr2` throws `rtmr_denied`. Rejected on SNP. |
 | `generation` | — | `"snp"` only | Pins AMD generation `"milan" \| "genoa" \| "turin"` against both the report's VEK chain and declared generation (mismatched/missing declared generation always fails with `verification_failed`). Rejected on other platforms. |
 | `expectedRtmr3` | — | TDX | 96-hex bare RTMR[3] seed; replays `measured_policies` (up to 256 entries; bad replay throws `rtmr3_denied`). Rejected on SNP. |
@@ -53,7 +53,7 @@ Supported `platform` tags: `"snp"` (default for `createPinnedClient`), `"az-snp"
 | `rtmrs: { 1, 2, 3 }` | `--rtmr` | TDX | Manual register pins: `1`/`2` exclude `tdxImage`; `3` requires `tdxImage` (`1`/`2` do not stand in for `tdxImage`). |
 | `rtmr3Binding` | — | TDX | Pins RTMR[3] as `attestation-go/runtimemeasure` binds it: `{ anchor \| anchorDigest }` (launch file bytes or SHA-384 hex) plus `extends` or guest `journal` (prefix match; exposed as `rtmr3Extends`; mismatch throws `rtmr3_denied`). Requires `tdxImage`; excludes other RTMR[3] pins. |
 | `hostDataBinding` | — | `"snp"` only | Pins bare SEV-SNP `HOSTDATA` to SHA-256 of a launch file (`anchor` or `anchorDigest`). Mismatch throws `init_data_denied`; excludes `initDataHash`. |
-| `initDataHash` | `--init-data` | All | Expected SHA-256 hex of init-data (`HOST_DATA`, `MRCONFIGID`, or vTPM `PCR[8]`). |
+| `initDataHash` | `--init-data` | All | Expected SHA-256 hex of init-data (`HOST_DATA` or `MRCONFIGID`). |
 | `sandboxId` | `--sandbox-id` | All | Expected pod sandbox ID on the mesh leaf. Requires `meshCaPem`. |
 
 Offline helpers matching `runtimemeasure`: `parseJournal`, `rtmr3Expected`, `hostData`, `launchFileDigest`, `canonicalDigest`.
@@ -64,16 +64,16 @@ WASM does no network I/O and vendor endpoints omit CORS headers, so fetch collat
 
 - **`snpCrl`** (SEV-SNP VCEK): DER CRL from `https://kdsintf.amd.com/vcek/v1/<product>/crl`.
 - **`snpVlekCrl`** (SEV-SNP VLEK): DER CRL from `https://kdsintf.amd.com/vlek/v1/<product>/crl` (VCEK CRL never answers for VLEK).
-- **`tdxCollateral`** (`tdx`, `az-tdx`): Intel PCS v4 object `{ tcbInfo, tcbInfoIssuerChain, qeIdentity, qeIdentityIssuerChain, pckCrl, pckCrlIssuerChain, rootCaCrl }` (bodies verbatim as string/`Uint8Array`, issuer chain headers URL-decoded to PEM).
+- **`tdxCollateral`** (`tdx`): Intel PCS v4 object `{ tcbInfo, tcbInfoIssuerChain, qeIdentity, qeIdentityIssuerChain, pckCrl, pckCrlIssuerChain, rootCaCrl }` (bodies verbatim as string/`Uint8Array`, issuer chain headers URL-decoded to PEM).
 
 Revoked endorsement certs, collateral past `nextUpdate` (**0-day grace**, stricter than `attestation-rs`'s 7-day grace), or collateral below the verifier's version floor fail with `collateral_denied`. Non-vendor collateral fails with `verification_failed`. Collateral and vendor certs are always judged at the current clock (`at` applies only to the mesh certificate chain).
 
-- **SEV-SNP `minTcb`:** optional `{ bootloader, tee, snp, microcode, fmc? }` SPL floor (from AMD security bulletins). Reported, committed, and launch TCB must each meet it (`tcb_denied`). Without it, unpatched firmware passes.
+- **SEV-SNP `minTcb`:** optional `{ bootloader, tee, snp, microcode, fmc? }` SPL floor. Reported, committed, and launch TCB must each meet it (`tcb_denied`). Without it, unpatched firmware passes and the verdict carries a warning. Pin a generation-specific floor (`milan`, `genoa`, or `turin` — include `fmc` on Turin) from the latest AMD SEV-SNP security bulletin and AMD KDS TCB values for your deployment's processor generation, and raise the floor as AMD publishes firmware advisories.
 - **TDX `tdxTcbStatuses`:** defaults to `["UpToDate"]`. `Revoked` and `NoMatchingLevel` are never accepted. Evaluated status is on `attestation.tdxTcb` (`{ status, fmspc, advisoryIds }`).
 
 ## Routes
 
-`session.attestation.routeDigest` (64 lowercase hex, hardware-bound when `identityBound` is true) records the route manifest applied at session admission. With `createPinnedClient` and no route options, `routePolicy` is `"unverified"` (`createPublishedClient` sets `"pinned"`).
+`session.attestation.routeDigest` (64 lowercase hex, hardware-bound when `identityBound` is true) records the route manifest applied at session admission. With `createPinnedClient` and no route options, `routePolicy` is `"unverified"` and the verdict carries a warning (`createPublishedClient` sets `"pinned"`).
 
 - **`routeDigests`:** pin one or more expected digests (`c8s routes digest`); pass old and new during rollouts. Mismatch throws `route_denied`. Excludes `routeOperatorKeys`.
 - **`routeOperatorKeys`:** PEM bundle of operator ECDSA public keys (P-256, P-384, or P-521; excludes `routeDigests` and `taImages`). Requires `router.routePublication.enabled` and browser CORS on `/.well-known/c8s/routes` (enabled by default in the c8s chart via `router.cors.protocolEndpoints`). `connect()` fetches the manifest before the handshake, verifies the signature, matches its digest (retrying once on mismatch), sets `routePolicy: "operator-signed"` and `routeRevision`, and makes `session.fetch()` fail closed (`route_unmatched`) for unrouted requests.
@@ -101,7 +101,7 @@ const client = createPinnedClient({
 const session = await client.connect();
 ```
 
-Every result carries `verdict` (`"verified"` or `"partial"` with gaps in `notProven`), which judges policy history only — other gaps (such as `requireFreshness: false` or MRTD-only TDX) stay in `warnings` even when `verdict === "verified"`. `connect()` throws `policy_history_unproven` on `"partial"` unless `allowPartial: true`.
+Every result carries `verdict` (`"verified"` or `"partial"` with gaps in `notProven`), which judges policy history only — other gaps (such as `requireFreshness: false` on offline `verifyAttestation`, missing SNP `minTcb`, unverified routes, or opted-in MRTD-only TDX) stay in `warnings` even when `verdict === "verified"`. `connect()` throws `policy_history_unproven` on `"partial"` unless `allowPartial: true`. Published trust requires the leaf's stamp to be the chain's current allowlist, and accepts any allowlist the operator-signed chain ever held in the node's measured history.
 
 | Node and options | Result |
 |---|---|

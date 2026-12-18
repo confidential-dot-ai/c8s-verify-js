@@ -1,152 +1,113 @@
 // The refresher's decisions, apart from its I/O so tests can drive them.
-// refresh-session.ts wires them to Cloudflare KV, the network and the
-// handshake.
+// refresh-key.ts wires them to Cloudflare KV, the network and the handshake.
 
-import { RETIRED_KEY, SESSION_KEY, SIGNAL_KEY, rotateAt, type SessionRecord, type Signal } from "./session-record.js";
-
-/** The most bytes of a route publication read, as the main entry point's MAX_ROUTE_PUBLICATION_BYTES. */
-export const MAX_PUBLICATION_BYTES = 4 << 20;
+import { KEY_KEY, RETIRED_KEY, SIGNAL_KEY, rotateAt, type KeyRecord, type Signal } from "./key-store.js";
 
 export interface Refresher {
-  /** The router's base URL. */
-  upstream: string;
-  fetch: typeof fetch;
   /** Read a KV value, undefined when absent. */
   get(key: string): Promise<string | undefined>;
   delete(key: string): Promise<void>;
-  store(record: SessionRecord): Promise<void>;
-  /** Run a verified handshake and store its session. */
-  handshake(): Promise<void>;
-  /** Verify a route publication under the operator keys and return its digest, hex. */
-  verifyRoutes(publication: Uint8Array): Promise<{ routeDigest: string }>;
+  store(record: KeyRecord): Promise<void>;
+  /** Run a verified handshake and return its key record, signed. */
+  handshake(): Promise<KeyRecord>;
+  /** Whether a stored record may stay in use: it parses, its lifetime is bounded, and its signature verifies. */
+  valid(raw: string): Promise<boolean>;
   /** The clock, in Unix seconds. */
   now(): number;
 }
 
 /** What one run did. */
-export type Outcome = "handshake" | "updated" | "kept";
+export type Outcome = "handshake" | "kept";
 
-/** One run: rotate, retire or update the stored session, then drop the signals. */
+/**
+ * One run: replace the stored record when absent, invalid, nearing expiry,
+ * retired, or signalled for any digest change, then drop the signals it answered. The
+ * stored record is replaced only by one a full attested handshake verified: a
+ * failed handshake leaves it, and the signals, for the next run.
+ */
 export async function refresh(r: Refresher): Promise<Outcome> {
-  const record = parseRecord(await r.get(SESSION_KEY));
+  const rawRecord = await r.get(KEY_KEY);
+  const record = rawRecord !== undefined && (await r.valid(rawRecord)) ? parseRecord(rawRecord) : undefined;
   const rawRetired = await r.get(RETIRED_KEY);
   const rawSignal = await r.get(SIGNAL_KEY);
-  const pending = aboutSession(record, parseSignal(rawSignal));
+  const retired = aboutRecord(record, parseSignal(rawRetired)) !== undefined;
+  const pending = aboutRecord(record, parseSignal(rawSignal)) !== undefined;
   let outcome: Outcome = "kept";
-  const retired = aboutSession(record, parseSignal(rawRetired)) !== undefined;
-  if (retired) {
-    // INVARIANT: a retired session's secret leaves KV even when the handshake fails.
-    await r.delete(SESSION_KEY);
-  }
-  if (record === undefined || r.now() >= rotateAt(record.session) || retired) {
-    await r.handshake();
-    outcome = "handshake";
-  } else if (pending !== undefined) {
-    const expect = await verified(r, record, pending);
-    if (expect === undefined) {
-      // The full policy decides about a digest this script cannot verify.
-      await r.handshake();
-      outcome = "handshake";
-    } else {
-      await r.store({ ...record, expect });
-      outcome = "updated";
+  if (record === undefined || r.now() >= rotateAt(record) || retired || pending) {
+    const next = await r.handshake();
+    // Re-read before writing so an overlapping run's newer record is not overwritten.
+    if ((await r.get(KEY_KEY)) === rawRecord) {
+      await r.store(next);
     }
+    outcome = "handshake";
   }
-  if (rawRetired !== undefined) {
+  // Delete a signal only if its KV value is unchanged since it was read.
+  if (rawRetired !== undefined && (await r.get(RETIRED_KEY)) === rawRetired) {
     await r.delete(RETIRED_KEY);
   }
-  if (rawSignal !== undefined) {
+  if (rawSignal !== undefined && (await r.get(SIGNAL_KEY)) === rawSignal) {
     await r.delete(SIGNAL_KEY);
   }
   return outcome;
 }
 
-/** `signal` when it is about the record's session; a signal about an older session is stale. */
-function aboutSession(record: SessionRecord | undefined, signal: Signal | undefined): Signal | undefined {
-  return signal?.sessionId === record?.session.sessionId ? signal : undefined;
-}
+/** The library's verifyKeyRecord, passed in so that this file imports only key-store.ts. */
+type VerifyRecord = (record: unknown, options: { recordKey: string; now: () => number }) => Promise<unknown>;
 
 /**
- * The record's digests with the route digest `signal` names, once it is that
- * of the manifest the router publishes under your operator's keys. Undefined
- * for anything else: a new router digest must name the allowlist of the Trust
- * Authority's chain your operator signs, which only the handshake's policy
- * checks.
+ * The refresher's record key from the PKCS8 bytes of RECORD_SIGNING_KEY: the key it signs with,
+ * its public half as RECORD_PUBLIC_KEY takes it, and the {@link Refresher.valid} check of a stored record.
  */
-async function verified(r: Refresher, record: SessionRecord, signal: Signal): Promise<SessionRecord["expect"]> {
-  // INVARIANT: this session's router sent the digest; it refuses older revisions, and a restart ends the session.
-  // A strict session cannot name digests, and its digest refusal ended it.
-  if (
-    record.session.followDigests !== true ||
-    signal.code !== "route_digest_changed" ||
-    signal.routeDigest === undefined
-  ) {
-    return undefined;
+export async function recordSigner(
+  pkcs8: Uint8Array,
+  verify: VerifyRecord,
+  now: () => number,
+): Promise<{ signingKey: CryptoKey; publicKey: string; valid: (raw: string) => Promise<boolean> }> {
+  // Extractable only so its JWK yields the public half.
+  const signingKey = await crypto.subtle.importKey("pkcs8", new Uint8Array(pkcs8), { name: "Ed25519" }, true, ["sign"]);
+  const { x } = await crypto.subtle.exportKey("jwk", signingKey);
+  if (x === undefined) {
+    throw new Error("config_invalid: RECORD_SIGNING_KEY has no public key");
   }
-  try {
-    const res = await r.fetch(`${r.upstream.replace(/\/+$/, "")}/.well-known/c8s/routes`);
-    const publication = res.ok ? await readCapped(res, MAX_PUBLICATION_BYTES) : undefined;
-    if (publication === undefined) {
-      return undefined;
-    }
-    const routes = await r.verifyRoutes(publication);
-    return routes.routeDigest === signal.routeDigest ? { ...record.expect, route: [routes.routeDigest] } : undefined;
-  } catch {
-    // Unverifiable: the caller runs a new handshake.
-    return undefined;
-  }
+  return {
+    signingKey,
+    publicKey: x,
+    valid: async (raw) => {
+      try {
+        await verify(JSON.parse(raw), { recordKey: x, now });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  };
 }
 
-/** A response body, or undefined once it exceeds `max` bytes. */
-async function readCapped(res: Response, max: number): Promise<Uint8Array | undefined> {
-  if (res.body === null) {
-    return new Uint8Array(0);
-  }
-  const reader = res.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let length = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) {
-      break;
-    }
-    length += value.length;
-    if (length > max) {
-      await reader.cancel();
-      return undefined;
-    }
-    chunks.push(value);
-  }
-  const body = new Uint8Array(length);
-  let offset = 0;
-  for (const chunk of chunks) {
-    body.set(chunk, offset);
-    offset += chunk.length;
-  }
-  return body;
+/** `signal` when it is about the stored record; a signal about another record is stale. */
+function aboutRecord(record: KeyRecord | undefined, signal: Signal | undefined): Signal | undefined {
+  return record !== undefined && signal?.keyId === record.keyId && signal.expiresAt === record.expiresAt
+    ? signal
+    : undefined;
 }
 
 /** A stored record, or undefined when the value is absent or not one: the run then replaces it. */
-export function parseRecord(raw: string | undefined): SessionRecord | undefined {
+export function parseRecord(raw: string | undefined): KeyRecord | undefined {
   const value = parseJson(raw);
-  const session = value?.session as Record<string, unknown> | undefined;
   if (
-    session === null ||
-    typeof session !== "object" ||
-    typeof session.sessionId !== "string" ||
-    !Number.isSafeInteger(session.establishedAt) ||
-    (session.maxAgeSeconds !== undefined && !Number.isSafeInteger(session.maxAgeSeconds)) ||
-    (session.followDigests !== undefined && typeof session.followDigests !== "boolean")
+    typeof value?.keyId !== "string" ||
+    !Number.isSafeInteger(value.expiresAt) ||
+    !Array.isArray(value.routeDigests) ||
+    !value.routeDigests.every((digest) => typeof digest === "string")
   ) {
     return undefined;
   }
-  return value as unknown as SessionRecord;
+  return value as unknown as KeyRecord;
 }
 
 /** A stored signal, or undefined when the value is absent or not one. */
 export function parseSignal(raw: string | undefined): Signal | undefined {
   const value = parseJson(raw);
-  if (typeof value?.sessionId !== "string" || typeof value.code !== "string") {
+  if (typeof value?.keyId !== "string" || !Number.isSafeInteger(value.expiresAt) || typeof value.code !== "string") {
     return undefined;
   }
   return value as unknown as Signal;

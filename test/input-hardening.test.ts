@@ -9,6 +9,7 @@ import { dirname, join } from "node:path"
 
 import { C8sClient, type C8sClientOptions, type SnpMinTcb } from "../src/index.js"
 import {
+  injectVerifiers,
   verifyAttestation,
   verifyAttestLB,
   verifyEvidence,
@@ -19,11 +20,17 @@ import {
 import { C8sVerifyError, type C8sErrorCode } from "../src/errors.js"
 import { base64UrlToBytes, bytesToBase64Url, bytesToHex } from "../src/base64.js"
 import { generateNonce } from "../src/nonce.js"
-import type { Evidence } from "../src/hcl.js"
+import type { Evidence } from "../src/evidence-types.js"
 import type { XWingKeyPair } from "../src/keyagreement.js"
 import { collateralNeeded, verifyEnvelope } from "../src/wasm-loader.js"
 import { DEMO_MEASUREMENTS } from "../demo/config.js"
-import { buildBundle, buildLBBundle, loadFixtures, TEST_ROUTE_DIGEST } from "./helpers.js"
+import {
+  acceptingFreshness,
+  buildBundle,
+  buildLBBundle,
+  loadFixtures,
+  TEST_ROUTE_DIGEST,
+} from "./helpers.js"
 import { fixtureCollateral, OCT_2026, pinClock, snpCrl } from "./collateral.js"
 
 pinClock(OCT_2026)
@@ -53,14 +60,13 @@ const TDX = {
   snpCrl: undefined,
   platform: "tdx",
   measurements: [TDX_MRTD],
+  allowIncompleteTdxImage: true,
 }
-// The CoCo az-snp fixture's launch measurement (see snp-policy.test.ts).
-const COCO = {
-  platform: "az-snp",
-  measurements: [
-    "9ac48fcac8a2d88aeeff8d427ad4f2be0e3917c748a18bdf52cc317e7fe20308b459d5ef1a12e0c22944eb386d17c315",
-  ],
-  snpCrl: snpCrl("milan"),
+const SNP = {
+  platform: "snp",
+  measurements: DEMO_MEASUREMENTS,
+  snpCrl: snpCrl("genoa"),
+  allowUnpinned: true,
 }
 
 const code = (want: C8sErrorCode) => (e: unknown) => e instanceof C8sVerifyError && e.code === want
@@ -92,8 +98,7 @@ function throwing<T extends object>(base: T, ...keys: string[]): T {
   return o as T
 }
 
-const cocoEvidence = async (): Promise<Evidence> =>
-  JSON.parse(await readFile(join(FIX, "az-snp-coco-bound.json"), "utf8")).evidence as Evidence
+const snpEvidence = async (): Promise<Evidence> => (await loadFixtures()).snpEvidence
 
 const tdxEvidence = async (): Promise<Evidence> =>
   JSON.parse(await readFile(join(FIX, "c8s-verify-v1", "tdx-bundle.json"), "utf8")).evidence
@@ -111,7 +116,6 @@ async function clientOptions(o: Partial<C8sClientOptions> = {}): Promise<C8sClie
     ...fixtureCollateral(),
     baseUrl: "http://lb.test",
     measurements: DEMO_MEASUREMENTS,
-    requireFreshness: false,
     meshCaPem: (await loadFixtures()).meshCaPem,
     fetch: () => Promise.reject(new Error("no network")),
     ...o,
@@ -225,7 +229,10 @@ test("the client enforces the TDX TCB statuses it validated at construction", as
     platform: "tdx",
   })
   const tdxTcbStatuses: NonNullable<C8sClientOptions["tdxTcbStatuses"]> = ["OutOfDate"]
-  const client = new C8sClient(await clientOptions({ ...TDX, tdxTcbStatuses, fetch }))
+  const client = injectVerifiers(
+    new C8sClient(await clientOptions({ ...TDX, tdxTcbStatuses, fetch })),
+    acceptingFreshness(),
+  )
   tdxTcbStatuses[0] = "UpToDate"
   await assert.rejects(client.attestLB(LEAF), code("tcb_denied"))
 })
@@ -235,7 +242,7 @@ test("the client enforces the TDX TCB statuses it validated at construction", as
 test("null minTcb is an invalid request on every entry point; undefined is no floor", async () => {
   const minTcb = null as unknown as SnpMinTcb
   await assert.rejects(
-    verifyEvidence(await cocoEvidence(), { ...COCO, minTcb }),
+    verifyEvidence(await snpEvidence(), { ...SNP, minTcb }),
     code("invalid_request"),
   )
   const nonce = generateNonce()
@@ -247,30 +254,30 @@ test("null minTcb is an invalid request on every entry point; undefined is no fl
   assert.throws(
     () =>
       new C8sClient({
-        ...COCO,
+        ...SNP,
         baseUrl: "http://lb.test",
         meshCaPem,
         minTcb,
       }),
     code("invalid_request"),
   )
-  const res = await verifyEvidence(await cocoEvidence(), {
-    ...COCO,
+  const res = await verifyEvidence(await snpEvidence(), {
+    ...SNP,
     minTcb: undefined,
   })
   assert.equal(res.ok, true)
 })
 
 test("a minTcb option that throws is an invalid request on every entry point", async () => {
-  const opts = throwing({ ...COCO }, "minTcb")
-  await assert.rejects(verifyEvidence(await cocoEvidence(), opts), code("invalid_request"))
+  const opts = throwing({ ...SNP }, "minTcb")
+  await assert.rejects(verifyEvidence(await snpEvidence(), opts), code("invalid_request"))
   const nonce = generateNonce()
   const { bundle, meshCaPem } = await buildBundle(nonce)
   const checked = throwing(policy(meshCaPem), "minTcb")
   await assert.rejects(verifyAttestation(bundle, nonce, checked), code("invalid_request"))
   const clientOpts = throwing(
     {
-      ...COCO,
+      ...SNP,
       baseUrl: "http://lb.test",
       meshCaPem,
     },
@@ -281,10 +288,7 @@ test("a minTcb option that throws is an invalid request on every entry point", a
 
 test("the verifier enforces the minTcb component that was validated", async () => {
   const minTcb = shifting(HIGH_TCB, "microcode", 255, 0)
-  await assert.rejects(
-    verifyEvidence(await cocoEvidence(), { ...COCO, minTcb }),
-    code("tcb_denied"),
-  )
+  await assert.rejects(verifyEvidence(await snpEvidence(), { ...SNP, minTcb }), code("tcb_denied"))
   const nonce = generateNonce()
   const { bundle, meshCaPem } = await buildBundle(nonce)
   await assert.rejects(
@@ -300,8 +304,8 @@ test("the verifier enforces the minTcb component that was validated", async () =
 })
 
 test("a minTcb option read again cannot drop the floor", async () => {
-  const opts = shifting({ ...COCO }, "minTcb", HIGH_TCB, undefined)
-  await assert.rejects(verifyEvidence(await cocoEvidence(), opts), code("tcb_denied"))
+  const opts = shifting({ ...SNP }, "minTcb", HIGH_TCB, undefined)
+  await assert.rejects(verifyEvidence(await snpEvidence(), opts), code("tcb_denied"))
 })
 
 test("a minTcb inherited from a prototype is still enforced", async () => {
@@ -309,23 +313,23 @@ test("a minTcb inherited from a prototype is still enforced", async () => {
     Object.create({
       minTcb: HIGH_TCB,
     }),
-    COCO,
+    SNP,
   )
-  await assert.rejects(verifyEvidence(await cocoEvidence(), inheritedOption), code("tcb_denied"))
+  await assert.rejects(verifyEvidence(await snpEvidence(), inheritedOption), code("tcb_denied"))
   const inheritedComponents = {
-    ...COCO,
+    ...SNP,
     minTcb: Object.create(HIGH_TCB) as SnpMinTcb,
   }
-  await assert.rejects(
-    verifyEvidence(await cocoEvidence(), inheritedComponents),
-    code("tcb_denied"),
-  )
+  await assert.rejects(verifyEvidence(await snpEvidence(), inheritedComponents), code("tcb_denied"))
 })
 
 test("the client enforces the minTcb it validated at construction", async () => {
   const minTcb = shifting(HIGH_TCB, "microcode", 255, 0)
   const fetch = lbNode()
-  const client = new C8sClient(await clientOptions({ minTcb, fetch }))
+  const client = injectVerifiers(
+    new C8sClient(await clientOptions({ minTcb, fetch })),
+    acceptingFreshness(),
+  )
   await assert.rejects(client.attestLB(LEAF), code("tcb_denied"))
 })
 
@@ -334,12 +338,12 @@ test("an optional fmc reaches the verifier only when set", async () => {
   const capture = {
     collateralNeeded,
     verify: (envelope: string, policies: string, held: string) => {
-      sent.push(JSON.parse(policies)["az-snp"].min_tcb)
+      sent.push(JSON.parse(policies).snp.min_tcb)
       return verifyEnvelope(envelope, policies, held)
     },
   }
-  const ok = await verifyEvidenceWith(capture, await cocoEvidence(), {
-    ...COCO,
+  const ok = await verifyEvidenceWith(capture, await snpEvidence(), {
+    ...SNP,
     minTcb: {
       ...ZERO_TCB,
       fmc: undefined,
@@ -347,8 +351,8 @@ test("an optional fmc reaches the verifier only when set", async () => {
   })
   assert.equal(ok.ok, true)
   await assert.rejects(
-    verifyEvidenceWith(capture, await cocoEvidence(), {
-      ...COCO,
+    verifyEvidenceWith(capture, await snpEvidence(), {
+      ...SNP,
       minTcb: {
         ...ZERO_TCB,
         fmc: 0,
@@ -372,16 +376,13 @@ test("an fmc floor of 0 counts even when its getter deletes itself", async () =>
     enumerable: true,
     get: () => (delete (minTcb as Partial<SnpMinTcb>).fmc, 0),
   })
-  await assert.rejects(
-    verifyEvidence(await cocoEvidence(), { ...COCO, minTcb }),
-    code("tcb_denied"),
-  )
+  await assert.rejects(verifyEvidence(await snpEvidence(), { ...SNP, minTcb }), code("tcb_denied"))
 })
 
 test("a minTcb component that throws is an invalid request", async () => {
   const minTcb = throwing(ZERO_TCB, "microcode")
   await assert.rejects(
-    verifyEvidence(await cocoEvidence(), { ...COCO, minTcb }),
+    verifyEvidence(await snpEvidence(), { ...SNP, minTcb }),
     code("invalid_request"),
   )
 })
@@ -405,6 +406,19 @@ test("a null identity_proof is an identity_binding failure on both endpoints", a
   const fetch = lbNode(unproven)
   const client = new C8sClient(await clientOptions({ fetch }))
   await assert.rejects(client.attestLB(LEAF), code("identity_binding"))
+})
+
+test("a served certificate block that is not base64 is an invalid_cert failure", async () => {
+  const nonce = generateNonce()
+  const { bundle, meshCaPem } = await buildBundle(nonce)
+  const damaged = {
+    ...bundle,
+    ta_cert_pem: bundle.ta_cert_pem.replace(
+      "-----BEGIN CERTIFICATE-----\n",
+      "-----BEGIN CERTIFICATE-----\n\t",
+    ),
+  }
+  await assert.rejects(verifyAttestation(damaged, nonce, policy(meshCaPem)), code("invalid_cert"))
 })
 
 test("an identity_proof field that throws is an identity_binding failure", async () => {
@@ -526,12 +540,6 @@ test("only bare SNP reads the response generation", async () => {
   })
   const tdxBundle = throwing(tdx.bundle, "generation")
   assert.equal((await verifyAttestLB(tdxBundle, nonce, policy(tdx.meshCaPem, TDX))).ok, true)
-  const az = await buildBundle(nonce, {
-    evidence: await cocoEvidence(),
-    platform: "az-snp",
-  })
-  const azBundle = throwing(az.bundle, "generation")
-  assert.equal((await verifyAttestation(azBundle, nonce, policy(az.meshCaPem, COCO))).ok, true)
   const snp = await buildBundle(nonce)
   await assert.rejects(
     verifyAttestation(throwing(snp.bundle, "generation"), nonce, policy(snp.meshCaPem)),
@@ -620,7 +628,10 @@ test("connect keys the session to the session_id it verified", async () => {
       return shifting(bundle, "session_id", verified, "AAAAAAAAAAAAAAAAAAAAAA")
     }
   }
-  const session = await new Shifting(await clientOptions({ fetch })).connect()
+  const session = await injectVerifiers(
+    new Shifting(await clientOptions({ fetch })),
+    acceptingFreshness(),
+  ).connect()
   assert.equal(session.sessionId, verified)
   await assert.rejects(session.fetch("/"), /tunnel closed/)
   assert.deepEqual(headers, [verified])
@@ -636,7 +647,10 @@ test("connect takes the session lifetimes from the bundle, capping the maximum a
       const { bundle } = await buildBundle(base64UrlToBytes(nonce), { clientKeyPair })
       return Response.json({ ...bundle, ...lifetimes })
     }
-    const session = await new C8sClient(await clientOptions({ fetch })).connect()
+    const session = await injectVerifiers(
+      new C8sClient(await clientOptions({ fetch })),
+      acceptingFreshness(),
+    ).connect()
     return [session.maxAgeSeconds, session.idleTtlSeconds]
   }
   assert.deepEqual(await connectWith({}), [5 * 60 * 60, undefined])

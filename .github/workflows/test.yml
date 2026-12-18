@@ -129,7 +129,8 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      # attestLB() in workerd against a hostile router (test/worker/check.ts).
+      # attestLB() in workerd against a hostile router (test/worker/check.ts), and
+      # the sealed Worker example against a router key (test/worker/sender-check.ts).
       - run: npm run worker-check
 
   standalone:

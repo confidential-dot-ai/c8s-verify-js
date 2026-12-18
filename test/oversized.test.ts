@@ -158,12 +158,13 @@ test(
     skip: process.platform !== "linux" && "measures resident memory through /proc",
   },
   () => {
-    // A 16 MiB page held 150 to 190 MiB here when every escaped string was
+    // A 16 MiB page, the cap then, held 150 to 190 MiB here when every escaped string was
     // decoded through a buffer of its source's length and the page through a
     // second copy of itself. The heap limit above counts no buffers; this
     // counts everything the process holds, as a Worker's 128 MB limit does.
     for (const [name, want] of [
       ["multilingual", "published_denied a log page: body: must be standard base64"],
+      ["long", "published_denied a log page: body: longer than 2796204 characters"],
       [
         "escapes",
         "published_denied the chain's genesis is signed by none of the operator keys you trust",
@@ -186,13 +187,22 @@ test(
   },
 )
 
-test("a log page past 16 MiB is refused without reading the rest", async () => {
+test("a log page past the router's 4 MiB is refused without reading the rest", async () => {
   const pulled = {
     bytes: 0,
   }
   const f = await router((path) => (path === "/log?from=0" ? endless(pulled) : undefined))
-  await assert.rejects(derive(f), code("published_denied", /returned more than 16777216 bytes/))
-  assert.ok(pulled.bytes <= (16 << 20) + 2 * CHUNK, `read ${pulled.bytes} bytes`)
+  await assert.rejects(derive(f), code("published_denied", /returned more than 4259840 bytes/))
+  assert.ok(pulled.bytes <= (4 << 20) + 3 * CHUNK, `read ${pulled.bytes} bytes`)
+})
+
+test("an entry body longer than a 2 MiB entry is refused before it is decoded", async () => {
+  const real = JSON.parse(await read("log-from-0.json"))
+  real.entries[0].body = "A".repeat(4 * Math.ceil((2 << 20) / 3) + 4)
+  const f = await router((path) =>
+    path === "/log?from=0" ? new Response(JSON.stringify(real)) : undefined,
+  )
+  await assert.rejects(derive(f), code("published_denied", /body: longer than 2796204 characters/))
 })
 
 test("CA evidence past 1 MiB is refused without reading the rest", async () => {
@@ -229,17 +239,17 @@ test("an attest-lb or attest-pq answer past 1 MiB is refused without reading the
   }
 })
 
-test("PEM decoding is linear in BEGIN lines that never end", () => {
+test("PEM decoding is linear in BEGIN lines that never end and refuses truncation", () => {
   // The lazy regex this replaced rescanned the rest of the input from every
   // BEGIN line: minutes for this input, which now takes milliseconds.
   const input = "-----BEGIN PUBLIC KEY-----\n".repeat(50_000)
   const started = performance.now()
-  assert.deepEqual(decodePEM(input, "PUBLIC KEY"), [])
+  assert.throws(() => decodePEM(input, "PUBLIC KEY"), code("invalid_cert", /truncated PEM/))
   assert.ok(performance.now() - started < 1000)
-  // A complete block before an unterminated BEGIN still decodes.
+  // An unterminated BEGIN after a complete block is also refused.
   const both =
     "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n-----BEGIN PUBLIC KEY-----\n"
-  assert.deepEqual(decodePEM(both, "PUBLIC KEY"), [new Uint8Array([0, 0, 0])])
+  assert.throws(() => decodePEM(both, "PUBLIC KEY"), code("invalid_cert", /truncated PEM/))
 })
 
 test("a certificate over 64 KiB from unauthenticated bytes is refused before it is parsed", () => {

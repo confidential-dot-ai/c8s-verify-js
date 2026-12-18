@@ -17,7 +17,8 @@ import { Buffer } from "node:buffer"
 
 import { deriveSession, xwingEncapsulate, XWING_EK_BYTES } from "../src/keyagreement.js"
 import { MAX_REQUEST_BYTES } from "../src/tunnel.js"
-import { TunnelServer, type ResponseWriter } from "../src/tunnel-server.js"
+import { RouterKeyServer, TunnelServer, type ResponseWriter } from "../src/tunnel-server.js"
+import type { TunnelRequestEnvelope } from "../src/envelope.js"
 import { cborEncode, type CborValue } from "../src/cbor.js"
 import {
   bytesToBase64Url,
@@ -28,7 +29,7 @@ import {
 } from "../src/base64.js"
 import { decodePEM } from "../src/pem.js"
 import { NONCE_BYTES } from "../src/nonce.js"
-import { mintIdentityProof } from "../test/mint-identity.js"
+import { mintIdentityProof, mintRouterKey } from "../test/mint-identity.js"
 import { DEMO_RECORDED_CRL, DEMO_ROUTE_DIGEST, DEMO_SNP_CRL } from "./config.js"
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
@@ -86,6 +87,17 @@ async function genoaCrl(): Promise<Uint8Array> {
   console.error("AMD KDS CRL unavailable (%s): serving the recorded CRL, which may be expired", why)
   return readFile(join(REPO, DEMO_RECORDED_CRL))
 }
+
+// ---- router key ---------------------------------------------------------------
+// One key for the server's lifetime, as a replica keeps; requests sealed to it
+// name the digests they are routed under. The demo leaf carries no
+// matched-workload stamp, so its router digest is empty.
+const routerKey = await RouterKeyServer.fromSeed(
+  crypto.getRandomValues(new Uint8Array(16)),
+  crypto.getRandomValues(new Uint8Array(32)),
+)
+const routerKeyId = bytesToBase64Url(routerKey.keyId)
+const ROUTER_DIGEST = new Uint8Array(0)
 
 // ---- session state ----------------------------------------------------------
 interface SessionEntry {
@@ -196,6 +208,69 @@ async function serveStatic(res: ServerResponse, urlPath: string): Promise<void> 
   }
 }
 
+/** Answer an accepted tunnel request as the backend would: an echo, or server-sent events. */
+async function answer(
+  res: ServerResponse,
+  writer: ResponseWriter,
+  env: TunnelRequestEnvelope,
+): Promise<void> {
+  // Mirror the router: exactly one sealed Host and no Upgrade, or 400; a
+  // target not in origin form matches no route, 404.
+  const sealedNames = env.headers.map(([name]) => name.toLowerCase())
+  const refusal: [number, string] | undefined =
+    sealedNames.filter((name) => name === "host").length !== 1
+      ? [400, "the sealed request must carry exactly one Host header"]
+      : sealedNames.includes("upgrade")
+        ? [400, "the tunnel does not carry protocol upgrades"]
+        : !env.path.startsWith("/")
+          ? [404, "404 page not found"]
+          : undefined
+  if (refusal !== undefined) {
+    return await sealed(res, writer, refusal[0], [], utf8ToBytes(refusal[1]))
+  }
+  // Server-sent events, one frame each, so a client can watch them arrive.
+  if (env.path === "/v1/stream") {
+    res.writeHead(200, {
+      "content-type": "application/octet-stream",
+    })
+    res.write(
+      await writer.head(
+        cborEncode({
+          status: 200,
+          headers: [["content-type", "text/event-stream"]],
+        }),
+      ),
+    )
+    for (let i = 1; i <= 3; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      res.write(await writer.write(utf8ToBytes(`data: event ${i} of 3\n\n`)))
+    }
+    res.end(await writer.finish())
+    return
+  }
+  const body = env.body
+  const reply = utf8ToBytes(
+    `LB enclave received ${body.length} bytes over the over-encrypted channel for ` +
+      `${env.method} ${env.path}: ${JSON.stringify(bytesToUtf8(body))}`,
+  )
+  // Echo the request's header pairs after content-type, so a client can
+  // see its duplicate fields survive the round trip.
+  return await sealed(
+    res,
+    writer,
+    200,
+    [["content-type", "text/plain; charset=utf-8"], ...env.headers],
+    reply,
+  )
+}
+
+/** Whether `digests` names `digest`. */
+function names(digests: Uint8Array[] | undefined, digest: Uint8Array): boolean {
+  return (
+    digests?.some((d) => d.length === digest.length && d.every((b, i) => b === digest[i])) === true
+  )
+}
+
 // ---- request router ---------------------------------------------------------
 const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
   try {
@@ -225,6 +300,7 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         nonce?: string
         xwing_ek?: string
         follow_digests?: unknown
+        router_key?: unknown
       }
       if (typeof body.nonce !== "string" || typeof body.xwing_ek !== "string") {
         return json(res, 400, {
@@ -236,6 +312,12 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         return json(res, 400, {
           error: "invalid_request",
           message: "follow_digests must be true or false",
+        })
+      }
+      if (body.router_key !== undefined && typeof body.router_key !== "boolean") {
+        return json(res, 400, {
+          error: "invalid_request",
+          message: "router_key must be true or false",
         })
       }
       const followDigests = body.follow_digests === true
@@ -268,7 +350,10 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
       // report_data; the recorded fixture cannot, so report_data_match is
       // always false against the mock.
       const { ct, sharedSecret } = await xwingEncapsulate(xwingEk)
-      const sessionId = crypto.getRandomValues(new Uint8Array(16))
+      let sessionId: Uint8Array
+      do {
+        sessionId = crypto.getRandomValues(new Uint8Array(16))
+      } while (bytesToBase64Url(sessionId) === routerKeyId)
       const minted = await mintIdentityProof(
         "ta",
         xwingEk,
@@ -279,6 +364,12 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         caDer,
         hexToBytes(DEMO_ROUTE_DIGEST),
         leafKeyPem,
+        body.router_key === true
+          ? {
+              keyId: routerKey.keyId,
+              xwingEk: routerKey.ek,
+            }
+          : undefined,
       )
       const { requestSecret } = await deriveSession(
         sharedSecret,
@@ -306,6 +397,14 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         ...(followDigests && {
           follow_digests: true,
         }),
+        ...(body.router_key === true && {
+          router_key: await mintRouterKey(
+            routerKey.keyId,
+            routerKey.ek,
+            minted.transcript,
+            leafKeyPem,
+          ),
+        }),
       }
       return json(res, 200, bundle)
     }
@@ -322,6 +421,58 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
     // "forward" to the backend (echo here), and stream the sealed response
     // back. A real LB forwards the reconstructed plaintext request to the
     // upstream over the raTLS mesh.
+    if (
+      req.method === "POST" &&
+      p === "/.well-known/c8s/tunnel" &&
+      req.headers["x-c8s-session"] === routerKeyId
+    ) {
+      const record = await readBodyBytes(req, MAX_REQUEST_BYTES)
+      if (record === undefined) {
+        return json(res, 413, {
+          error: "channel_error",
+          message: "tunnel record exceeds 8 MiB; send a smaller request",
+        })
+      }
+      // The router's rules for a key request: decapsulate, authenticate,
+      // decode (both kinds of digest named), the key's replay window, then
+      // the digests it names.
+      const admission = await routerKey.accept(record)
+      if ("unsealed" in admission) {
+        return json(res, admission.unsealed.status, {
+          error: admission.unsealed.code,
+          message: "decrypt failed",
+        })
+      }
+      if ("refused" in admission) {
+        res.writeHead(200, {
+          "content-type": "application/octet-stream",
+        })
+        return res.end(admission.refused)
+      }
+      const { request: env, writer } = admission
+      const routeDigest = hexToBytes(DEMO_ROUTE_DIGEST)
+      const refusal = !names(env.expect?.route, routeDigest)
+        ? {
+            status: 503,
+            code: "route_digest_changed",
+            routeDigest,
+          }
+        : !names(env.expect?.router, ROUTER_DIGEST)
+          ? {
+              status: 503,
+              code: "router_digest_changed",
+              taCertPem,
+            }
+          : undefined
+      if (refusal !== undefined) {
+        res.writeHead(200, {
+          "content-type": "application/octet-stream",
+        })
+        return res.end(await writer.refuse(refusal))
+      }
+      return await answer(res, writer, env)
+    }
+
     if (req.method === "POST" && p === "/.well-known/c8s/tunnel") {
       const sid = req.headers["x-c8s-session"]
       const entry = typeof sid === "string" ? sessions.get(sid) : undefined
@@ -386,53 +537,7 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
           }),
         )
       }
-      // Mirror the router: exactly one sealed Host and no Upgrade, or 400; a
-      // target not in origin form matches no route, 404.
-      const sealedNames = env.headers.map(([name]) => name.toLowerCase())
-      const refusal: [number, string] | undefined =
-        sealedNames.filter((name) => name === "host").length !== 1
-          ? [400, "the sealed request must carry exactly one Host header"]
-          : sealedNames.includes("upgrade")
-            ? [400, "the tunnel does not carry protocol upgrades"]
-            : !env.path.startsWith("/")
-              ? [404, "404 page not found"]
-              : undefined
-      if (refusal !== undefined) {
-        return await sealed(res, writer, refusal[0], [], utf8ToBytes(refusal[1]))
-      }
-      // Server-sent events, one frame each, so a client can watch them arrive.
-      if (env.path === "/v1/stream") {
-        res.writeHead(200, {
-          "content-type": "application/octet-stream",
-        })
-        res.write(
-          await writer.head(
-            cborEncode({
-              status: 200,
-              headers: [["content-type", "text/event-stream"]],
-            }),
-          ),
-        )
-        for (let i = 1; i <= 3; i++) {
-          await new Promise((resolve) => setTimeout(resolve, 100))
-          res.write(await writer.write(utf8ToBytes(`data: event ${i} of 3\n\n`)))
-        }
-        return res.end(await writer.finish())
-      }
-      const body = env.body
-      const reply = utf8ToBytes(
-        `LB enclave received ${body.length} bytes over the over-encrypted channel for ` +
-          `${env.method} ${env.path}: ${JSON.stringify(bytesToUtf8(body))}`,
-      )
-      // Echo the request's header pairs after content-type, so a client can
-      // see its duplicate fields survive the round trip.
-      return await sealed(
-        res,
-        writer,
-        200,
-        [["content-type", "text/plain; charset=utf-8"], ...env.headers],
-        reply,
-      )
+      return await answer(res, writer, env)
     }
 
     if (req.method === "GET" && p === DEMO_SNP_CRL) {

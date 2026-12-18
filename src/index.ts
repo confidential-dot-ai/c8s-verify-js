@@ -13,12 +13,12 @@
 import { readCapped } from "./body.js"
 import { generateNonce } from "./nonce.js"
 import {
+  UNVERIFIED_ROUTE_WARNING,
   copyList,
   readMinTcb,
   requireVerified,
   validateCollateralPolicy,
   validatePins,
-  validatePlatform,
   validateRouteDigests,
   verifiersOf,
   verifyAttestationWith,
@@ -41,20 +41,27 @@ import {
 } from "./tunnel.js"
 import type { Expect } from "./envelope.js"
 import { SHARED_SESSION_VERSION, type SharedSession } from "./holder.js"
-import { bytesToBase64Url, bytesToUtf8 } from "./base64.js"
-import { C8sVerifyError, fail } from "./errors.js"
+import { bytesToBase64Url, bytesToHex, bytesToUtf8 } from "./base64.js"
+import { KEY_RECORD_LIFETIME_SECONDS, KEY_RECORD_VERSION, type KeyRecord } from "./router-key.js"
+import type { RouterKey } from "./router-key-proof.js"
+import { C8sVerifyError, fail, quoteWire } from "./errors.js"
 import type { TdxImage } from "./manifest.js"
 import type { RtmrPins } from "./pins.js"
 import type { BindingPin, Rtmr3Binding } from "./binding.js"
 import { validateCollateral, type TdxCollateral } from "./collateral.js"
 import { validateTdxTcbPolicy, type TdxTcbStatus } from "./tdx-tcb.js"
+import { validatePlatform } from "./platforms.js"
 import {
+  parseChainFloor,
   parseImages,
   publishedPolicy,
+  readChainFloor,
+  type ChainFloor,
   type CollateralPolicy,
   type ImagePin,
   type PublishedCache,
 } from "./published.js"
+import { rejectTaApproverKey } from "./ta-evidence.js"
 import {
   MAX_ROUTE_PUBLICATION_BYTES,
   checkRouteFloor,
@@ -80,13 +87,8 @@ export {
 } from "./verify.js"
 export {
   verifySnpEvidence,
-  verifyAzureSnpEvidence,
   verifyTdxEvidence,
-  verifyAzureTdxEvidence,
-  type AzureSnpEvidence,
-  type AzureTdxEvidence,
   type VerifySnpEvidenceOptions,
-  type VerifyAzureSnpEvidenceOptions,
   type VerifyTdxEvidenceOptions,
 } from "./evidence.js"
 export type {
@@ -131,7 +133,7 @@ export type { MatchedWorkload, AllowlistDocument, AllowlistWorkload } from "./wo
 export { parseImageManifest } from "./manifest.js"
 export type { TdxImage } from "./manifest.js"
 export type { TdxCollateral } from "./collateral.js"
-export type { CollateralPolicy } from "./published.js"
+export type { ChainFloor, CollateralPolicy } from "./published.js"
 export type { TdxTcbResult, TdxTcbStatus } from "./tdx-tcb.js"
 // Signed route manifests: verify a /.well-known/c8s/routes body yourself.
 export { verifyPublishedRoutes } from "./routes.js"
@@ -139,10 +141,15 @@ export type { PublishedRoutes, RouteFloor } from "./routes.js"
 export { decodePEM, decodeOnePEM, encodePEM } from "./pem.js"
 export { generateNonce } from "./nonce.js"
 export { initVerifier, collateralNeeded, evaluateEnvelope, verifyEnvelope } from "./wasm-loader.js"
-export type { Evidence, SnpEvidence, AzSnpEvidence, AzTdxEvidence, TdxEvidence } from "./hcl.js"
+export type { Evidence, SnpEvidence, TdxEvidence } from "./evidence-types.js"
 export type { PreparedRequest, RequestInit, TunnelResponse } from "./tunnel.js"
 export type { Expect } from "./envelope.js"
 export type { SharedSession } from "./holder.js"
+export type { KeyRecord, ParseKeyRecordOptions, VerifyKeyRecordOptions } from "./router-key.js"
+// The sender entry point's API, for a bundle that has only this entry point.
+export { openSender, Sender, signKeyRecord, verifyKeyRecord } from "./sender.js"
+export type { SenderOptions, SenderRequestInit } from "./sender.js"
+export type { RouterKey } from "./router-key-proof.js"
 
 export interface C8sClientOptions {
   baseUrl: string
@@ -155,7 +162,7 @@ export interface C8sClientOptions {
    * from the report. See `VerifyPolicy.generation`.
    */
   generation?: string
-  /** See `VerifyPolicy.requireFreshness`; false requires `meshCaPem` or `taImages`. */
+  /** Live connections always enforce freshness; passing `false` is rejected by `C8sClient` (use `verifyAttestation` for recorded evidence). */
   requireFreshness?: boolean
   /**
    * Mesh CA pinned out of band — the specific-cluster anchor. At least one of
@@ -238,6 +245,8 @@ export interface C8sClientOptions {
    * platform.
    */
   tdxImage?: TdxImage
+  /** Allow an MRTD-only TDX policy without RTMR[1]/RTMR[2]. See `VerifyPolicy.allowIncompleteTdxImage`. */
+  allowIncompleteTdxImage?: boolean
   /**
    * Minimum SEV-SNP TCB floor, pinned from AMD security bulletins. A genuine,
    * correctly-measured guest on platform firmware below the floor is
@@ -312,6 +321,13 @@ export interface C8sClientOptions {
    * A field left unset is the router's. Requires `taImages`.
    */
   taCollateral?: CollateralPolicy
+  /**
+   * A verified Trust Authority chain checkpoint (`{ genesis, seq, hash }`)
+   * persisted from a prior verification (`client.chainFloor`). Requires
+   * `taImages`. Any chain with a different genesis, a head behind `seq`, or a
+   * diverging entry at `seq` is refused with `published_denied`.
+   */
+  chainFloor?: ChainFloor
 }
 
 /** The options taImages derives, refused beside it. */
@@ -329,7 +345,7 @@ const DERIVED = [
   "routeOperatorKeys",
 ] as const
 
-type PublishedTrust = "taImages" | "operatorKeys" | "taCollateral"
+type PublishedTrust = "taImages" | "operatorKeys" | "taCollateral" | "chainFloor"
 type ManualPins = (typeof DERIVED)[number] | "routeFloor"
 
 export type PinnedClientOptions = C8sClientOptions &
@@ -368,7 +384,7 @@ interface SessionOptions {
   routes?: PublishedRoutes
   /** Unix seconds of the handshake, from which the maximum age runs; default now. */
   establishedAt?: number
-  /** The bundle's `session_max_age`, in seconds; default 5 hours, at most 24. */
+  /** The bundle's `session_max_age`, in seconds; default and cap 5 hours. */
   maxAgeSeconds?: number
   /** The bundle's `session_idle_ttl`, in seconds. */
   idleTtlSeconds?: number
@@ -378,6 +394,11 @@ interface SessionOptions {
   shareableSecret?: Uint8Array
   /** Whether the handshake asked for a following session; default strict. */
   followDigests?: boolean
+  /**
+   * The router key the handshake verified, the router digest of its leaf, and
+   * whether the handshake's policy pinned `workloadName`.
+   */
+  routerKey?: { key: RouterKey; routerDigest: Uint8Array; workloadPinned: boolean }
 }
 
 export interface ConnectOptions {
@@ -394,6 +415,12 @@ export interface ConnectOptions {
    * bound, refuses `expect`, and ends with its first digest refusal.
    */
   followDigests?: boolean
+  /**
+   * Ask for the router's key: the session then exposes it as `routerKey`,
+   * verified against this handshake, and builds key records for senders
+   * (`keyRecord()`). Default false.
+   */
+  routerKey?: boolean
 }
 
 export class C8sClient {
@@ -409,11 +436,18 @@ export class C8sClient {
   private readonly operatorKeys: string = ""
   private readonly taCollateral?: CollateralPolicy
   private readonly now: () => number
+  private readonly initialChainFloor?: ChainFloor
   private floor?: RouteFloor
 
   constructor(opts: C8sClientOptions) {
     if (!opts?.baseUrl) {
       throw new C8sVerifyError("invalid_request", "baseUrl is required")
+    }
+    if (opts.requireFreshness === false) {
+      fail(
+        "invalid_request",
+        "requireFreshness:false is not allowed on C8sClient: live connections always require freshness binding (use verifyAttestation for recorded evidence)",
+      )
     }
     if (opts.taImages !== undefined) {
       const given = DERIVED.filter((name) => opts[name] !== undefined)
@@ -424,6 +458,7 @@ export class C8sClient {
         )
       }
       this.taImages = parseImages(opts.taImages, "taImages")
+      rejectTaApproverKey(this.taImages)
       if (opts.operatorKeys === undefined) {
         fail(
           "invalid_request",
@@ -435,6 +470,11 @@ export class C8sClient {
     } else if (opts.operatorKeys !== undefined) {
       fail("invalid_request", "operatorKeys requires taImages")
     }
+    const chainFloor = readChainFloor(opts)
+    if (chainFloor !== undefined && this.taImages === undefined) {
+      fail("invalid_request", "chainFloor requires taImages")
+    }
+    this.initialChainFloor = parseChainFloor(chainFloor)
     const tdxTcbStatuses = copyList(opts.tdxTcbStatuses)
     if (opts.taCollateral !== undefined) {
       if (this.taImages === undefined) {
@@ -458,6 +498,10 @@ export class C8sClient {
     // refusing an anchorless client here means the misconfiguration surfaces
     // at construction, not at the first connection.
     const hasPem = typeof opts.meshCaPem === "string" && opts.meshCaPem.trim() !== ""
+    // Dropping it would silently turn the client deployment-class.
+    if (opts.meshCaPem !== undefined && !hasPem) {
+      fail("invalid_request", "meshCaPem is set but empty or not a string")
+    }
     const hasAllowlist = opts.allowlist !== undefined && opts.allowlist.length > 0
     if (!hasPem && !hasAllowlist && this.taImages === undefined) {
       throw new C8sVerifyError(
@@ -519,6 +563,7 @@ export class C8sClient {
       initDataHash: opts.initDataHash,
       sandboxId: opts.sandboxId,
       tdxImage: opts.tdxImage,
+      allowIncompleteTdxImage: opts.allowIncompleteTdxImage,
       minTcb: readMinTcb(opts),
       snpCrl: opts.snpCrl,
       snpVlekCrl: opts.snpVlekCrl,
@@ -541,6 +586,23 @@ export class C8sClient {
   /** The rollback floor: the newest manifest accepted under `routeOperatorKeys`. */
   get routeFloor(): RouteFloor | undefined {
     return this.floor && { ...this.floor }
+  }
+
+  /**
+   * The verified Trust Authority chain checkpoint: the newest chain head
+   * accepted under `taImages`, or the configured `chainFloor` before the first
+   * check. Persist it across restarts and pass it back as `chainFloor`.
+   */
+  get chainFloor(): ChainFloor | undefined {
+    if (this.published.chain !== undefined) {
+      const { hashes, seq } = this.published.chain.state
+      return {
+        genesis: hashes[0],
+        seq,
+        hash: hashes[seq],
+      }
+    }
+    return this.initialChainFloor && { ...this.initialChainFloor }
   }
 
   /**
@@ -600,6 +662,9 @@ export class C8sClient {
           accept: "application/json",
         },
         cache: "no-store",
+        redirect: "manual",
+        credentials: "omit",
+        referrerPolicy: "no-referrer",
       })
       body = res.status === 200 ? await readCapped(res, MAX_ROUTE_PUBLICATION_BYTES) : undefined
     } catch (e) {
@@ -651,6 +716,7 @@ export class C8sClient {
     nonce: Uint8Array,
     keyPair: K,
     followDigests = false,
+    routerKey = false,
   ): Promise<AttestationBundle> {
     const res = await this.fetch(`${this._url(this.prefix)}/attest-pq`, {
       method: "POST",
@@ -658,11 +724,17 @@ export class C8sClient {
         "content-type": "application/json",
         accept: "application/json",
       },
+      redirect: "manual",
+      credentials: "omit",
+      referrerPolicy: "no-referrer",
       body: JSON.stringify({
         nonce: bytesToBase64Url(nonce),
         xwing_ek: bytesToBase64Url(keyPair.ek),
         ...(followDigests && {
           follow_digests: true,
+        }),
+        ...(routerKey && {
+          router_key: true,
         }),
       }),
     })
@@ -675,11 +747,19 @@ export class C8sClient {
    * derive the over-encrypted channel. The session is live on return.
    */
   async connect(options: ConnectOptions = {}): Promise<Session> {
+    if (this.policy.at !== undefined) {
+      fail(
+        "invalid_request",
+        "at is not allowed on connect(): live connections judge certificate validity at the current clock",
+      )
+    }
     const shareable = options?.shareable === true
     const followDigests = options?.followDigests === true
     const establishedAt = this.now()
-    const { attestation, routes, bundle, sharedSecret } =
-      await this.attestKeyExchange(followDigests)
+    const { attestation, routes, bundle, sharedSecret, routerKey } = await this.attestKeyExchange(
+      followDigests,
+      options?.routerKey === true,
+    )
     let session: Awaited<ReturnType<typeof deriveSession>>
     try {
       session = await deriveSession(
@@ -706,44 +786,58 @@ export class C8sClient {
       now: this.now,
       shareableSecret: session.rawRequestSecret,
       followDigests,
+      routerKey,
     })
   }
 
   /** Attest and decapsulate, over a fresh X-Wing key pair for each attempt. */
-  private attestKeyExchange(followDigests: boolean): Promise<{
-    attestation: AttestationResult
-    routes?: PublishedRoutes
-    bundle?: AttestationBundle
-    sharedSecret: Uint8Array
-  }> {
-    return this.retriedBelowFloor(() => this.attestKeyExchangeOnce(followDigests))
+  private attestKeyExchange(
+    followDigests: boolean,
+    routerKey: boolean,
+  ): ReturnType<C8sClient["attestKeyExchangeOnce"]> {
+    return this.retriedBelowFloor(() => this.attestKeyExchangeOnce(followDigests, routerKey))
   }
 
   /**
    * Attest over a fresh X-Wing key pair and decapsulate the attested
    * ciphertext. The single-use secret key is zeroed on every path.
    */
-  private async attestKeyExchangeOnce(followDigests: boolean): Promise<{
+  private async attestKeyExchangeOnce(
+    followDigests: boolean,
+    askRouterKey: boolean,
+  ): Promise<{
     attestation: AttestationResult
     routes?: PublishedRoutes
     bundle?: AttestationBundle
     sharedSecret: Uint8Array
+    routerKey?: SessionOptions["routerKey"]
   }> {
     const keyPair = await generateXWingKeyPair()
     try {
       let bundle: AttestationBundle | undefined
+      let workloadPinned = false
       const { attestation, routes } = await this.attestOnce(
-        async (nonce) => (bundle = await this.fetchAttestation(nonce, keyPair, followDigests)),
-        (bundle, nonce, policy) =>
-          verifyAttestationWith(verifiersOf(this), bundle, nonce, policy, keyPair.ek),
+        async (nonce) =>
+          (bundle = await this.fetchAttestation(nonce, keyPair, followDigests, askRouterKey)),
+        (bundle, nonce, policy) => {
+          workloadPinned = policy.workloadName !== undefined
+          return verifyAttestationWith(verifiersOf(this), bundle, nonce, policy, keyPair.ek, {
+            routerKey: askRouterKey,
+          })
+        },
       )
       checkSessionKind(bundle, followDigests)
+      const routerKey =
+        attestation.routerKey === undefined
+          ? undefined
+          : { ...attestation.routerKey, workloadPinned }
       const sharedSecret = await xwingDecapsulate(keyPair, attestation.keyExchange.xwingCt)
       return {
         attestation,
         routes,
         bundle,
         sharedSecret,
+        routerKey,
       }
     } finally {
       keyPair.secretKey.fill(0)
@@ -785,6 +879,9 @@ export class C8sClient {
           accept: "application/json",
         },
         cache: "no-store",
+        redirect: "manual",
+        credentials: "omit",
+        referrerPolicy: "no-referrer",
       },
     )
     return readBundle(res)
@@ -808,7 +905,7 @@ export class C8sClient {
 
   /** The policy and route steps both handshakes share. */
   private async attestOnce<
-    R extends Pick<AttestationResult, "routeDigest" | "verdict" | "notProven">,
+    R extends Pick<AttestationResult, "routeDigest" | "verdict" | "notProven" | "warnings">,
   >(
     fetchBundle: (nonce: Uint8Array) => Promise<AttestationBundle>,
     verify: (bundle: AttestationBundle, nonce: Uint8Array, policy: VerifyPolicy) => Promise<R>,
@@ -822,22 +919,32 @@ export class C8sClient {
     // leave its rejection unhandled.
     void published?.catch(() => undefined)
     const taImages = this.taImages
-    const derivePolicy = async (): Promise<VerifyPolicy> =>
-      taImages === undefined
-        ? this.policy
-        : {
-            ...this.policy,
-            platform: this.policy.platform ?? "tdx",
-            ...(await publishedPolicy(
-              verifiersOf(this),
-              this.fetch,
-              this._url(this.prefix),
-              taImages,
-              this.operatorKeys,
-              this.taCollateral ?? this.policy,
-              this.published,
-            )),
-          }
+    const derivePolicy = async (): Promise<VerifyPolicy> => {
+      if (taImages === undefined) {
+        return this.policy
+      }
+      const derived = await publishedPolicy(
+        verifiersOf(this),
+        this.fetch,
+        this._url(this.prefix),
+        taImages,
+        this.operatorKeys,
+        this.taCollateral ?? this.policy,
+        this.published,
+        () => new Date(this.now() * 1000),
+        this.initialChainFloor,
+      )
+      return {
+        ...this.policy,
+        platform: this.policy.platform ?? "tdx",
+        meshCaPem: derived.meshCaPem,
+        tdxImage: derived.tdxImage,
+        expectedRtmr3: derived.expectedRtmr3,
+        pinPolicies: derived.pinPolicies,
+        routeDigests: derived.routeDigests,
+        allowlist: derived.allowlist,
+      }
+    }
     const policy = await derivePolicy()
     const nonce = generateNonce()
     const bundle = await fetchBundle(nonce)
@@ -862,6 +969,7 @@ export class C8sClient {
         ...attestation,
         routePolicy: "operator-signed",
         routeRevision: routes.revision,
+        warnings: attestation.warnings.filter((w) => w !== UNVERIFIED_ROUTE_WARNING),
       }
       this.raiseRouteFloor(routes)
     }
@@ -869,7 +977,6 @@ export class C8sClient {
   }
 }
 
-/** A bundle's session lifetime in seconds, or undefined when absent or not a positive integer. */
 /**
  * Require the bundle to state the session kind the client asked for: a
  * following session's bundle carries `follow_digests: true`, a strict one's
@@ -888,30 +995,33 @@ function checkSessionKind(bundle: AttestationBundle | undefined, followDigests: 
   if (followDigests && member !== true) {
     fail(
       "key_binding",
-      `attestation bundle follow_digests is ${JSON.stringify(member)}, want true: the handshake ` +
+      `attestation bundle follow_digests has type ${typeof member}, want true: the handshake ` +
         "asked for a following session",
     )
   }
   if (!followDigests && member !== undefined) {
     fail(
       "key_binding",
-      `attestation bundle carries follow_digests ${JSON.stringify(member)}, but the handshake ` +
+      `attestation bundle carries follow_digests (type ${typeof member}), but the handshake ` +
         "asked for a strict session",
     )
   }
 }
 
+/** A bundle's session lifetime in seconds, or undefined when absent or not a positive integer. */
 function lifetime(seconds: unknown): number | undefined {
   return Number.isSafeInteger(seconds) && (seconds as number) > 0 ? (seconds as number) : undefined
 }
 
 /**
- * An established, verified, over-encrypted session with the LB. It erases its
- * request secret once closed, once the router retires the session (401
- * `channel_error`, sealed or not, or, on a strict session, a sealed
- * `route_digest_changed` or `router_digest_changed`), and on its first use `maxAgeSeconds` or
- * more after the handshake; later requests fail with `channel_error` without
- * being sent. A shareable session also erases it at that deadline, unused.
+ * An established, verified, over-encrypted session with the LB. It drops its
+ * reference to the non-extractable request key and overwrites the byte arrays
+ * it owns (`exporter` and any shareable secret) once closed, once the router
+ * retires the session (401 `channel_error`, sealed or not, or, on a strict
+ * session, a sealed `route_digest_changed` or `router_digest_changed`), and on
+ * its first use `maxAgeSeconds` or more after the handshake; later requests
+ * fail with `channel_error` without being sent. A shareable session also ends
+ * at that deadline, unused.
  */
 export class Session {
   readonly baseUrl: string
@@ -927,7 +1037,7 @@ export class Session {
    */
   readonly exporter: Uint8Array
   /**
-   * Seconds after the handshake at which the session's secret is erased: the
+   * Seconds after the handshake at which the session retires: the
    * bundle's `session_max_age` when shorter than 5 hours, else 5 hours.
    */
   readonly maxAgeSeconds: number
@@ -943,10 +1053,17 @@ export class Session {
    * strict session refuses `expect` and ends with its first digest refusal.
    */
   readonly followDigests: boolean
+  /**
+   * The router's key, when the handshake asked for it (`connect({ routerKey:
+   * true })`): the mesh leaf signed it for this handshake's transcript.
+   */
+  readonly routerKey?: RouterKey
+  private readonly routerDigest?: Uint8Array
+  private readonly workloadPinned: boolean
   private readonly tunnel: Tunnel
   private readonly establishedAt: number
   private readonly shareable: boolean
-  private shareableSecret?: Uint8Array
+  #shareableSecret?: Uint8Array
   private deadlineTimer?: ReturnType<typeof setTimeout>
 
   constructor(o: SessionOptions) {
@@ -960,8 +1077,12 @@ export class Session {
     this.idleTtlSeconds = o.idleTtlSeconds
     this.establishedAt = o.establishedAt ?? now()
     this.shareable = o.shareableSecret !== undefined
-    this.shareableSecret = o.shareableSecret
+    this.#shareableSecret = o.shareableSecret
     this.followDigests = o.followDigests === true
+    this.routerKey = o.routerKey?.key
+    this.routerDigest = o.routerKey?.routerDigest
+    this.workloadPinned = o.routerKey?.workloadPinned === true
+    this.exporter = o.exporter
     this.tunnel = new Tunnel({
       baseUrl: o.baseUrl,
       prefix: o.prefix,
@@ -972,8 +1093,9 @@ export class Session {
       followDigests: this.followDigests,
       now,
       onEnd: () => {
-        this.shareableSecret?.fill(0)
-        this.shareableSecret = undefined
+        this.#shareableSecret?.fill(0)
+        this.#shareableSecret = undefined
+        this.exporter.fill(0)
         clearTimeout(this.deadlineTimer)
       },
       admit:
@@ -983,7 +1105,7 @@ export class Session {
             fail(
               "route_unmatched",
               `the attested route manifest (revision ${routes.revision}) routes no backend for ` +
-                `Host ${JSON.stringify(host)} and path ${JSON.stringify(path)}`,
+                `Host ${quoteWire(host)} and path ${quoteWire(path)}`,
             )
           }
         }),
@@ -995,7 +1117,6 @@ export class Session {
     this.prefix = o.prefix
     this.sessionId = this.tunnel.sessionId
     this.attestation = o.attestation
-    this.exporter = o.exporter
   }
 
   /** End the session at its deadline, waiting again for the time left when the timer fires early. */
@@ -1081,9 +1202,82 @@ export class Session {
     return this.tunnel.ended
   }
 
-  /** Erase the request secret; later requests fail without being sent. */
+  /** Drop the request key reference and overwrite owned secret byte arrays; later requests fail without being sent. */
   close(): void {
     this.tunnel.close()
+  }
+
+  /** Serialize only the session identifier so logging or JSON.stringify never exposes secret material. */
+  toJSON(): { sessionId: string } {
+    return {
+      sessionId: this.sessionId,
+    }
+  }
+
+  /**
+   * A key record for `openSender` of `@confidential.ai/c8s-verify/sender`:
+   * the router key, the route digest and router digest this handshake
+   * verified, and an expiry `lifetimeSeconds` after the handshake (default and
+   * maximum one hour, {@link KEY_RECORD_LIFETIME_SECONDS}). Plain JSON that
+   * holds no secret; senders rely on this session's attestation and on whoever
+   * stores the record.
+   *
+   * Throws `invalid_request` unless the session was connected with
+   * `{ routerKey: true }`, the handshake verified the route policy
+   * (`routeDigests`, `routeOperatorKeys`, or `taImages`), `lifetimeSeconds` is
+   * in `1..KEY_RECORD_LIFETIME_SECONDS`, the router leaf carried a
+   * matched-workload stamp (unless `{ allowUnstampedRouter: true }` is set),
+   * and the handshake pinned `workloadName`, so the key is the router
+   * workload's. `{ allowUnpinnedWorkload: true }` publishes the key of
+   * whichever mesh member answered the handshake.
+   */
+  keyRecord(
+    options: {
+      lifetimeSeconds?: number
+      allowUnstampedRouter?: boolean
+      allowUnpinnedWorkload?: boolean
+    } = {},
+  ): KeyRecord {
+    if (this.routerKey === undefined || this.routerDigest === undefined) {
+      fail("invalid_request", "the session has no router key: connect with { routerKey: true }")
+    }
+    if (this.attestation.routePolicy === "unverified") {
+      fail(
+        "invalid_request",
+        "cannot build a key record without a verified route policy: pin routeDigests, routeOperatorKeys, or taImages",
+      )
+    }
+    if (!this.workloadPinned && options?.allowUnpinnedWorkload !== true) {
+      fail(
+        "invalid_request",
+        "cannot build a key record without a workloadName pin: pin the router's workload, or pass { allowUnpinnedWorkload: true }",
+      )
+    }
+    if (this.routerDigest.length === 0 && options?.allowUnstampedRouter !== true) {
+      fail(
+        "invalid_request",
+        "the router leaf carries no matched-workload stamp: pass { allowUnstampedRouter: true } only when connecting to an unstamped router",
+      )
+    }
+    const lifetime = options?.lifetimeSeconds ?? KEY_RECORD_LIFETIME_SECONDS
+    if (
+      !Number.isSafeInteger(lifetime) ||
+      lifetime <= 0 ||
+      lifetime > KEY_RECORD_LIFETIME_SECONDS
+    ) {
+      fail(
+        "invalid_request",
+        `lifetimeSeconds must be a positive whole number of seconds up to ${KEY_RECORD_LIFETIME_SECONDS}`,
+      )
+    }
+    return {
+      version: KEY_RECORD_VERSION,
+      keyId: this.routerKey.keyId,
+      xwingEk: bytesToBase64Url(this.routerKey.xwingEk),
+      routeDigests: [this.attestation.routeDigest],
+      routerDigests: [bytesToHex(this.routerDigest)],
+      expiresAt: Math.floor(this.establishedAt) + lifetime,
+    }
   }
 
   /**
@@ -1101,7 +1295,7 @@ export class Session {
       fail("invalid_request", "the session is not shareable: connect with { shareable: true }")
     }
     const ended = this.ended
-    if (ended !== undefined || this.shareableSecret === undefined) {
+    if (ended !== undefined || this.#shareableSecret === undefined) {
       fail("channel_error", `the session ended (${ended}): connect again`, {
         details: {
           ended,
@@ -1111,7 +1305,7 @@ export class Session {
     return {
       version: SHARED_SESSION_VERSION,
       sessionId: this.sessionId,
-      requestSecret: bytesToBase64Url(this.shareableSecret),
+      requestSecret: bytesToBase64Url(this.#shareableSecret),
       establishedAt: Math.floor(this.establishedAt),
       maxAgeSeconds: this.maxAgeSeconds,
       ...(this.followDigests && {
@@ -1132,7 +1326,12 @@ const MAX_ATTESTATION_BYTES = 1 << 20
 
 /** Read an attest-pq or attest-lb answer, capped before it is parsed. */
 async function readBundle(res: Response): Promise<AttestationBundle> {
-  if (!res.ok) {
+  if (res.status !== 200) {
+    try {
+      await res.body?.cancel()
+    } catch {
+      // Best-effort release; the non-200 status is the error.
+    }
     fail("verification_failed", `attestation endpoint returned HTTP ${res.status}`)
   }
   const body = await readCapped(res, MAX_ATTESTATION_BYTES)

@@ -136,6 +136,26 @@ test("decodeOID decodes dotted-decimal, including multi-byte arcs", () => {
   assert.throws(() => decodeOID(new Uint8Array(0)), /empty OID/)
 })
 
+test("decodeOID gives each OID one encoding", () => {
+  // 2.999.3: the first arc spans two bytes.
+  assert.equal(decodeOID(Uint8Array.of(0x88, 0x37, 0x03)), "2.999.3")
+  for (const [name, content] of [
+    ["a leading 0x80 byte", Uint8Array.of(0x55, 0x1d, 0x80, 0x11)],
+    ["an arc past 2^53", Uint8Array.of(0x55, 0x1d, ...new Array<number>(8).fill(0xff), 0x7f)],
+    ["an arc that wraps 32 bits", Uint8Array.of(0x55, 0x1d, 0x90, 0x80, 0x80, 0x80, 0x11)],
+    ["a truncated arc", Uint8Array.of(0x55, 0x1d, 0x91)],
+  ] as const) {
+    let decoded: string | undefined
+    try {
+      decoded = decodeOID(content)
+    } catch (e) {
+      assert.ok(e instanceof C8sVerifyError && e.code === "invalid_cert", name)
+      continue
+    }
+    assert.notEqual(decoded, "2.5.29.17", name)
+  }
+})
+
 test("decodeTime parses UTCTime with the RFC 5280 year pivot at 50", () => {
   assert.deepEqual(
     decodeTimeStr(TAG.UTC_TIME, "230615120000Z"),
@@ -169,6 +189,34 @@ test("decodeTime tolerates missing seconds and ignores fractional seconds", () =
     decodeTimeStr(TAG.GENERALIZED_TIME, "20230615120030.500Z"),
     new Date(Date.UTC(2023, 5, 15, 12, 0, 30)),
   )
+})
+
+test("decodeTime keeps a GeneralizedTime year below 100", () => {
+  const at = new Date(0)
+  at.setUTCFullYear(1, 0, 1)
+  assert.deepEqual(decodeTimeStr(TAG.GENERALIZED_TIME, "00010101000000Z"), at)
+})
+
+test("decodeTime refuses a time that is not a real UTC instant", () => {
+  for (const [tag, s] of [
+    [TAG.UTC_TIME, "ZZZZZZZZZZZZZ"],
+    [TAG.UTC_TIME, "230615120000"],
+    [TAG.UTC_TIME, "230615120000+0500"],
+    [TAG.UTC_TIME, "231332120000Z"],
+    [TAG.UTC_TIME, "230230120000Z"],
+    [TAG.UTC_TIME, "230229120000Z"],
+    [TAG.UTC_TIME, "230615246000Z"],
+    [TAG.UTC_TIME, " 30615120000Z"],
+    [TAG.GENERALIZED_TIME, "2026AB01000000Z"],
+    [TAG.GENERALIZED_TIME, "20230615120000"],
+    [TAG.GENERALIZED_TIME, "202306151200Z"],
+  ] as const) {
+    assert.throws(
+      () => decodeTimeStr(tag, s),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_cert",
+      s,
+    )
+  }
 })
 
 test("decodeTime rejects a non-time tag", () => {

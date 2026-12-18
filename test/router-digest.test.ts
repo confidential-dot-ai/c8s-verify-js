@@ -67,6 +67,15 @@ test("routerDigest refuses a leaf from another CA, even when it brings that CA",
   )
 })
 
+test("routerDigest refuses a leaf block that is not base64 as invalid_cert", async () => {
+  const { taCertPem, meshCaPem } = await stamped()
+  const damaged = taCertPem.replace(
+    "-----BEGIN CERTIFICATE-----\n",
+    "-----BEGIN CERTIFICATE-----\n*",
+  )
+  await assert.rejects(routerDigest(damaged, meshCaPem), isError("invalid_cert"))
+})
+
 test("routerDigest checks validity at the given time", async () => {
   const { taCertPem, meshCaPem } = await stamped()
   await assert.rejects(
@@ -96,4 +105,15 @@ test("routerDigest refuses a damaged stamp and missing certificates", async () =
   const { taCertPem, meshCaPem } = await stamped()
   await assert.rejects(routerDigest("", meshCaPem), isError("invalid_cert"))
   await assert.rejects(routerDigest(taCertPem, ""), isError("invalid_cert"))
+})
+
+test("routerDigest refuses a leaf that asserts basicConstraints cA=TRUE", async () => {
+  const { caDer, caKeyPem, meshCaPem } = await loadFixtures()
+  const caLeaf = mintLeaf(caDer, caKeyPem, {
+    extensions: [
+      basicConstraintsExt(true),
+      extension(OID_15_DER, encodeMatchedWorkload("router", "7", DIGEST)),
+    ],
+  })
+  await assert.rejects(routerDigest(caLeaf.leafPem + meshCaPem, meshCaPem), isError("cert_chain"))
 })
