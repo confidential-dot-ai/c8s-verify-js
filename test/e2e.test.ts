@@ -398,7 +398,14 @@ test("end-to-end: a router key, its record and senders", async () => {
     assert.equal(sent[0].router_key, true)
     assert.ok(session.routerKey)
     assert.equal(session.routerKey.xwingEk.length, 1216)
-    const record = session.keyRecord()
+    // The demo leaf is unstamped, so keyRecord() refuses unless opted in.
+    assert.throws(
+      () => session.keyRecord(),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+    )
+    const record = session.keyRecord({
+      allowUnstampedRouter: true,
+    })
     assert.deepEqual(record.routeDigests, [DEMO_ROUTE_DIGEST])
     assert.deepEqual(record.routerDigests, [""], "the demo leaf is unstamped")
     assert.equal(record.keyId, session.routerKey.keyId)
@@ -407,16 +414,62 @@ test("end-to-end: a router key, its record and senders", async () => {
     assert.equal(
       session.keyRecord({
         lifetimeSeconds: 60,
+        allowUnstampedRouter: true,
       }).expiresAt,
       record.expiresAt - 3540,
     )
-    for (const lifetimeSeconds of [0, -1, 1.5, Infinity]) {
-      assert.throws(() => session.keyRecord({ lifetimeSeconds }), /lifetimeSeconds/)
+    for (const lifetimeSeconds of [0, -1, 1.5, 3601, Infinity]) {
+      assert.throws(
+        () =>
+          session.keyRecord({
+            lifetimeSeconds,
+            allowUnstampedRouter: true,
+          }),
+        /lifetimeSeconds/,
+      )
     }
+
+    // A session without a verified route policy cannot mint a key record.
+    const unverifiedRouteSession = await new C8sClient({
+      baseUrl,
+      measurements: DEMO_MEASUREMENTS,
+      requireFreshness: DEMO_REQUIRE_FRESHNESS,
+      meshCaPem,
+      now,
+    }).connect({
+      routerKey: true,
+    })
+    assert.equal(unverifiedRouteSession.attestation.routePolicy, "unverified")
+    assert.throws(
+      () =>
+        unverifiedRouteSession.keyRecord({
+          allowUnstampedRouter: true,
+        }),
+      (e: unknown) =>
+        e instanceof C8sVerifyError &&
+        e.code === "invalid_request" &&
+        e.message.includes("verified route policy"),
+    )
+    unverifiedRouteSession.close()
 
     // Two senders from one record, and the session, against the same router.
     const stored = JSON.parse(JSON.stringify(record)) as unknown
-    const [a, b] = [openSender(stored, { baseUrl, now }), openSender(stored, { baseUrl, now })]
+    assert.throws(
+      () => openSender(stored, { baseUrl, now }),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+    )
+    const [a, b] = [
+      openSender(stored, {
+        baseUrl,
+        now,
+        allowUnstampedRouter: true,
+      }),
+      openSender(stored, {
+        baseUrl,
+        now,
+        allowUnstampedRouter: true,
+      }),
+    ]
     const res = await a.fetch("/v1/echo", {
       method: "POST",
       body: "sealed to the key",
@@ -447,7 +500,11 @@ test("end-to-end: a router key, its record and senders", async () => {
           ...record,
           routeDigests: ["01".repeat(32)],
         },
-        { baseUrl, now },
+        {
+          baseUrl,
+          now,
+          allowUnstampedRouter: true,
+        },
       ).fetch("/v1/echo"),
       refusedWith("route_digest_changed"),
     )
@@ -476,7 +533,11 @@ test("end-to-end: a router key, its record and senders", async () => {
           ...record,
           xwingEk: bytesToBase64Url(ek),
         },
-        { baseUrl, now },
+        {
+          baseUrl,
+          now,
+          allowUnstampedRouter: true,
+        },
       ).fetch("/v1/echo"),
       (e: unknown) =>
         e instanceof C8sVerifyError &&

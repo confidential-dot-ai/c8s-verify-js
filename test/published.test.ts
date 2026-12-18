@@ -1372,3 +1372,212 @@ test("kept evidence is verified again once the chain stops accepting its build",
   })
   await assert.rejects(derive(c.fetch), deniedWith(/no Trust Authority build the chain accepts/))
 })
+
+test("chainFloor refuses a truncated chain with fresh evidence at an older head, a fork, or another genesis", async (t) => {
+  pinClock(OCT_2026, t)
+  const c = await syntheticCluster()
+  c.add("nodes", {
+    nodes: c.image({
+      launch_file_digest: NODE_LAUNCH,
+    }),
+  })
+  c.routes("revision 1")
+  // Snapshot a frozen/truncated view at seq 2 carrying fresh /ca-evidence at seq 2.
+  const snapshotResp = await c.fetch(`${PREFIX}/log?from=0`)
+  const truncatedLog = (await snapshotResp.json()) as {
+    entries: unknown[]
+    head: { seq: number; hash: string }
+  }
+  assert.equal(truncatedLog.entries.length, 3)
+  const truncatedFetch: typeof fetch = async (input, init) => {
+    const url = (input as string).slice(PREFIX.length)
+    const from = /^\/log\?from=(\d+)$/.exec(url)?.[1]
+    if (from !== undefined) {
+      return Response.json({
+        entries: truncatedLog.entries.slice(Number(from)),
+        head: truncatedLog.head,
+      })
+    }
+    const res = await c.fetch(input, init)
+    if (url === "/ca-evidence") {
+      return Response.json({
+        ...(await res.json()),
+        head: {
+          seq: 2,
+          hash: c.hashes[2],
+        },
+        issued_at: Math.floor(Date.now() / 1000),
+      })
+    }
+    return res
+  }
+
+  // Advance the real chain to seq 3 and capture the verified checkpoint.
+  c.routes("revision 2")
+  const firstClient = createPublishedClient({
+    baseUrl: "https://router.test",
+    taImages: c.image({}),
+    operatorKeys: c.operatorPem,
+    fetch: c.fetch,
+    ...SYNTHETIC,
+  })
+  assert.equal(firstClient.chainFloor, undefined)
+  const firstSession = await injectVerifiers(firstClient, c.verifiers).connect()
+  assert.equal(firstSession.attestation.verdict, "verified")
+  const checkpoint = firstClient.chainFloor
+  assert.deepEqual(checkpoint, {
+    genesis: c.hashes[0],
+    seq: 3,
+    hash: c.hashes[3],
+  })
+
+  // Sanity check: the truncated view has fresh, valid evidence at seq 2 so a cold
+  // client without a chainFloor accepts it.
+  const withoutFloor = await publishedPolicy(
+    c.verifiers,
+    truncatedFetch,
+    PREFIX,
+    parseImages(c.image({}), "t"),
+    c.operatorPem,
+    SYNTHETIC,
+  )
+  assert.deepEqual(withoutFloor.chainHead, {
+    genesis: c.hashes[0],
+    seq: 2,
+    hash: c.hashes[2],
+  })
+
+  // A cold client seeded with the persisted chainFloor refuses the truncated
+  // chain even though its evidence is fresh.
+  const coldWithFloor = createPublishedClient({
+    baseUrl: "https://router.test",
+    taImages: c.image({}),
+    operatorKeys: c.operatorPem,
+    chainFloor: checkpoint,
+    fetch: truncatedFetch,
+    ...SYNTHETIC,
+  })
+  assert.deepEqual(coldWithFloor.chainFloor, checkpoint)
+  await assert.rejects(
+    injectVerifiers(coldWithFloor, c.verifiers).connect(),
+    deniedWith(/does not reach the chain floor 3/),
+  )
+
+  // A head with a diverging hash at floor.seq is refused.
+  await assert.rejects(
+    publishedPolicy(
+      c.verifiers,
+      c.fetch,
+      PREFIX,
+      parseImages(c.image({}), "t"),
+      c.operatorPem,
+      SYNTHETIC,
+      {},
+      undefined,
+      {
+        genesis: c.hashes[0],
+        seq: 3,
+        hash: "ff".repeat(32),
+      },
+    ),
+    deniedWith(/does not reach the chain floor 3/),
+  )
+
+  // A chain with a different genesis is refused even when signed by a trusted key.
+  await assert.rejects(
+    publishedPolicy(
+      c.verifiers,
+      c.fetch,
+      PREFIX,
+      parseImages(c.image({}), "t"),
+      c.operatorPem,
+      SYNTHETIC,
+      {},
+      undefined,
+      {
+        genesis: "ee".repeat(32),
+        seq: 0,
+        hash: "ee".repeat(32),
+      },
+    ),
+    deniedWith(/does not match the chain floor genesis/),
+  )
+
+  // A chain at or beyond the checkpoint succeeds and advances client.chainFloor.
+  c.routes("revision 3")
+  const resumed = createPublishedClient({
+    baseUrl: "https://router.test",
+    taImages: c.image({}),
+    operatorKeys: c.operatorPem,
+    chainFloor: checkpoint,
+    fetch: c.fetch,
+    ...SYNTHETIC,
+  })
+  await injectVerifiers(resumed, c.verifiers).connect()
+  assert.deepEqual(resumed.chainFloor, {
+    genesis: c.hashes[0],
+    seq: 4,
+    hash: c.hashes[4],
+  })
+})
+
+test("chainFloor option validation on C8sClient", async () => {
+  const taImages = await read("ta-images.json")
+  const operatorKeys = await read("operator-keys.pem")
+  const valid = {
+    genesis: "01".repeat(32),
+    seq: 2,
+    hash: "02".repeat(32),
+  }
+  assert.throws(
+    () =>
+      new C8sClient({
+        baseUrl: PREFIX,
+        meshCaPem: "pinned CA",
+        chainFloor: valid,
+      }),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "invalid_request" &&
+      e.message.includes("chainFloor requires taImages"),
+  )
+  for (const bad of [
+    null,
+    "floor",
+    [],
+    {
+      ...valid,
+      seq: -1,
+    },
+    {
+      ...valid,
+      seq: 1.5,
+    },
+    {
+      ...valid,
+      genesis: "ZZ".repeat(32),
+    },
+    {
+      ...valid,
+      hash: "02".repeat(31),
+    },
+    // seq 0 must match genesis
+    {
+      genesis: "01".repeat(32),
+      seq: 0,
+      hash: "02".repeat(32),
+    },
+  ]) {
+    assert.throws(
+      () =>
+        new C8sClient({
+          baseUrl: PREFIX,
+          taImages,
+          operatorKeys,
+          chainFloor: bad as never,
+        }),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+      JSON.stringify(bad),
+    )
+  }
+})

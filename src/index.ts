@@ -51,8 +51,11 @@ import { validateCollateral, type TdxCollateral } from "./collateral.js"
 import { validateTdxTcbPolicy, type TdxTcbStatus } from "./tdx-tcb.js"
 import { validatePlatform } from "./platforms.js"
 import {
+  parseChainFloor,
   parseImages,
   publishedPolicy,
+  readChainFloor,
+  type ChainFloor,
   type CollateralPolicy,
   type ImagePin,
   type PublishedCache,
@@ -128,7 +131,7 @@ export type { MatchedWorkload, AllowlistDocument, AllowlistWorkload } from "./wo
 export { parseImageManifest } from "./manifest.js"
 export type { TdxImage } from "./manifest.js"
 export type { TdxCollateral } from "./collateral.js"
-export type { CollateralPolicy } from "./published.js"
+export type { ChainFloor, CollateralPolicy } from "./published.js"
 export type { TdxTcbResult, TdxTcbStatus } from "./tdx-tcb.js"
 // Signed route manifests: verify a /.well-known/c8s/routes body yourself.
 export { verifyPublishedRoutes } from "./routes.js"
@@ -140,7 +143,7 @@ export type { Evidence, SnpEvidence, TdxEvidence } from "./evidence-types.js"
 export type { PreparedRequest, RequestInit, TunnelResponse } from "./tunnel.js"
 export type { Expect } from "./envelope.js"
 export type { SharedSession } from "./holder.js"
-export type { KeyRecord } from "./router-key.js"
+export type { KeyRecord, ParseKeyRecordOptions } from "./router-key.js"
 // The sender entry point's API, for a bundle that has only this entry point.
 export { openSender, Sender } from "./sender.js"
 export type { SenderOptions, SenderRequestInit } from "./sender.js"
@@ -314,6 +317,13 @@ export interface C8sClientOptions {
    * A field left unset is the router's. Requires `taImages`.
    */
   taCollateral?: CollateralPolicy
+  /**
+   * A verified Trust Authority chain checkpoint (`{ genesis, seq, hash }`)
+   * persisted from a prior verification (`client.chainFloor`). Requires
+   * `taImages`. Any chain with a different genesis, a head behind `seq`, or a
+   * diverging entry at `seq` is refused with `published_denied`.
+   */
+  chainFloor?: ChainFloor
 }
 
 /** The options taImages derives, refused beside it. */
@@ -331,7 +341,7 @@ const DERIVED = [
   "routeOperatorKeys",
 ] as const
 
-type PublishedTrust = "taImages" | "operatorKeys" | "taCollateral"
+type PublishedTrust = "taImages" | "operatorKeys" | "taCollateral" | "chainFloor"
 type ManualPins = (typeof DERIVED)[number] | "routeFloor"
 
 export type PinnedClientOptions = C8sClientOptions &
@@ -419,6 +429,7 @@ export class C8sClient {
   private readonly operatorKeys: string = ""
   private readonly taCollateral?: CollateralPolicy
   private readonly now: () => number
+  private readonly initialChainFloor?: ChainFloor
   private floor?: RouteFloor
 
   constructor(opts: C8sClientOptions) {
@@ -445,6 +456,11 @@ export class C8sClient {
     } else if (opts.operatorKeys !== undefined) {
       fail("invalid_request", "operatorKeys requires taImages")
     }
+    const chainFloor = readChainFloor(opts)
+    if (chainFloor !== undefined && this.taImages === undefined) {
+      fail("invalid_request", "chainFloor requires taImages")
+    }
+    this.initialChainFloor = parseChainFloor(chainFloor)
     const tdxTcbStatuses = copyList(opts.tdxTcbStatuses)
     if (opts.taCollateral !== undefined) {
       if (this.taImages === undefined) {
@@ -555,6 +571,23 @@ export class C8sClient {
   /** The rollback floor: the newest manifest accepted under `routeOperatorKeys`. */
   get routeFloor(): RouteFloor | undefined {
     return this.floor && { ...this.floor }
+  }
+
+  /**
+   * The verified Trust Authority chain checkpoint: the newest chain head
+   * accepted under `taImages`, or the configured `chainFloor` before the first
+   * check. Persist it across restarts and pass it back as `chainFloor`.
+   */
+  get chainFloor(): ChainFloor | undefined {
+    if (this.published.chain !== undefined) {
+      const { hashes, seq } = this.published.chain.state
+      return {
+        genesis: hashes[0],
+        seq,
+        hash: hashes[seq],
+      }
+    }
+    return this.initialChainFloor && { ...this.initialChainFloor }
   }
 
   /**
@@ -852,22 +885,32 @@ export class C8sClient {
     // leave its rejection unhandled.
     void published?.catch(() => undefined)
     const taImages = this.taImages
-    const derivePolicy = async (): Promise<VerifyPolicy> =>
-      taImages === undefined
-        ? this.policy
-        : {
-            ...this.policy,
-            platform: this.policy.platform ?? "tdx",
-            ...(await publishedPolicy(
-              verifiersOf(this),
-              this.fetch,
-              this._url(this.prefix),
-              taImages,
-              this.operatorKeys,
-              this.taCollateral ?? this.policy,
-              this.published,
-            )),
-          }
+    const derivePolicy = async (): Promise<VerifyPolicy> => {
+      if (taImages === undefined) {
+        return this.policy
+      }
+      const derived = await publishedPolicy(
+        verifiersOf(this),
+        this.fetch,
+        this._url(this.prefix),
+        taImages,
+        this.operatorKeys,
+        this.taCollateral ?? this.policy,
+        this.published,
+        () => new Date(this.now() * 1000),
+        this.initialChainFloor,
+      )
+      return {
+        ...this.policy,
+        platform: this.policy.platform ?? "tdx",
+        meshCaPem: derived.meshCaPem,
+        tdxImage: derived.tdxImage,
+        expectedRtmr3: derived.expectedRtmr3,
+        pinPolicies: derived.pinPolicies,
+        routeDigests: derived.routeDigests,
+        allowlist: derived.allowlist,
+      }
+    }
     const policy = await derivePolicy()
     const nonce = generateNonce()
     const bundle = await fetchBundle(nonce)
@@ -1127,18 +1170,43 @@ export class Session {
   /**
    * A key record for `openSender` of `@confidential.ai/c8s-verify/sender`:
    * the router key, the route digest and router digest this handshake
-   * verified, and an expiry `lifetimeSeconds` after the handshake (default one
-   * hour). Plain JSON that holds no secret; senders rely on this session's
-   * attestation and on whoever stores the record. Throws `invalid_request`
-   * unless the session was connected with `{ routerKey: true }`.
+   * verified, and an expiry `lifetimeSeconds` after the handshake (default and
+   * maximum one hour, {@link KEY_RECORD_LIFETIME_SECONDS}). Plain JSON that
+   * holds no secret; senders rely on this session's attestation and on whoever
+   * stores the record.
+   *
+   * Throws `invalid_request` unless the session was connected with
+   * `{ routerKey: true }`, the handshake verified the route policy
+   * (`routeDigests`, `routeOperatorKeys`, or `taImages`), `lifetimeSeconds` is
+   * in `1..KEY_RECORD_LIFETIME_SECONDS`, and the router leaf carried a
+   * matched-workload stamp (unless `{ allowUnstampedRouter: true }` is set).
    */
-  keyRecord(options: { lifetimeSeconds?: number } = {}): KeyRecord {
+  keyRecord(options: { lifetimeSeconds?: number; allowUnstampedRouter?: boolean } = {}): KeyRecord {
     if (this.routerKey === undefined || this.routerDigest === undefined) {
       fail("invalid_request", "the session has no router key: connect with { routerKey: true }")
     }
+    if (this.attestation.routePolicy === "unverified") {
+      fail(
+        "invalid_request",
+        "cannot build a key record without a verified route policy: pin routeDigests, routeOperatorKeys, or taImages",
+      )
+    }
+    if (this.routerDigest.length === 0 && options?.allowUnstampedRouter !== true) {
+      fail(
+        "invalid_request",
+        "the router leaf carries no matched-workload stamp: pass { allowUnstampedRouter: true } only when connecting to an unstamped router",
+      )
+    }
     const lifetime = options?.lifetimeSeconds ?? KEY_RECORD_LIFETIME_SECONDS
-    if (!Number.isSafeInteger(lifetime) || lifetime <= 0) {
-      fail("invalid_request", "lifetimeSeconds must be a positive whole number of seconds")
+    if (
+      !Number.isSafeInteger(lifetime) ||
+      lifetime <= 0 ||
+      lifetime > KEY_RECORD_LIFETIME_SECONDS
+    ) {
+      fail(
+        "invalid_request",
+        `lifetimeSeconds must be a positive whole number of seconds up to ${KEY_RECORD_LIFETIME_SECONDS}`,
+      )
     }
     return {
       version: KEY_RECORD_VERSION,

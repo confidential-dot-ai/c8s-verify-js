@@ -185,18 +185,53 @@ test("a sender seals each request to the key anew and names every digest of its 
   assert.equal(s.ended, undefined)
 })
 
-test("an empty router digest in the record is named as the empty digest", async () => {
+test("an empty router digest in the record is refused by default and accepted with allowUnstampedRouter", async () => {
   const r = await router()
-  await sender(
-    r,
-    {
-      now: NOW,
-    },
-    record(r, {
-      routerDigests: [""],
-    }),
-  ).fetch("/")
+  const unstamped = record(r, {
+    routerDigests: [""],
+  })
+  assert.throws(
+    () =>
+      openSender(unstamped, {
+        baseUrl: "https://lb.test/",
+        fetch: r.fetch,
+        now: () => NOW,
+      }),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+  )
+  await openSender(unstamped, {
+    baseUrl: "https://lb.test/",
+    fetch: r.fetch,
+    now: () => NOW,
+    allowUnstampedRouter: true,
+  }).fetch("/")
   assert.deepEqual(r.routed[0].expect?.router, [new Uint8Array(0)])
+})
+
+test("a sender zeroes both requestSecret and unused exporter bytes on every sealed request", async (t) => {
+  const r = await router()
+  const s = sender(r)
+  const derived: ArrayBuffer[] = []
+  const origDeriveBits = crypto.subtle.deriveBits.bind(crypto.subtle)
+  crypto.subtle.deriveBits = async (algorithm, baseKey, length) => {
+    const out = await origDeriveBits(algorithm, baseKey, length)
+    derived.push(out)
+    return out
+  }
+  t.after(() => {
+    crypto.subtle.deriveBits = origDeriveBits
+  })
+  assert.equal((await s.fetch("/zero-check")).status, 200)
+  // deriveKeyRequestSecrets derives two 256-bit buffers on the sender side
+  // (requestSecret and exporter); the stub server also calls deriveBits when
+  // opening, so check the first two (the sender's).
+  assert.ok(derived.length >= 2)
+  for (const buf of derived.slice(0, 2)) {
+    assert.ok(
+      new Uint8Array(buf).every((b) => b === 0),
+      "derived secret buffer should be zeroed after sealing",
+    )
+  }
 })
 
 test("a sender passes the request's signal to fetch", async () => {
@@ -576,13 +611,32 @@ test("the key record parser is as strict as the shared session's", () => {
     keyId: bytesToBase64Url(new Uint8Array(16).fill(1)),
     xwingEk: bytesToBase64Url(new Uint8Array(1216).fill(2)),
     routeDigests: [ROUTE],
-    routerDigests: [""],
+    routerDigests: [ROUTER],
     expiresAt: NOW,
   }
   assert.equal(parseKeyRecord(base).expiresAt, NOW)
+  assert.equal(
+    parseKeyRecord(
+      {
+        ...base,
+        routerDigests: [""],
+      },
+      {
+        allowUnstampedRouter: true,
+      },
+    ).expiresAt,
+    NOW,
+  )
   const bad: [string, unknown][] = [
     ["not an object", "record"],
     ["an array", []],
+    [
+      "an empty router digest without allowUnstampedRouter",
+      {
+        ...base,
+        routerDigests: [""],
+      },
+    ],
     [
       "an unknown field",
       {
