@@ -41,7 +41,9 @@ import {
 } from "./tunnel.js"
 import type { Expect } from "./envelope.js"
 import { SHARED_SESSION_VERSION, type SharedSession } from "./holder.js"
-import { bytesToBase64Url, bytesToUtf8 } from "./base64.js"
+import { bytesToBase64Url, bytesToHex, bytesToUtf8 } from "./base64.js"
+import { KEY_RECORD_LIFETIME_SECONDS, KEY_RECORD_VERSION, type KeyRecord } from "./router-key.js"
+import { verifyRouterKey, type RouterKey } from "./router-key-proof.js"
 import { C8sVerifyError, fail } from "./errors.js"
 import type { TdxImage } from "./manifest.js"
 import type { RtmrPins } from "./pins.js"
@@ -143,6 +145,8 @@ export type { Evidence, SnpEvidence, AzSnpEvidence, AzTdxEvidence, TdxEvidence }
 export type { PreparedRequest, RequestInit, TunnelResponse } from "./tunnel.js"
 export type { Expect } from "./envelope.js"
 export type { SharedSession } from "./holder.js"
+export type { KeyRecord } from "./router-key.js"
+export type { RouterKey } from "./router-key-proof.js"
 
 export interface C8sClientOptions {
   baseUrl: string
@@ -378,6 +382,8 @@ interface SessionOptions {
   shareableSecret?: Uint8Array
   /** Whether the handshake asked for a following session; default strict. */
   followDigests?: boolean
+  /** The router key the handshake verified, and the router digest of its leaf. */
+  routerKey?: { key: RouterKey; routerDigest: Uint8Array }
 }
 
 export interface ConnectOptions {
@@ -394,6 +400,12 @@ export interface ConnectOptions {
    * bound, refuses `expect`, and ends with its first digest refusal.
    */
   followDigests?: boolean
+  /**
+   * Ask for the router's key: the session then exposes it as `routerKey`,
+   * verified against this handshake, and builds key records for senders
+   * (`keyRecord()`). Default false.
+   */
+  routerKey?: boolean
 }
 
 export class C8sClient {
@@ -651,6 +663,7 @@ export class C8sClient {
     nonce: Uint8Array,
     keyPair: K,
     followDigests = false,
+    routerKey = false,
   ): Promise<AttestationBundle> {
     const res = await this.fetch(`${this._url(this.prefix)}/attest-pq`, {
       method: "POST",
@@ -663,6 +676,9 @@ export class C8sClient {
         xwing_ek: bytesToBase64Url(keyPair.ek),
         ...(followDigests && {
           follow_digests: true,
+        }),
+        ...(routerKey && {
+          router_key: true,
         }),
       }),
     })
@@ -678,8 +694,10 @@ export class C8sClient {
     const shareable = options?.shareable === true
     const followDigests = options?.followDigests === true
     const establishedAt = this.now()
-    const { attestation, routes, bundle, sharedSecret } =
-      await this.attestKeyExchange(followDigests)
+    const { attestation, routes, bundle, sharedSecret, routerKey } = await this.attestKeyExchange(
+      followDigests,
+      options?.routerKey === true,
+    )
     let session: Awaited<ReturnType<typeof deriveSession>>
     try {
       session = await deriveSession(
@@ -706,44 +724,54 @@ export class C8sClient {
       now: this.now,
       shareableSecret: session.rawRequestSecret,
       followDigests,
+      routerKey,
     })
   }
 
   /** Attest and decapsulate, over a fresh X-Wing key pair for each attempt. */
-  private attestKeyExchange(followDigests: boolean): Promise<{
-    attestation: AttestationResult
-    routes?: PublishedRoutes
-    bundle?: AttestationBundle
-    sharedSecret: Uint8Array
-  }> {
-    return this.retriedBelowFloor(() => this.attestKeyExchangeOnce(followDigests))
+  private attestKeyExchange(
+    followDigests: boolean,
+    routerKey: boolean,
+  ): ReturnType<C8sClient["attestKeyExchangeOnce"]> {
+    return this.retriedBelowFloor(() => this.attestKeyExchangeOnce(followDigests, routerKey))
   }
 
   /**
    * Attest over a fresh X-Wing key pair and decapsulate the attested
    * ciphertext. The single-use secret key is zeroed on every path.
    */
-  private async attestKeyExchangeOnce(followDigests: boolean): Promise<{
+  private async attestKeyExchangeOnce(
+    followDigests: boolean,
+    askRouterKey: boolean,
+  ): Promise<{
     attestation: AttestationResult
     routes?: PublishedRoutes
     bundle?: AttestationBundle
     sharedSecret: Uint8Array
+    routerKey?: { key: RouterKey; routerDigest: Uint8Array }
   }> {
     const keyPair = await generateXWingKeyPair()
     try {
       let bundle: AttestationBundle | undefined
       const { attestation, routes } = await this.attestOnce(
-        async (nonce) => (bundle = await this.fetchAttestation(nonce, keyPair, followDigests)),
+        async (nonce) =>
+          (bundle = await this.fetchAttestation(nonce, keyPair, followDigests, askRouterKey)),
         (bundle, nonce, policy) =>
           verifyAttestationWith(verifiersOf(this), bundle, nonce, policy, keyPair.ek),
       )
       checkSessionKind(bundle, followDigests)
+      // A router_key the handshake did not ask for is not used.
+      const routerKey =
+        askRouterKey && bundle !== undefined
+          ? await verifyRouterKey(bundle, attestation.keyAgreementContext)
+          : undefined
       const sharedSecret = await xwingDecapsulate(keyPair, attestation.keyExchange.xwingCt)
       return {
         attestation,
         routes,
         bundle,
         sharedSecret,
+        routerKey,
       }
     } finally {
       keyPair.secretKey.fill(0)
@@ -943,6 +971,12 @@ export class Session {
    * strict session refuses `expect` and ends with its first digest refusal.
    */
   readonly followDigests: boolean
+  /**
+   * The router's key, when the handshake asked for it (`connect({ routerKey:
+   * true })`): the mesh leaf signed it for this handshake's transcript.
+   */
+  readonly routerKey?: RouterKey
+  private readonly routerDigest?: Uint8Array
   private readonly tunnel: Tunnel
   private readonly establishedAt: number
   private readonly shareable: boolean
@@ -962,6 +996,8 @@ export class Session {
     this.shareable = o.shareableSecret !== undefined
     this.shareableSecret = o.shareableSecret
     this.followDigests = o.followDigests === true
+    this.routerKey = o.routerKey?.key
+    this.routerDigest = o.routerKey?.routerDigest
     this.tunnel = new Tunnel({
       baseUrl: o.baseUrl,
       prefix: o.prefix,
@@ -1084,6 +1120,32 @@ export class Session {
   /** Erase the request secret; later requests fail without being sent. */
   close(): void {
     this.tunnel.close()
+  }
+
+  /**
+   * A key record for `openSender` of `@confidential.ai/c8s-verify/sender`:
+   * the router key, the route digest and router digest this handshake
+   * verified, and an expiry `lifetimeSeconds` after the handshake (default one
+   * hour). Plain JSON that holds no secret; senders rely on this session's
+   * attestation and on whoever stores the record. Throws `invalid_request`
+   * unless the session was connected with `{ routerKey: true }`.
+   */
+  keyRecord(options: { lifetimeSeconds?: number } = {}): KeyRecord {
+    if (this.routerKey === undefined || this.routerDigest === undefined) {
+      fail("invalid_request", "the session has no router key: connect with { routerKey: true }")
+    }
+    const lifetime = options?.lifetimeSeconds ?? KEY_RECORD_LIFETIME_SECONDS
+    if (!Number.isSafeInteger(lifetime) || lifetime <= 0) {
+      fail("invalid_request", "lifetimeSeconds must be a positive whole number of seconds")
+    }
+    return {
+      version: KEY_RECORD_VERSION,
+      keyId: this.routerKey.keyId,
+      xwingEk: bytesToBase64Url(this.routerKey.xwingEk),
+      routeDigests: [this.attestation.routeDigest],
+      routerDigests: [bytesToHex(this.routerDigest)],
+      expiresAt: Math.floor(this.establishedAt) + lifetime,
+    }
   }
 
   /**
