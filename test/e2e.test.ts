@@ -5,8 +5,11 @@ import { fileURLToPath } from "node:url"
 import { dirname, join } from "node:path"
 
 import { C8sClient as Client, C8sVerifyError, type C8sClientOptions } from "../src/index.js"
+import { generateKeyPairSync, sign } from "node:crypto"
+
 import { openHolder } from "../src/holder.js"
-import { hexToBytes } from "../src/base64.js"
+import { openSender } from "../src/sender.js"
+import { base64UrlToBytes, bytesToBase64Url, hexToBytes } from "../src/base64.js"
 import { DEMO_MEASUREMENTS, DEMO_REQUIRE_FRESHNESS, DEMO_ROUTE_DIGEST } from "../demo/config.js"
 import { loadFixtures } from "./helpers.js"
 import { fixtureCollateral, OCT_2026, pinClock } from "./collateral.js"
@@ -361,6 +364,233 @@ test("end-to-end: strict and following sessions, and a host that flips the kind"
           e.details.status === 400 &&
           e.details.code === "channel_error",
       )
+    }
+  } finally {
+    server.kill()
+  }
+})
+
+test("end-to-end: a router key, its record and senders", async () => {
+  const port = 8900 + Math.floor(Math.random() * 200)
+  const server = await startServer(port)
+  const baseUrl = `http://localhost:${port}`
+  // The mock stamps and checks key requests with its own clock, which the
+  // file's pinned Date does not reach.
+  const now = () => (performance.timeOrigin + performance.now()) / 1000
+  try {
+    const { meshCaPem } = await loadFixtures()
+    const client = (rewrite: Rewrite = {}) =>
+      new C8sClient({
+        baseUrl,
+        measurements: DEMO_MEASUREMENTS,
+        requireFreshness: DEMO_REQUIRE_FRESHNESS,
+        meshCaPem,
+        routeDigests: [DEMO_ROUTE_DIGEST],
+        fetch: rewriting(rewrite),
+        now,
+      })
+    const sent: Record<string, unknown>[] = []
+    const session = await client({
+      request: (body) => void sent.push({ ...body }),
+    }).connect({
+      routerKey: true,
+    })
+    assert.equal(sent[0].router_key, true)
+    assert.ok(session.routerKey)
+    assert.equal(session.routerKey.xwingEk.length, 1216)
+    const record = session.keyRecord()
+    assert.deepEqual(record.routeDigests, [DEMO_ROUTE_DIGEST])
+    assert.deepEqual(record.routerDigests, [""], "the demo leaf is unstamped")
+    assert.equal(record.keyId, session.routerKey.keyId)
+    assert.notEqual(record.keyId, session.sessionId)
+    assert.ok(record.expiresAt - now() > 3590 && record.expiresAt - now() <= 3600)
+    assert.equal(
+      session.keyRecord({
+        lifetimeSeconds: 60,
+      }).expiresAt,
+      record.expiresAt - 3540,
+    )
+    for (const lifetimeSeconds of [0, -1, 1.5, Infinity]) {
+      assert.throws(() => session.keyRecord({ lifetimeSeconds }), /lifetimeSeconds/)
+    }
+
+    // Two senders from one record, and the session, against the same router.
+    const stored = JSON.parse(JSON.stringify(record)) as unknown
+    const [a, b] = [openSender(stored, { baseUrl, now }), openSender(stored, { baseUrl, now })]
+    const res = await a.fetch("/v1/echo", {
+      method: "POST",
+      body: "sealed to the key",
+    })
+    assert.equal(res.status, 200)
+    assert.ok((await res.text()).includes(JSON.stringify("sealed to the key")))
+    const stream = await b.fetch("/v1/stream")
+    assert.equal(stream.headers["content-type"], "text/event-stream")
+    assert.equal((await stream.text()).split("\n\n").length, 4)
+    assert.equal((await session.fetch("/v1/echo")).status, 200)
+
+    // The same sealed bytes twice: the router runs them once.
+    const prepared = await a.prepare("/v1/echo", {
+      method: "POST",
+      body: "once",
+    })
+    const sentOnce = await prepared.send()
+    await sentOnce.bytes()
+    await assert.rejects(prepared.send(), /answered/)
+
+    // A record whose digests the router does not apply is refused sealed, and
+    // the sender stays live.
+    const refusedWith = (code: string) => (e: unknown) =>
+      e instanceof C8sVerifyError && e.details.sealed === true && e.details.code === code
+    await assert.rejects(
+      openSender(
+        {
+          ...record,
+          routeDigests: ["01".repeat(32)],
+        },
+        { baseUrl, now },
+      ).fetch("/v1/echo"),
+      refusedWith("route_digest_changed"),
+    )
+    const otherRouter = openSender(
+      {
+        ...record,
+        routerDigests: ["02".repeat(32)],
+      },
+      { baseUrl, now },
+    )
+    await assert.rejects(
+      otherRouter.fetch("/v1/echo"),
+      (e: unknown) =>
+        refusedWith("router_digest_changed")(e) &&
+        typeof (e as C8sVerifyError).details.taCertPem === "string",
+    )
+    assert.equal(otherRouter.ended, undefined)
+
+    // A record with a flipped key: nothing authenticates at the router.
+    const ek = base64UrlToBytes(record.xwingEk)
+    ek[0] ^= 1
+    await assert.rejects(
+      openSender(
+        {
+          ...record,
+          xwingEk: bytesToBase64Url(ek),
+        },
+        { baseUrl, now },
+      ).fetch("/v1/echo"),
+      (e: unknown) =>
+        e instanceof C8sVerifyError &&
+        e.details.sealed === false &&
+        e.details.status === 400 &&
+        e.details.code === "channel_error",
+    )
+
+    // A session that did not ask has no key, even when a host adds the member.
+    const unasked = await client({
+      request: (body) => (body.router_key = true),
+    }).connect()
+    assert.equal(unasked.routerKey, undefined)
+    assert.throws(() => unasked.keyRecord(), /connect with \{ routerKey: true \}/)
+
+    // A host that removes the member, or forges the key or its proof, fails the handshake.
+    const keyBinding = (message: RegExp) => (e: unknown) =>
+      e instanceof C8sVerifyError && e.code === "key_binding" && message.test(e.message)
+    await assert.rejects(
+      client({
+        request: (body) => delete body.router_key,
+      }).connect({
+        routerKey: true,
+      }),
+      keyBinding(/has no router_key/),
+    )
+    let earlier: Record<string, unknown> | undefined
+    await client({
+      bundle: (bundle) => void (earlier = bundle.router_key as Record<string, unknown>),
+    }).connect({
+      routerKey: true,
+    })
+    const stranger = generateKeyPairSync("ec", {
+      namedCurve: "P-256",
+    }).privateKey
+    const forged: [string, (key: Record<string, unknown>) => void][] = [
+      ["a proof over another transcript", (key) => (key.proof = earlier!.proof)],
+      [
+        "another key",
+        (key) => {
+          const flipped = base64UrlToBytes(key.xwing_ek as string)
+          flipped[1] ^= 1
+          key.xwing_ek = bytesToBase64Url(flipped)
+        },
+      ],
+      ["another key ID", (key) => (key.key_id = bytesToBase64Url(new Uint8Array(16)))],
+      [
+        "a proof by another key",
+        (key) =>
+          (key.proof = bytesToBase64Url(
+            sign("sha384", new Uint8Array(48), {
+              key: stranger,
+              dsaEncoding: "der",
+            }),
+          )),
+      ],
+    ]
+    for (const [name, forge] of forged) {
+      await assert.rejects(
+        client({
+          bundle: (bundle) => forge(bundle.router_key as Record<string, unknown>),
+        }).connect({
+          routerKey: true,
+        }),
+        keyBinding(/router key proof does not verify with the mesh leaf/),
+        name,
+      )
+    }
+    for (const [name, value] of [
+      [
+        "a short key",
+        {
+          ...earlier,
+          xwing_ek: bytesToBase64Url(new Uint8Array(1215)),
+        },
+      ],
+      [
+        "a padded key ID",
+        {
+          ...earlier,
+          key_id: `${earlier!.key_id as string}==`,
+        },
+      ],
+      [
+        "no proof",
+        {
+          ...earlier,
+          proof: undefined,
+        },
+      ],
+      ["a string", "key"],
+    ] as const) {
+      await assert.rejects(
+        client({
+          bundle: (bundle) => (bundle.router_key = value),
+        }).connect({
+          routerKey: true,
+        }),
+        keyBinding(/router_key/),
+        name,
+      )
+    }
+
+    // The router refuses every other type of the request member before any key work.
+    for (const value of ["true", null, 1, {}]) {
+      const answer = await fetch(`${baseUrl}/.well-known/c8s/attest-pq`, {
+        method: "POST",
+        body: JSON.stringify({
+          nonce: bytesToBase64Url(new Uint8Array(32)),
+          xwing_ek: bytesToBase64Url(new Uint8Array(1216)),
+          router_key: value,
+        }),
+      })
+      assert.equal(answer.status, 400, JSON.stringify(value))
+      assert.match(((await answer.json()) as { message: string }).message, /router_key/)
     }
   } finally {
     server.kill()
