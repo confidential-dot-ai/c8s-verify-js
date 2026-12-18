@@ -25,7 +25,7 @@ import {
   stringValue,
   URL_ALPHABET,
 } from "./published-wire.js"
-import { parseStrictJson, type JsonValue } from "./strict-json.js"
+import { parseShallowJson, parseStrictJson, type JsonValue } from "./strict-json.js"
 import { parseCertificate } from "./x509.js"
 
 /** Largest publication body accepted, as c8s verify bounds it. */
@@ -335,7 +335,7 @@ function tokenJson(segment: string, what: string): Record<string, unknown> {
     // do, and refuses a number that overflows float64.
     value =
       bytes &&
-      JSON.parse(
+      parseShallowJson(
         new TextDecoder("utf-8", {
           ignoreBOM: true,
         }).decode(bytes),

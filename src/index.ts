@@ -124,6 +124,7 @@ export {
   resolveWorkload,
   allowlistDigestHex,
 } from "./workload.js"
+import { parseShallowJson } from "./strict-json.js"
 export type { MatchedWorkload, AllowlistDocument, AllowlistWorkload } from "./workload.js"
 // The TDX image pin: parse a published build-artifact manifest into the
 // mrtd+rtmr1+rtmr2 tuple `tdxImage` enforces.
@@ -1070,5 +1071,5 @@ async function readBundle(res: Response): Promise<AttestationBundle> {
       `attestation endpoint returned more than ${MAX_ATTESTATION_BYTES} bytes`,
     )
   }
-  return JSON.parse(bytesToUtf8(body)) as AttestationBundle
+  return parseShallowJson(bytesToUtf8(body)) as AttestationBundle
 }

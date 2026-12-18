@@ -18,6 +18,7 @@ import { readTLV, readChildren, requireMinimalLength, TAG, type DERNode } from "
 import { bytesToHex, utf8ToBytes } from "./base64.js"
 import { subtle } from "./crypto-env.js"
 import { C8sVerifyError, fail } from "./errors.js"
+import { parseShallowJson } from "./strict-json.js"
 
 /** Matched-workload extension OID (c8s pkg/ratls, the 1.3.6.1.4.1.66378 arc). */
 export const OID_MATCHED_WORKLOAD = "1.3.6.1.4.1.66378.1.5"
@@ -201,7 +202,7 @@ function allowlistBytes(input: Uint8Array | string): Uint8Array {
 export function parseAllowlist(bytes: Uint8Array | string): AllowlistDocument {
   let doc: unknown
   try {
-    doc = JSON.parse(new TextDecoder().decode(allowlistBytes(bytes))) as unknown
+    doc = parseShallowJson(new TextDecoder().decode(allowlistBytes(bytes)))
   } catch (cause) {
     fail("invalid_request", "allowlist document is not valid JSON", { cause })
   }

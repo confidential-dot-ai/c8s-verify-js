@@ -2,7 +2,7 @@
 
 Verify that a C8s router runs the expected code inside a trusted execution environment (TEE) and belongs to your cluster, then send traffic over a post-quantum over-encrypted tunnel (`attest-pq`) or verify its serving TLS leaf (`attest-lb`).
 
-Runs in browsers (HTTPS or localhost) and Node `>= 20.19.0`. The `@confidential.ai/c8s-verify/holder` entry point sends on an already-verified session with zero WASM, ML-KEM, or Node built-ins (safe for Cloudflare Workers).
+Runs in browsers (HTTPS or localhost) and Node `>= 20.19.0`, excluding Node 26 before 26.15.1 (CVE-2026-143945 in `JSON.parse`). The `@confidential.ai/c8s-verify/holder` entry point sends on an already-verified session with zero WASM, ML-KEM, or Node built-ins (safe for Cloudflare Workers).
 
 ```sh
 npm install @confidential.ai/c8s-verify

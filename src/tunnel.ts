@@ -17,6 +17,7 @@ import {
   type Expect,
   type Refusal,
 } from "./envelope.js"
+import { parseShallowJson } from "./strict-json.js"
 
 /** Session identifier length; the transcript and every AAD frame it. */
 export const SESSION_ID_BYTES = 16
@@ -849,7 +850,7 @@ async function readPrefix(res: Response, max: number): Promise<Uint8Array> {
 /** The `error` field of the router's JSON error envelope, if it is one. */
 function errorCode(body: Uint8Array): string | undefined {
   try {
-    const envelope: unknown = JSON.parse(bytesToUtf8(body))
+    const envelope: unknown = parseShallowJson(bytesToUtf8(body))
     if (envelope !== null && typeof envelope === "object" && "error" in envelope) {
       const code = envelope.error
       return typeof code === "string" && ERROR_CODE.test(code) ? code : undefined

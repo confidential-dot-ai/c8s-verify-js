@@ -82,6 +82,7 @@ test("the holder entry point imports no package, no Node built-in and no WASM", 
     "envelope.js",
     "errors.js",
     "holder.js",
+    "strict-json.js",
     "tunnel.js",
   ])
 })
