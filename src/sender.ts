@@ -81,18 +81,22 @@ export function openSender(record: unknown, options: SenderOptions): Sender {
   return new Sender(parsed, baseUrl, options.prefix ?? DEFAULT_PREFIX, f, now)
 }
 
-/** A prepared request's secret, held while its caller may still send it. */
+/** A prepared request's secret, held while its caller may still send it or a send awaits its answer. */
 interface Slot {
   key?: CryptoKey
-  /** Unix seconds from which the router refuses the request: its replay window passed. */
+  /** Unix seconds, on the sender's own clock, from which the router refuses the request. */
   staleAt: number
+  /** Sends awaiting their answer: each still needs the key. */
+  sending: number
+  /** No send may start: the request was answered or went stale. */
+  done: boolean
 }
 
 /**
  * Sends key requests: each request encapsulates anew to the router key and
  * names every digest of the record. A sender holds no long-lived secret; a
  * request's secret is dropped once it and its response have ended, and a
- * prepared request's once a resend can no longer be answered. The sender
+ * stale prepared request's at the next request or `close()`. The sender
  * ends when closed, at the record's expiry, and when the router answers 401
  * `channel_error`, sealed or not; later requests fail with `channel_error`
  * without being sent. A digest refusal leaves it live: the router refuses
@@ -144,9 +148,12 @@ export class Sender {
         } finally {
           requestSecret.fill(0)
         }
+        // The window runs from now: timestamp may carry a clock_skew offset.
         const slot: Slot = {
           key,
-          staleAt: Number(timestamp) + RESEND_SECONDS,
+          staleAt: this.now() + RESEND_SECONDS,
+          sending: 0,
+          done: false,
         }
         this.slots.set(bytesToBase64Url(requestId), slot)
         return {
@@ -194,11 +201,12 @@ export class Sender {
 
   /**
    * Seal a request without sending it; the same contract as
-   * `Session.prepare`. Every `send()` posts the same bytes. The request
-   * keeps its secret until a send gets an answer a resend cannot change (a
-   * response, or a sealed refusal other than `clock_skew` and `tunnel_busy`)
-   * or the router's replay window has passed its timestamp; a later `send()`
-   * fails with `channel_error` without sending.
+   * `Session.prepare`. Every `send()` posts the same bytes. The request may
+   * be sent until a send gets an answer a resend cannot change (a response,
+   * or a sealed refusal other than `clock_skew` and `tunnel_busy`) or the
+   * router's replay window has passed it; a later `send()` fails with
+   * `channel_error` without sending. A stale request's secret is dropped at
+   * the sender's next `prepare` or `send`, or by `close()`.
    */
   async prepare(path: string, init: SenderRequestInit = {}): Promise<PreparedRequest> {
     if ((init as RequestInit | null)?.expect !== undefined) {
@@ -215,11 +223,15 @@ export class Sender {
       timestamp: prepared.timestamp,
       send: async (options) => {
         this.dropStale()
-        if (!this.slots.has(id) && this.tunnel.ended === undefined) {
+        const slot = this.slots.get(id)
+        if ((slot === undefined || slot.done) && this.tunnel.ended === undefined) {
           fail(
             "channel_error",
             "the prepared request was answered or is past the router's replay window: prepare it again",
           )
+        }
+        if (slot !== undefined) {
+          slot.sending++
         }
         try {
           const res = await prepared.send(options)
@@ -230,6 +242,11 @@ export class Sender {
             this.drop(id)
           }
           throw e
+        } finally {
+          if (slot !== undefined) {
+            slot.sending--
+            this.release(id, slot)
+          }
         }
       },
     }
@@ -245,11 +262,21 @@ export class Sender {
     }
   }
 
+  /** Let no send of the request start; its key goes once no send awaits an answer. */
   private drop(requestId: string): void {
     const slot = this.slots.get(requestId)
     if (slot !== undefined) {
+      slot.done = true
+      this.release(requestId, slot)
+    }
+  }
+
+  private release(requestId: string, slot: Slot): void {
+    if (slot.done && slot.sending === 0) {
       slot.key = undefined
-      this.slots.delete(requestId)
+      if (this.slots.get(requestId) === slot) {
+        this.slots.delete(requestId)
+      }
     }
   }
 

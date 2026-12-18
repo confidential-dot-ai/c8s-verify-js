@@ -682,10 +682,10 @@ export class Tunnel {
     requestId: Uint8Array,
     timestamp: bigint,
   ): Promise<SealedRequest> {
-    const secret = this.secret!
     return {
-      body: await sealRequest(secret, this.sessionIdBytes, plaintext, requestId, timestamp),
-      secret: () => secret,
+      body: await sealRequest(this.secret!, this.sessionIdBytes, plaintext, requestId, timestamp),
+      // Read at answer time, so a kept prepared request does not keep the secret past the end.
+      secret: () => this.secret ?? fail("channel_error", "the session ended"),
     }
   }
 

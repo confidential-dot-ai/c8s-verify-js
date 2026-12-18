@@ -51,15 +51,12 @@ async function router(
     now: NOW,
   },
   maxIds?: number,
+  seed: Uint8Array = crypto.getRandomValues(new Uint8Array(32)),
 ): Promise<Router> {
-  const server = await RouterKeyServer.fromSeed(
-    crypto.getRandomValues(new Uint8Array(16)),
-    crypto.getRandomValues(new Uint8Array(32)),
-    {
-      now: () => clock.now,
-      maxIds,
-    },
-  )
+  const server = await RouterKeyServer.fromSeed(crypto.getRandomValues(new Uint8Array(16)), seed, {
+    now: () => clock.now,
+    maxIds,
+  })
   const r: Router = {
     server,
     routed: [],
@@ -389,6 +386,80 @@ test("a prepared request keeps its secret over a busy refusal and drops it past 
   clock.now = NOW + 120
   await assert.rejects(prepared.send(), /past the router's replay window/)
   assert.equal(r.bodies.length, 3)
+})
+
+test("a send awaiting its answer keeps its secret after the request is dropped", async () => {
+  const clock = {
+    now: NOW,
+  }
+  const r = await router(clock)
+  let hold: Promise<void> | undefined
+  const s = openSender(record(r), {
+    baseUrl: "https://lb.test",
+    fetch: async (input, init) => {
+      const held = hold
+      hold = undefined
+      const res = await r.fetch(input, init)
+      await held
+      return res
+    },
+    now: () => clock.now,
+  })
+  let release!: () => void
+  const gate = () =>
+    (hold = new Promise((resolve) => {
+      release = resolve
+    }))
+
+  // The answer arrives after the replay window passed and another request dropped stale ones.
+  gate()
+  const slow = s.fetch("/slow")
+  while (r.routed.length < 1) {
+    await new Promise((resolve) => setTimeout(resolve, 1))
+  }
+  clock.now = NOW + 200
+  assert.equal((await s.fetch("/other")).status, 200)
+  release()
+  assert.equal(await (await slow).text(), "routed /slow")
+
+  // A resend answered first drops the request, not the copy still awaiting its answer.
+  const prepared = await s.prepare("/once")
+  gate()
+  const first = prepared.send()
+  while (r.routed.length < 3) {
+    await new Promise((resolve) => setTimeout(resolve, 1))
+  }
+  await assert.rejects(prepared.send(), sealedCode("request_replayed"))
+  release()
+  assert.equal(await (await first).text(), "routed /once")
+})
+
+test("a sender's resend window runs on its own clock after a clock_skew correction", async () => {
+  const r = await router()
+  const s = sender(r, {
+    now: NOW + 500,
+  })
+  assert.equal(
+    (
+      await s.fetch("/", {
+        repeatable: true,
+      })
+    ).status,
+    200,
+  )
+  assert.equal((await s.fetch("/again")).status, 200)
+  assert.equal((await (await s.prepare("/prepared")).send()).status, 200)
+})
+
+test("a router key from a Buffer seed keeps its seed across decapsulations", async () => {
+  const seed = Buffer.from(crypto.getRandomValues(new Uint8Array(32)))
+  const copy = new Uint8Array(seed)
+  const r = await router(undefined, undefined, seed)
+  assert.ok("unsealed" in (await r.server.accept(new Uint8Array(KEY_CT_BYTES + 64))))
+  const s = sender(r)
+  assert.equal((await s.fetch("/a")).status, 200)
+  assert.equal((await s.fetch("/b")).status, 200)
+  assert.deepEqual(new Uint8Array(seed), copy)
 })
 
 test("a key request stamped the replay window behind the router's clock is expired", async () => {

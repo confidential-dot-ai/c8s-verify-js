@@ -1050,7 +1050,8 @@ and refusals are a session's. Its envelope names both `expect_route` and
 `expect_router`, the digests of the record it was sealed under, or the router
 refuses it (sealed 400 `channel_error`). The sender drops the shared secret
 once it derived the request secret, and the request secret once the response
-ended, or, for a prepared request, once a resend can no longer be answered.
+ended. A prepared request keeps its secret while a resend can still be
+answered; `Sender` drops a stale one at its next request or when closed.
 A request over 8 MiB, ciphertext included, fails with `invalid_request` before
 sending.
 

@@ -223,7 +223,7 @@ export class RouterKeyServer {
     private readonly seed: Uint8Array,
     opts: Pick<TunnelServerOptions, "now" | "maxIds">,
   ) {
-    this.keyId = keyId.slice()
+    this.keyId = new Uint8Array(keyId)
     this.now = opts.now ?? (() => Date.now() / 1000)
     this.replay = new ReplayWindow(opts.maxIds ?? 4096, true)
   }
@@ -238,7 +238,8 @@ export class RouterKeyServer {
       fail("channel_error", `key id must be ${KEY_ID_BYTES} bytes, got ${keyId.length}`)
     }
     const { ek } = await xwingKeyPairFromSeed(seed)
-    return new RouterKeyServer(keyId, ek, seed.slice(), opts)
+    // new Uint8Array copies: a Buffer's slice() shares its memory.
+    return new RouterKeyServer(keyId, ek, new Uint8Array(seed), opts)
   }
 
   /**
@@ -262,7 +263,7 @@ export class RouterKeyServer {
       const sharedSecret = await xwingDecapsulate(
         {
           ek: this.ek,
-          secretKey: this.seed.slice(),
+          secretKey: new Uint8Array(this.seed),
         },
         ct,
       )
