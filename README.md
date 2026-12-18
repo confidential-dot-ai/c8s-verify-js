@@ -20,8 +20,8 @@ Browsers cannot inspect custom X.509 extensions for RA-TLS. Instead, `client.con
 
 An outer TLS terminator can relay traffic, but cannot read or forge it. Identity authentication is classical (ECDSA); recorded-traffic confidentiality is post-quantum (X-Wing: X25519 + ML-KEM-768 via `@noble/post-quantum`).
 
-- **Supported platforms:** `"snp"`, `"az-snp"`, `"tdx"`, `"az-tdx"`.
-- **Revocation collateral is required on every verification:** WASM does no I/O and AMD KDS / Intel PCS omit CORS headers, so callers fetch collateral server-side or through a cache (`snpCrl`/`snpVlekCrl` on SNP, `tdxCollateral` on TDX). Transport needs no trust — the verifier checks vendor roots — and there is **zero grace past `nextUpdate`**.
+- **Supported platforms:** `"snp"` (bare-metal AMD SEV-SNP) and `"tdx"` (bare-metal Intel TDX). Azure confidential VMs (`"az-snp"`, `"az-tdx"`) are not supported in this release and are refused.
+- **Revocation collateral is required on every verification:** WASM does no I/O and AMD KDS / Intel PCS omit CORS headers, so callers fetch collateral server-side or through a cache (`snpCrl`/`snpVlekCrl` on SNP, `tdxCollateral` on TDX). Transport needs no trust — the verifier checks vendor roots — and there is **zero grace past `nextUpdate`**, except in the raw `verifyEnvelope`/`evaluateEnvelope`, which keep `attestation-rs`'s 7-day grace (see [Raw WASM entry points](docs/attest-lb-and-evidence.md#raw-wasm-entry-points)).
 
 ## Library
 
@@ -34,7 +34,7 @@ Choose the entry point for your flow (existing `new C8sClient(options)` calls al
 | Send to a verified router key, holding no secret (no WASM; Cloudflare Workers) | `openSender` (`@confidential.ai/c8s-verify/sender`) | — | [docs/sessions.md](docs/sessions.md#sending-to-the-router-key) |
 | Send on a shared session (no WASM; Cloudflare Workers) | `openHolder` (`@confidential.ai/c8s-verify/holder`) | — | [docs/sessions.md](docs/sessions.md#sharing-a-session-with-holders) |
 | Verify a serving TLS leaf (raw TLS transports only) | `client.attestLB()` | client's | [docs/attest-lb-and-evidence.md](docs/attest-lb-and-evidence.md#attesting-a-tls-connection-attest-lb) |
-| Verify bare hardware evidence or raw WASM envelopes | `verifySnpEvidence`, `verifyTdxEvidence`, `verifyAzureSnpEvidence`, `verifyAzureTdxEvidence`, `verifyEvidence` | explicit (`verifyEvidence`: `"snp"`) | [docs/attest-lb-and-evidence.md](docs/attest-lb-and-evidence.md#verifying-bare-evidence) |
+| Verify bare hardware evidence or raw WASM envelopes | `verifySnpEvidence`, `verifyTdxEvidence`, `verifyEvidence` | explicit (`verifyEvidence`: `"snp"`) | [docs/attest-lb-and-evidence.md](docs/attest-lb-and-evidence.md#verifying-bare-evidence) |
 
 ### Quick start
 
@@ -73,7 +73,7 @@ const res = await session.fetch("/health");
 console.log(session.attestation.trustClass, res.status, await res.text());
 ```
 
-On Intel TDX with `createPinnedClient`, set `platform: "tdx"` (or `"az-tdx"`), pass `tdxImage: parseImageManifest(manifestBytes)` instead of `measurements`, and pass `tdxCollateral` instead of `snpCrl`.
+On Intel TDX with `createPinnedClient`, set `platform: "tdx"`, pass `tdxImage: parseImageManifest(manifestBytes)` instead of `measurements`, and pass `tdxCollateral` instead of `snpCrl`.
 
 **Runtime notes:**
 - **Browsers:** require a secure context (HTTPS or localhost) and must serve `@confidential.ai/c8s-verify/wasm` at `./wasm/attestation_wasm_bg.wasm` relative to the JS bundle (or pass an explicit URL/module to `initVerifier`).
@@ -83,6 +83,7 @@ On Intel TDX with `createPinnedClient`, set `platform: "tdx"` (or `"az-tdx"`), p
 ## Trust boundary and defaults
 
 - **Router boundary:** this library verifies the router/LB's TEE, not backend pods behind it. The router forwards per its route manifest (over the in-cluster RA-TLS mesh or TLS to a named CA).
+- **GPUs:** no GPU evidence reaches this library, by design, so that verifying a cluster does not grow with its number of GPUs. A worker booted from the C8s measured node image attests its NVIDIA GPUs at boot and powers off if one fails. This library does not attest workers (see the router boundary): the check reaches you through the Trust Authority, which certifies only the node images in its current operator-set node set. With published trust, the chain you verify names that one node image, and comparing it with a release is up to you; with `meshCaPem` or `allowlist` alone, you rely on the operator for it. See [GPU attestation](https://github.com/confidential-dot-ai/confidential-kubernetes/blob/main/docs/gpu-attestation.md) in C8s.
 - **Measurements alone do not prove cluster identity:** node images are open source and reproducible, so anyone can boot the same digest on real silicon. Identify *your* cluster with `operatorKeys` (published trust) or `meshCaPem` (`"specific-cluster"`, rotates on single-TA restart or reinstall; prefer a single PEM block); on TDX, add `operatorPublicKeyPem`/`expectedRtmr3` (survives reinstalls and rebuilds; requires `meshCaPem` or `allowlist`). `allowlist` alone (`"deployment-class"`, exact canonical bytes) proves an instance of the measured deployment, not your cluster vs a genuine clone.
 - **TDX image pins:** `measurements` covers only TDVF firmware (`MRTD`), not kernel or rootfs (`RTMR[1]`/`RTMR[2]`). Pin `tdxImage` (`parseImageManifest`): MRTD-only fails with `measurement_incomplete` without `meshCaPem` and warns with it.
 - **Opt-in checks off by default:** SEV-SNP enforces no TCB floor unless you set `minTcb` (TDX defaults to `["UpToDate"]`). Route manifests are reported as `routePolicy: "unverified"` unless you set `routeDigests`, `routeOperatorKeys`, or use `createPublishedClient`.

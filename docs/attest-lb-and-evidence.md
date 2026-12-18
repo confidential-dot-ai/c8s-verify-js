@@ -49,10 +49,8 @@ If you obtain TEE evidence over your own transport, call the verifier for the **
 
 | Expected platform | Function | Collateral | Notes |
 |---|---|---|---|
-| AMD SEV-SNP | `verifySnpEvidence` | `snpCrl` / `snpVlekCrl` | Rejects Azure HCL reports |
+| AMD SEV-SNP | `verifySnpEvidence` | `snpCrl` / `snpVlekCrl` | Compares `expectedReportData` to hardware `report_data` |
 | Intel TDX | `verifyTdxEvidence` | `tdxCollateral` | Compares `expectedReportData` to hardware `report_data` |
-| Azure SEV-SNP (vTPM) | `verifyAzureSnpEvidence` | `snpCrl` / `snpVlekCrl` | Verifies vTPM quote; compares `expectedReportData` to `extraData` |
-| Azure TDX (vTPM) | `verifyAzureTdxEvidence` | `tdxCollateral` | Verifies vTPM quote; compares `expectedReportData` to `extraData` |
 
 ```js
 import { verifySnpEvidence } from "@confidential.ai/c8s-verify";
@@ -66,10 +64,12 @@ console.log(r.measurement, r.reportDataMatch, r.claims);
 ```
 
 - **Strict option validation:** pass `options` as a plain object of enumerable data properties; platform-specific functions reject `platform` and unsupported options. Pass `expectedReportData` as a `Uint8Array`.
-- **Runtime-selected trusted platform:** use `verifyEvidence(evidence, { platform, ... })` (`"snp" | "tdx" | "az-snp" | "az-tdx"`). Caution: `platform` defaults to `"snp"`, which can unwrap an Azure SNP report without checking the vTPM.
+- **Runtime-selected trusted platform:** use `verifyEvidence(evidence, { platform, ... })` (`"snp" | "tdx"`; default `"snp"`).
 - **Hardware check only:** these functions do not verify cluster identity. They warn (rather than fail) if `measurements`/`tdxImage` or `expectedReportData` is omitted — check `verdict` and `warnings` before trusting the result. With `pinPolicies`, bare evidence carries no leaf, so pass `nonceBound: true` when `expectedReportData` commits a fresh nonce or `verdict` stays `"partial"`.
 
 ## Raw WASM entry points
+
+An envelope whose `platform` is anything but `"snp"` or `"tdx"` fails with `invalid_request` before it reaches the verifier.
 
 - `collateralNeeded(envelopeJson)`: returns JSON array of vendor URLs required for `{ platform, evidence }`.
 - `verifyEnvelope(envelopeJson, policiesJson, collateralJson)`: verifies under `attestation-rs` `Policies` and throws on failure.

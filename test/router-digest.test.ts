@@ -67,6 +67,15 @@ test("routerDigest refuses a leaf from another CA, even when it brings that CA",
   )
 })
 
+test("routerDigest refuses a leaf block that is not base64 as invalid_cert", async () => {
+  const { taCertPem, meshCaPem } = await stamped()
+  const damaged = taCertPem.replace(
+    "-----BEGIN CERTIFICATE-----\n",
+    "-----BEGIN CERTIFICATE-----\n*",
+  )
+  await assert.rejects(routerDigest(damaged, meshCaPem), isError("invalid_cert"))
+})
+
 test("routerDigest checks validity at the given time", async () => {
   const { taCertPem, meshCaPem } = await stamped()
   await assert.rejects(

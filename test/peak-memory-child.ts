@@ -36,8 +36,9 @@ const page = (text: string, bytes: number) =>
 
 const pages: Record<string, () => Uint8Array> = {
   // Escapes and characters from several scripts, so no copy fits one byte per character.
-  multilingual: () => page(`${"x".repeat(2000)} Grüße 中文 русский 😀\n\t"`, 15.8 * MiB),
-  escapes: () => page("\n", 16 * MiB - 4096),
+  multilingual: () => page(`${"x".repeat(2000)} Grüße 中文 русский 😀\n\t"`, 2.6 * MiB),
+  long: () => page(`${"x".repeat(2000)} Grüße 中文 русский 😀\n\t"`, 4 * MiB),
+  escapes: () => page("\n", 4 * MiB - 4096),
 }
 
 const kib = (field: string) =>

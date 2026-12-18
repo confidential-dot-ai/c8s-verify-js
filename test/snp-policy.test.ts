@@ -14,22 +14,13 @@ import { dirname, join } from "node:path"
 import { verifyEvidence } from "../src/verify.js"
 import { heldCollateral } from "../src/collateral.js"
 import { C8sVerifyError } from "../src/errors.js"
-import type { Evidence } from "../src/hcl.js"
+import type { Evidence } from "../src/evidence-types.js"
+import { DEMO_MEASUREMENTS } from "../demo/config.js"
 import { OCT_2026, pinClock, snpCrl, wasmVerify } from "./collateral.js"
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures")
 
 pinClock(OCT_2026)
-
-// CoCo az-snp fixture with a known launch measurement (see az-snp.test.ts).
-const COCO_MEASUREMENT =
-  "9ac48fcac8a2d88aeeff8d427ad4f2be0e3917c748a18bdf52cc317e7fe20308b459d5ef1a12e0c22944eb386d17c315"
-const MILAN_CRL = snpCrl("milan")
-
-async function cocoEvidence(): Promise<Evidence> {
-  return JSON.parse(await readFile(join(FIX, "az-snp-coco-bound.json"), "utf8"))
-    .evidence as Evidence
-}
 
 async function genoaEvidence(): Promise<Evidence> {
   const raw = await readFile(join(FIX, "..", "..", "demo", "fixtures", "snp-evidence-genoa.json"))
@@ -41,15 +32,15 @@ function code(c: string) {
 }
 
 const base = {
-  platform: "az-snp",
-  measurements: [COCO_MEASUREMENT],
-  snpCrl: MILAN_CRL,
+  platform: "snp",
+  measurements: DEMO_MEASUREMENTS,
+  snpCrl: snpCrl("genoa"),
 }
 
 // --- minTcb: the floor is enforced against the verified TCB ---
 
 test("a zero minTcb floor passes", async () => {
-  const res = await verifyEvidence(await cocoEvidence(), {
+  const res = await verifyEvidence(await genoaEvidence(), {
     ...base,
     minTcb: {
       bootloader: 0,
@@ -63,7 +54,7 @@ test("a zero minTcb floor passes", async () => {
 
 test("a reported TCB below the minTcb floor fails closed as tcb_denied", async () => {
   await assert.rejects(
-    verifyEvidence(await cocoEvidence(), {
+    verifyEvidence(await genoaEvidence(), {
       ...base,
       minTcb: {
         bootloader: 0,
@@ -81,7 +72,7 @@ test("a reported TCB below the minTcb floor fails closed as tcb_denied", async (
 test("minTcb components outside a u8 (or non-integers) are rejected upfront", async () => {
   for (const microcode of [256, 1.5, -1]) {
     await assert.rejects(
-      verifyEvidence(await cocoEvidence(), {
+      verifyEvidence(await genoaEvidence(), {
         ...base,
         minTcb: {
           bootloader: 0,
@@ -97,19 +88,16 @@ test("minTcb components outside a u8 (or non-integers) are rejected upfront", as
 
 test("minTcb on a TDX platform is rejected rather than silently dropped", async () => {
   await assert.rejects(
-    verifyEvidence(
-      {},
-      {
-        platform: "tdx",
-        measurements: [COCO_MEASUREMENT],
-        minTcb: {
-          bootloader: 0,
-          tee: 0,
-          snp: 0,
-          microcode: 0,
-        },
+    verifyEvidence({} as Evidence, {
+      platform: "tdx",
+      measurements: DEMO_MEASUREMENTS,
+      minTcb: {
+        bootloader: 0,
+        tee: 0,
+        snp: 0,
+        microcode: 0,
       },
-    ),
+    }),
     code("invalid_request"),
   )
 })
@@ -118,20 +106,20 @@ test("minTcb on a TDX platform is rejected rather than silently dropped", async 
 
 test("without snpCrl verification fails with collateral_required", async () => {
   await assert.rejects(
-    verifyEvidence(await cocoEvidence(), {
+    verifyEvidence(await genoaEvidence(), {
       ...base,
       snpCrl: undefined,
     }),
     (e: unknown) =>
       code("collateral_required")(e) &&
-      String((e as C8sVerifyError).details.missing).endsWith("/vcek/v1/Milan/crl"),
+      String((e as C8sVerifyError).details.missing).endsWith("/vcek/v1/Genoa/crl"),
   )
 })
 
 test("an unparseable or foreign snpCrl fails as not genuine", async () => {
-  for (const crl of [new Uint8Array(64).fill(0xab), snpCrl("genoa")]) {
+  for (const crl of [new Uint8Array(64).fill(0xab), snpCrl("milan")]) {
     await assert.rejects(
-      verifyEvidence(await cocoEvidence(), {
+      verifyEvidence(await genoaEvidence(), {
         ...base,
         snpCrl: crl,
       }),
@@ -143,23 +131,23 @@ test("an unparseable or foreign snpCrl fails as not genuine", async () => {
 test("an expired snpCrl fails as collateral_denied", async (t) => {
   pinClock(new Date("2027-10-20T00:00:00Z"), t)
   await assert.rejects(
-    verifyEvidence(await cocoEvidence(), base),
+    verifyEvidence(await genoaEvidence(), base),
     (e: unknown) =>
       code("collateral_denied")(e) &&
-      ((e as C8sVerifyError).details.failures as string[]).includes("collateral amd-crl milan"),
+      ((e as C8sVerifyError).details.failures as string[]).includes("collateral amd-crl genoa"),
   )
 })
 
 // attestation-rs passes a CRL up to 7 days past its nextUpdate; this library
-// does not. The Milan CRL's nextUpdate is 2026-11-09T01:00Z.
+// does not. The Genoa CRL's nextUpdate is 2026-11-09T01:00Z.
 test("an snpCrl inside attestation-rs's grace window fails as collateral_denied", async (t) => {
   pinClock(new Date("2026-11-10T00:00:00Z"), t)
   await assert.rejects(
-    verifyEvidence(await cocoEvidence(), base),
+    verifyEvidence(await genoaEvidence(), base),
     (e: unknown) =>
       code("collateral_denied")(e) &&
       ((e as C8sVerifyError).details.failures as string[]).includes(
-        "collateral amd-crl milan not current",
+        "collateral amd-crl genoa not current",
       ),
   )
 })
@@ -245,16 +233,16 @@ test("snpVlekCrl is validated like snpCrl", async () => {
     },
     {
       platform: "tdx",
-      snpVlekCrl: MILAN_CRL,
+      snpVlekCrl: snpCrl("milan"),
     },
   ]) {
-    await assert.rejects(verifyEvidence(await cocoEvidence(), options), code("invalid_request"))
+    await assert.rejects(verifyEvidence(await genoaEvidence(), options), code("invalid_request"))
   }
 })
 
 test("an empty snpCrl is rejected upfront", async () => {
   await assert.rejects(
-    verifyEvidence(await cocoEvidence(), {
+    verifyEvidence(await genoaEvidence(), {
       ...base,
       snpCrl: new Uint8Array(0),
     }),
@@ -264,14 +252,11 @@ test("an empty snpCrl is rejected upfront", async () => {
 
 test("snpCrl on a TDX platform is rejected", async () => {
   await assert.rejects(
-    verifyEvidence(
-      {},
-      {
-        platform: "tdx",
-        measurements: [COCO_MEASUREMENT],
-        snpCrl: new Uint8Array(64).fill(0xab),
-      },
-    ),
+    verifyEvidence({} as Evidence, {
+      platform: "tdx",
+      measurements: DEMO_MEASUREMENTS,
+      snpCrl: new Uint8Array(64).fill(0xab),
+    }),
     code("invalid_request"),
   )
 })

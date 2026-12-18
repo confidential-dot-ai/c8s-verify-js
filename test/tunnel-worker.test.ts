@@ -26,6 +26,8 @@ const NOW = 1_800_000_000
 interface Backend {
   /** Refuse every request with this sealed refusal instead. */
   refuse?: Refusal
+  /** Answer every request with this outer status, unsealed, without opening it. */
+  outer?: number
   /** Called once the router opened a request, before it answers. */
   onOpen?: () => void
   status: number
@@ -78,6 +80,11 @@ async function sender(
       now: () => clock.now,
       fetch: async (_input, init) => {
         stub.signals.push(init?.signal)
+        if (backend.outer !== undefined) {
+          return new Response(null, {
+            status: backend.outer,
+          })
+        }
         const admission = await server.accept(init?.body as Uint8Array)
         if (!("writer" in admission)) {
           throw new Error("the stub router refused the request")
@@ -226,7 +233,7 @@ test("forward reads an upload without a length into one growing buffer", async (
   assert.deepEqual(stub.bodies[0].subarray(-4), new Uint8Array([1, 2, 2, 2]))
 })
 
-test("forward drops the client's forwarding headers", async () => {
+test("forward drops the client's forwarding headers and what Cloudflare adds about the client", async () => {
   const { h, stub } = await sender({
     status: 204,
   })
@@ -236,6 +243,11 @@ test("forward drops the client's forwarding headers", async () => {
       ["x-forwarded-for", "192.0.2.1"],
       ["x-forwarded-proto", "http"],
       ["x-real-ip", "192.0.2.1"],
+      ["cf-connecting-ip", "192.0.2.1"],
+      ["cf-ipcountry", "CA"],
+      ["cf-ray", "a6be86ad9ad9980f"],
+      ["true-client-ip", "192.0.2.1"],
+      ["cdn-loop", "cloudflare"],
       ["x-a", "1"],
     ],
   })
@@ -343,8 +355,36 @@ test("forward answers 502 on other sealed refusals and reports nothing", async (
   })
   const reported: DigestRefusal[] = []
   const res = await forward(new Request("https://worker.test/"), h, (r) => reported.push(r))
-  assert.deepEqual(await errorOf(res), [502, "tunnel_failed"])
+  assert.equal(res.status, 502)
+  assert.deepEqual(await res.json(), {
+    error: "tunnel_failed",
+    refused: {
+      status: 503,
+      code: "tunnel_busy",
+      sealed: true,
+    },
+  })
   assert.deepEqual(reported, [])
+})
+
+test("forward answers 502 naming an unsealed refusal, and the sender stays live", async () => {
+  const backend: Backend = {
+    status: 204,
+    outer: 429,
+  }
+  const { h } = await sender(backend)
+  const res = await forward(new Request("https://worker.test/"), h)
+  assert.equal(res.status, 502)
+  assert.deepEqual(await res.json(), {
+    error: "tunnel_failed",
+    refused: {
+      status: 429,
+      sealed: false,
+    },
+  })
+  assert.equal(h.ended, undefined)
+  backend.outer = undefined
+  assert.equal((await forward(new Request("https://worker.test/"), h)).status, 204)
 })
 
 test("forward answers 502 for a request in flight when the record expires, and 503 after", async () => {

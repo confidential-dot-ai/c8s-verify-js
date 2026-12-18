@@ -73,20 +73,27 @@ router digests the handshake verified, and an expiry.
 | Binding | Kind | Value |
 |---|---|---|
 | `KEYS` | KV namespace | where the refresher stores the key record (key `c8s:key`) |
-| `UPSTREAM_BASE_URL` | text | the cluster's public URL, e.g. `https://api.example.com` |
+| `UPSTREAM_BASE_URL` | text | the cluster's public URL, e.g. `https://api.example.com`; its front door must serve a certificate of a public CA (`acme`), since Workers `fetch()` answers 526 for one the Trust Authority issues (`ta`) |
 | `MAX_UPLOAD_BYTES` | text, optional | the largest request body the Worker seals; default 1 MiB, at most 7.75 MiB |
 
 Plus `compatibility_flags = ["enable_request_signal"]`, so a client that
 disconnects aborts its sealed request; `tunnel.config.ts` sets it.
 
 Each request costs one X-Wing encapsulation: 4 to 7 ms of Worker CPU in
-local workerd runs, close to the Free plan's 10 ms limit. Plan on
-**Workers Paid**.
+local workerd runs, close to the Free plan's 10 ms limit. Unsealing the
+response adds to it: a live run of a session Worker, which unseals the same
+frames, used about 25 ms for a streamed chat completion of 150 events. Plan
+on **Workers Paid**.
 
 The Worker reads the record, opens it with `openSender`, and streams the
 decrypted response back. Every request names the record's digests. The
 Worker holds no secret beyond each request's own, which it drops once the
 request ends.
+
+The Worker passes the client's headers on, except `Host` and those about the
+client's address: `Forwarded`, `X-Forwarded-*`, `X-Real-IP`,
+`True-Client-IP`, `CDN-Loop` and Cloudflare's `CF-*` (`CF-Connecting-IP`,
+`CF-IPCountry`, ...).
 
 ### How the refresher keeps the record
 
@@ -135,9 +142,23 @@ failure inside the tunnel, including a status or header the Workers runtime
 cannot send, returns `502 {"error":"tunnel_failed"}`. A 502 does not say
 whether the router ran the request: it covers a sealed `tunnel_busy`
 refusal, the 401 that ends the sender, and failures after the request was
-sent. Retry a 502 only when the request may run twice.
+sent. Retry a 502 only when the request may run twice. When the router
+refused the request, the 502 names the refusal, such as
+`{"error":"tunnel_failed","refused":{"status":429,"sealed":false}}` for a
+rate limit: back off. `sealed: false` means the refusal is not
+authenticated: anything on the path to the router could have sent it.
 
 ### Limits
+
+- **Where the handshake runs.** The handshake runs in Node. The Worker uses
+  only the sender entry point, which needs nothing but `fetch`, WebCrypto and
+  streams. `connect()` also runs in a Worker, with the WASM verifier loaded
+  as in `worker.ts`: a Cron Trigger can call `refresh()` with the Worker's KV
+  binding instead. A handshake uses about 0.3 s of CPU.
+- **Rate limits.** The router limits requests per client address and answers
+  those past the limit with an unsealed 429, which the Worker returns as 502
+  with `refused.status` 429. Cloudflare sends the Worker's requests from
+  several addresses.
 
 - **KV integrity.** KV holds no secret, but the Worker trusts whoever writes
   `c8s:key`: a party that can write it can substitute its own key, then read
@@ -160,6 +181,11 @@ sent. Retry a 502 only when the request may run twice.
   refresher and the cron give up after 15 seconds.
 - **Digest changes.** Requests refused under a new digest fail with 503 until
   the refresher stores it: about one refresh interval plus KV propagation.
+- **KV propagation.** A Worker may read a KV value up to 60 seconds old. With
+  a refresher run each minute, expect one to two minutes of 503s after a
+  digest change or a router restart, and up to 60 seconds of `record_missing`
+  after the first refresh. Each isolate that still holds an ended sender
+  answers one 502 before it answers `sender_ended`.
 - **Upgrade order.** Upgrade the router first: a router without router keys
   leaves `router_key` out of the bundle, and the refresher's `connect` fails
   with `key_binding`. Then deploy the Worker, then the refresher.
@@ -198,14 +224,14 @@ Without npm, import `./vendor/attestation_wasm_bg.wasm` and
 | Binding | Kind | Value |
 |---|---|---|
 | `VERDICTS` | KV namespace | where the cron stores the verdict (key `c8s:verdict`) |
-| `UPSTREAM_BASE_URL` | text | the cluster's public URL, e.g. `https://api.example.com` |
+| `UPSTREAM_BASE_URL` | text | the cluster's public URL, e.g. `https://api.example.com`; its front door must serve a certificate of a public CA (`acme`), since Workers `fetch()` answers 526 for one the Trust Authority issues (`ta`) |
 | `VERDICT_TTL_SECONDS` | text, optional | how old a verdict may be before requests are refused; default `300` |
 | `FMSPC` | text, optional | the cluster's Intel TDX FMSPC; default `70a06d070000`, the platform of `api.confidential.ai` |
 | `PCK_CA` | text, optional | `platform` or `processor`, the CA of the hosts' PCK certificates; default `platform` |
 
 Plus a Cron Trigger `* * * * *`,
 `compatibility_flags = ["nodejs_compat", "enable_request_signal"]`,
-and a **Workers Paid** plan: one `attestLB()` run uses about 1-2 s of CPU,
+and a **Workers Paid** plan: one `attestLB()` run uses about 0.2 s of CPU,
 above the Free plan's 10 ms.
 
 `cloudflare.config.ts` has all of this for `cf`. With Wrangler, the same in

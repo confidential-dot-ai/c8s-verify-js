@@ -16,7 +16,7 @@ import { C8sVerifyError } from "../src/errors.js"
 import { verifyTdxEvidence } from "../src/index.js"
 import { base64UrlToBytes, bytesToHex, utf8ToBytes } from "../src/base64.js"
 import { extendRegister, MAX_MEASURED_POLICIES } from "../src/rtmr3.js"
-import type { Evidence, TdxEvidence } from "../src/hcl.js"
+import type { Evidence, TdxEvidence } from "../src/evidence-types.js"
 import { OCT_2026, pinClock, tdxCollateral, wasmVerify as wasmVerifyWith } from "./collateral.js"
 
 pinClock(OCT_2026)
@@ -24,7 +24,7 @@ const TDX_COLLATERAL = tdxCollateral("00a06d080000")
 
 /** verifyEvidence with the fixture's recorded Intel collateral on TDX. */
 function verifyEvidence(evidence: Evidence, opts: VerifyEvidenceOptions) {
-  const tdx = ["tdx", "az-tdx"].includes(opts.platform ?? "snp")
+  const tdx = opts.platform === "tdx"
   return verifyEvidenceAnyTime(
     evidence,
     tdx
@@ -74,7 +74,7 @@ async function tlsCertAnchor(): Promise<Uint8Array> {
   return new Uint8Array(h.digest())
 }
 
-// --- The WASM verifier on bare TDX: direct DCAP verification, no vTPM ---
+// --- The WASM verifier on bare TDX: direct DCAP verification ---
 //
 // It verifies the TD quote's ECDSA signature, the DCAP chain to the pinned
 // Intel SGX Root CA and Intel's collateral, rejects debug TDs, replays the CC
@@ -246,12 +246,10 @@ test('verifyEvidence platform:"tdx" denies a wrong RTMR[3] even when MRTD matche
 
 // The register is TDX-only, so a pin combined with an SNP platform must be
 // refused up front rather than silently dropped — a pin that looks configured
-// and enforces nothing is worse than no pin. "TDX" is the family, though, not
-// the bare-metal tag: az-tdx carries the same registers and accepts the pin
-// (see az-tdx.test.ts), which is why only the SNP tags appear here.
+// and enforces nothing is worse than no pin.
 test("verifyEvidence refuses an RTMR[3] pin on a non-TDX platform", async () => {
   const { evidence } = await tdxBundle()
-  for (const platform of ["snp", "az-snp"]) {
+  for (const platform of ["snp"]) {
     await assert.rejects(
       verifyEvidence(evidence, {
         platform,
@@ -527,11 +525,10 @@ test("enforceTdxImagePins fails closed on absent or malformed register claims", 
 
 // Mirror of the expectedRtmr3 platform rule: the registers exist only on TDX
 // (SNP's launch measurement already covers the full image by design), so a
-// tuple combined with an SNP platform is a policy error, never ignored — and,
-// equally, never refused on az-tdx, which has the registers.
+// tuple combined with an SNP platform is a policy error, never ignored.
 test("verifyEvidence refuses an image tuple on a non-TDX platform", async () => {
   const { evidence } = await tdxBundle()
-  for (const platform of ["snp", "az-snp"]) {
+  for (const platform of ["snp"]) {
     await assert.rejects(
       verifyEvidence(evidence, {
         platform,

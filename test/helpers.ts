@@ -16,7 +16,7 @@ import {
 import { DEMO_ROUTE_DIGEST } from "../demo/config.js"
 import type { AttestationBundle, Verifiers } from "../src/verify.js"
 import { collateralNeeded, verifyEnvelope } from "../src/wasm-loader.js"
-import type { Evidence } from "../src/hcl.js"
+import type { Evidence } from "../src/evidence-types.js"
 import { decodePEM } from "../src/pem.js"
 import { mintIdentityProof, mintLBIdentityProof } from "./mint-identity.js"
 

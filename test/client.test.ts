@@ -167,6 +167,25 @@ test("requires an anchor: neither meshCaPem nor allowlist is refused", () => {
   )
 })
 
+test("a meshCaPem that is empty or not a string is refused, even beside an allowlist", () => {
+  for (const meshCaPem of ["", "  \n", new Uint8Array(1)]) {
+    assert.throws(
+      () =>
+        new C8sClient({
+          baseUrl: "http://lb.test",
+          measurements: ["m"],
+          meshCaPem: meshCaPem as string,
+          allowlist: "{}",
+          fetch: captureFetch([]),
+        }),
+      (e: unknown) =>
+        e instanceof C8sVerifyError &&
+        e.code === "invalid_request" &&
+        e.message.includes("meshCaPem"),
+    )
+  }
+})
+
 test("an empty allowlist is no anchor", () => {
   for (const allowlist of ["", new Uint8Array(0)]) {
     assert.throws(

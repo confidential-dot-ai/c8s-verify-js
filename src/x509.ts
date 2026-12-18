@@ -17,7 +17,19 @@ const OID = {
   ECDSA_SHA384: "1.2.840.10045.4.3.3",
   BASIC_CONSTRAINTS: "2.5.29.19",
   KEY_USAGE: "2.5.29.15",
+  SUBJECT_ALT_NAME: "2.5.29.17",
 } as const
+
+/**
+ * The critical extensions a chain may carry (RFC 5280 6.1.4 refuses any
+ * other). Go marks subjectAltName critical when the subject is empty, as on
+ * the mesh leaf; identity rests on the certificate hash, never on its names.
+ */
+const HANDLED_CRITICAL: ReadonlySet<string> = new Set([
+  OID.BASIC_CONSTRAINTS,
+  OID.KEY_USAGE,
+  OID.SUBJECT_ALT_NAME,
+])
 
 /**
  * keyCertSign is KeyUsage bit 5, i.e. the sixth-most-significant bit of the
@@ -77,6 +89,8 @@ export interface Certificate {
    * hashing would compute a different value for the same certificate.
    */
   extensions: Map<string, Uint8Array>
+  /** OIDs of the extensions marked critical. */
+  critical: ReadonlySet<string>
 }
 
 export interface ChainResult {
@@ -150,7 +164,11 @@ export function parseCertificate(der: Uint8Array, maxBytes = MAX_CERTIFICATE_BYT
     throw new C8sVerifyError("invalid_cert", "malformed tbsCertificate")
   }
 
-  const [notBeforeNode, notAfterNode] = readChildren(der, validity)
+  const times = validity.tag === TAG.SEQUENCE ? readChildren(der, validity) : []
+  if (times.length !== 2) {
+    throw new C8sVerifyError("invalid_cert", "certificate validity is not two times")
+  }
+  const [notBeforeNode, notAfterNode] = times
   const notBefore = decodeTime(notBeforeNode)
   const notAfter = decodeTime(notAfterNode)
 
@@ -172,9 +190,11 @@ export function parseCertificate(der: Uint8Array, maxBytes = MAX_CERTIFICATE_BYT
   }
   const signatureDER = sigValue.content.subarray(1)
 
+  const critical = new Set<string>()
   return {
     der,
-    extensions: parseExtensions(der, tbsChildren.slice(i)),
+    extensions: parseExtensions(der, tbsChildren.slice(i), critical),
+    critical,
     tbs: tbs.bytes,
     serialHex: bytesToHex(serial.content),
     notBefore,
@@ -214,7 +234,11 @@ export function parseCertificate(der: Uint8Array, maxBytes = MAX_CERTIFICATE_BYT
  *     validating the shape accepted {OID, OCTET STRING, NULL, OCTET STRING}
  *     and picked the decoy — an arity the Go parser rejects outright.
  */
-function parseExtensions(der: Uint8Array, trailing: DERNode[]): Map<string, Uint8Array> {
+function parseExtensions(
+  der: Uint8Array,
+  trailing: DERNode[],
+  critical: Set<string>,
+): Map<string, Uint8Array> {
   const out = new Map<string, Uint8Array>()
   const blocks = trailing.filter((n) => n.tag === 0xa3)
   if (blocks.length > 1) {
@@ -267,6 +291,9 @@ function parseExtensions(der: Uint8Array, trailing: DERNode[]): Map<string, Uint
       )
     }
     out.set(oid, valueNode.content)
+    if (parts.length === 3 && parts[1].content.some((b) => b !== 0)) {
+      critical.add(oid)
+    }
   }
   return out
 }
@@ -388,7 +415,8 @@ export function assertsCA(cert: Certificate): boolean {
       return false
     }
     const [ca] = readChildren(value, seq)
-    return ca?.tag === TAG.BOOLEAN && ca.content.length === 1 && ca.content[0] !== 0x00
+    // DER spells TRUE as 0xFF only.
+    return ca?.tag === TAG.BOOLEAN && ca.content.length === 1 && ca.content[0] === 0xff
   } catch {
     return false
   }
@@ -459,6 +487,19 @@ export async function verifySignedBy(
           notAfter: c.notAfter.toISOString(),
         },
       })
+    }
+  }
+
+  for (const [label, c] of [
+    ["leaf", child],
+    ["CA", issuer],
+  ] as const) {
+    const unknown = [...c.critical].find((oid) => !HANDLED_CRITICAL.has(oid))
+    if (unknown !== undefined) {
+      throw new C8sVerifyError(
+        "cert_chain",
+        `${label} certificate carries critical extension ${unknown}, which this verifier does not process`,
+      )
     }
   }
 

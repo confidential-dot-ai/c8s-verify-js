@@ -18,7 +18,6 @@ import {
   requireVerified,
   validateCollateralPolicy,
   validatePins,
-  validatePlatform,
   validateRouteDigests,
   verifiersOf,
   verifyAttestationWith,
@@ -50,6 +49,7 @@ import type { RtmrPins } from "./pins.js"
 import type { BindingPin, Rtmr3Binding } from "./binding.js"
 import { validateCollateral, type TdxCollateral } from "./collateral.js"
 import { validateTdxTcbPolicy, type TdxTcbStatus } from "./tdx-tcb.js"
+import { validatePlatform } from "./platforms.js"
 import {
   parseImages,
   publishedPolicy,
@@ -82,13 +82,8 @@ export {
 } from "./verify.js"
 export {
   verifySnpEvidence,
-  verifyAzureSnpEvidence,
   verifyTdxEvidence,
-  verifyAzureTdxEvidence,
-  type AzureSnpEvidence,
-  type AzureTdxEvidence,
   type VerifySnpEvidenceOptions,
-  type VerifyAzureSnpEvidenceOptions,
   type VerifyTdxEvidenceOptions,
 } from "./evidence.js"
 export type {
@@ -141,7 +136,7 @@ export type { PublishedRoutes, RouteFloor } from "./routes.js"
 export { decodePEM, decodeOnePEM, encodePEM } from "./pem.js"
 export { generateNonce } from "./nonce.js"
 export { initVerifier, collateralNeeded, evaluateEnvelope, verifyEnvelope } from "./wasm-loader.js"
-export type { Evidence, SnpEvidence, AzSnpEvidence, AzTdxEvidence, TdxEvidence } from "./hcl.js"
+export type { Evidence, SnpEvidence, TdxEvidence } from "./evidence-types.js"
 export type { PreparedRequest, RequestInit, TunnelResponse } from "./tunnel.js"
 export type { Expect } from "./envelope.js"
 export type { SharedSession } from "./holder.js"
@@ -473,6 +468,10 @@ export class C8sClient {
     // refusing an anchorless client here means the misconfiguration surfaces
     // at construction, not at the first connection.
     const hasPem = typeof opts.meshCaPem === "string" && opts.meshCaPem.trim() !== ""
+    // Dropping it would silently turn the client deployment-class.
+    if (opts.meshCaPem !== undefined && !hasPem) {
+      fail("invalid_request", "meshCaPem is set but empty or not a string")
+    }
     const hasAllowlist = opts.allowlist !== undefined && opts.allowlist.length > 0
     if (!hasPem && !hasAllowlist && this.taImages === undefined) {
       throw new C8sVerifyError(

@@ -41,7 +41,7 @@ Pinning `meshCaPem` + `allowlist` (and on TDX, RTMR[3]) is strictly stronger tha
 
 ### Platform, image, and register pins
 
-Supported `platform` tags: `"snp"` (default for `createPinnedClient`), `"az-snp"`, `"tdx"`, `"az-tdx"`.
+Supported `platform` tags: `"snp"` (default for `createPinnedClient`) and `"tdx"`.
 
 | Option | `c8s verify` flag | Platforms | Checks and constraints |
 |---|---|---|---|
@@ -53,7 +53,7 @@ Supported `platform` tags: `"snp"` (default for `createPinnedClient`), `"az-snp"
 | `rtmrs: { 1, 2, 3 }` | `--rtmr` | TDX | Manual register pins: `1`/`2` exclude `tdxImage`; `3` requires `tdxImage` (`1`/`2` do not stand in for `tdxImage`). |
 | `rtmr3Binding` | — | TDX | Pins RTMR[3] as `attestation-go/runtimemeasure` binds it: `{ anchor \| anchorDigest }` (launch file bytes or SHA-384 hex) plus `extends` or guest `journal` (prefix match; exposed as `rtmr3Extends`; mismatch throws `rtmr3_denied`). Requires `tdxImage`; excludes other RTMR[3] pins. |
 | `hostDataBinding` | — | `"snp"` only | Pins bare SEV-SNP `HOSTDATA` to SHA-256 of a launch file (`anchor` or `anchorDigest`). Mismatch throws `init_data_denied`; excludes `initDataHash`. |
-| `initDataHash` | `--init-data` | All | Expected SHA-256 hex of init-data (`HOST_DATA`, `MRCONFIGID`, or vTPM `PCR[8]`). |
+| `initDataHash` | `--init-data` | All | Expected SHA-256 hex of init-data (`HOST_DATA` or `MRCONFIGID`). |
 | `sandboxId` | `--sandbox-id` | All | Expected pod sandbox ID on the mesh leaf. Requires `meshCaPem`. |
 
 Offline helpers matching `runtimemeasure`: `parseJournal`, `rtmr3Expected`, `hostData`, `launchFileDigest`, `canonicalDigest`.
@@ -64,7 +64,7 @@ WASM does no network I/O and vendor endpoints omit CORS headers, so fetch collat
 
 - **`snpCrl`** (SEV-SNP VCEK): DER CRL from `https://kdsintf.amd.com/vcek/v1/<product>/crl`.
 - **`snpVlekCrl`** (SEV-SNP VLEK): DER CRL from `https://kdsintf.amd.com/vlek/v1/<product>/crl` (VCEK CRL never answers for VLEK).
-- **`tdxCollateral`** (`tdx`, `az-tdx`): Intel PCS v4 object `{ tcbInfo, tcbInfoIssuerChain, qeIdentity, qeIdentityIssuerChain, pckCrl, pckCrlIssuerChain, rootCaCrl }` (bodies verbatim as string/`Uint8Array`, issuer chain headers URL-decoded to PEM).
+- **`tdxCollateral`** (`tdx`): Intel PCS v4 object `{ tcbInfo, tcbInfoIssuerChain, qeIdentity, qeIdentityIssuerChain, pckCrl, pckCrlIssuerChain, rootCaCrl }` (bodies verbatim as string/`Uint8Array`, issuer chain headers URL-decoded to PEM).
 
 Revoked endorsement certs, collateral past `nextUpdate` (**0-day grace**, stricter than `attestation-rs`'s 7-day grace), or collateral below the verifier's version floor fail with `collateral_denied`. Non-vendor collateral fails with `verification_failed`. Collateral and vendor certs are always judged at the current clock (`at` applies only to the mesh certificate chain).
 

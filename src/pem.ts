@@ -4,7 +4,8 @@ import { base64ToBytes, bytesToBase64 } from "./base64.js"
 import { C8sVerifyError } from "./errors.js"
 
 /**
- * Decode all PEM blocks of the given label from a string.
+ * Decode all PEM blocks of the given label from a string. A block body that
+ * is not base64 fails `invalid_cert`.
  * @returns DER bodies, in order
  */
 export function decodePEM(pem: string, label = "CERTIFICATE"): Uint8Array[] {
@@ -25,7 +26,13 @@ export function decodePEM(pem: string, label = "CERTIFICATE"): Uint8Array[] {
     if (stop < 0) {
       return out
     }
-    out.push(base64ToBytes(pem.slice(body, stop)))
+    try {
+      out.push(base64ToBytes(pem.slice(body, stop)))
+    } catch (e) {
+      throw new C8sVerifyError("invalid_cert", `PEM ${label} block is not base64`, {
+        cause: e,
+      })
+    }
     from = stop + end.length
   }
 }
