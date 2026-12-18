@@ -107,10 +107,19 @@ export interface KeyRecord {
   xwingEk: string
   /** Route digests the verifier verified, lowercase hex; every request names them all. */
   routeDigests: string[]
-  /** Router digests the verifier verified, lowercase hex, `""` for an unstamped leaf. */
+  /** Router digests the verifier verified, lowercase hex (64 hex chars, or `""` for an unstamped leaf when opted in). */
   routerDigests: string[]
   /** Whole Unix seconds from which senders refuse the record. */
   expiresAt: number
+}
+
+/** Options for {@link parseKeyRecord}. */
+export interface ParseKeyRecordOptions {
+  /**
+   * Accept `""` in `routerDigests`, which names an unstamped router leaf.
+   * Default false: unstamped leaves are refused unless explicitly opted in.
+   */
+  allowUnstampedRouter?: boolean
 }
 
 /** A parsed key record. */
@@ -125,7 +134,10 @@ export interface ParsedKeyRecord {
 const RECORD_FIELDS = ["version", "keyId", "xwingEk", "routeDigests", "routerDigests", "expiresAt"]
 
 /** Validate a key record: its fields and no other, each of its type and length. */
-export function parseKeyRecord(record: unknown): ParsedKeyRecord {
+export function parseKeyRecord(
+  record: unknown,
+  options: ParseKeyRecordOptions = {},
+): ParsedKeyRecord {
   if (record === null || typeof record !== "object" || Array.isArray(record)) {
     fail("invalid_request", "a key record must be an object")
   }
@@ -150,18 +162,29 @@ export function parseKeyRecord(record: unknown): ParsedKeyRecord {
   if (typeof r.expiresAt !== "number" || !Number.isSafeInteger(r.expiresAt) || r.expiresAt < 0) {
     fail("invalid_request", "key record expiresAt must be whole Unix seconds")
   }
+  const allowUnstamped = options?.allowUnstampedRouter === true
   return {
     keyId: strictBase64Url(r.keyId, KEY_ID_BYTES, "keyId"),
     xwingEk: strictBase64Url(r.xwingEk, KEY_EK_BYTES, "xwingEk"),
     routeDigests: digests(r.routeDigests, "routeDigests", (n) => n === ROUTE_DIGEST_BYTES),
-    // An allowlist digest, or the empty digest of an unstamped leaf.
-    routerDigests: digests(r.routerDigests, "routerDigests", (n) => n === 0 || n === 32),
+    // An allowlist digest, or the empty digest of an unstamped leaf when opted in.
+    routerDigests: digests(
+      r.routerDigests,
+      "routerDigests",
+      allowUnstamped ? (n) => n === 0 || n === 32 : (n) => n === 32,
+      !allowUnstamped,
+    ),
     expiresAt: r.expiresAt,
   }
 }
 
 /** A list of 1 to 8 distinct lowercase hex digests whose byte lengths `size` accepts. */
-function digests(value: unknown, field: string, size: (n: number) => boolean): Uint8Array[] {
+function digests(
+  value: unknown,
+  field: string,
+  size: (n: number) => boolean,
+  refuseEmpty = false,
+): Uint8Array[] {
   if (!Array.isArray(value) || value.length < 1 || value.length > MAX_DIGESTS) {
     fail("invalid_request", `key record ${field} must list 1 to ${MAX_DIGESTS} digests`)
   }
@@ -169,6 +192,12 @@ function digests(value: unknown, field: string, size: (n: number) => boolean): U
     fail("invalid_request", `key record ${field} lists a digest twice`)
   }
   return value.map((hex: unknown, i) => {
+    if (refuseEmpty && hex === "") {
+      fail(
+        "invalid_request",
+        `key record ${field}[${i}] is empty (unstamped router leaf): pass { allowUnstampedRouter: true } to accept one`,
+      )
+    }
     if (typeof hex !== "string" || !/^(?:[0-9a-f]{2})*$/.test(hex) || !size(hex.length / 2)) {
       fail("invalid_request", `key record ${field}[${i}] is not a digest in lowercase hex`)
     }

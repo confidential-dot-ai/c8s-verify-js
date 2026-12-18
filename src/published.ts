@@ -116,6 +116,86 @@ export interface State {
   secrets: Set<string>
 }
 
+/**
+ * A verified Trust Authority chain checkpoint: the cluster's genesis entry
+ * hash, and the sequence number and entry hash of the newest chain head the
+ * client accepted. Passing it as `chainFloor` refuses any chain whose genesis
+ * differs, whose head is older than `seq`, or whose entry at `seq` diverges
+ * from `hash`.
+ */
+export interface ChainFloor {
+  /** SHA-256 hex (64 lowercase hex) of the chain's genesis entry (seq 0). */
+  genesis: string
+  /** Sequence number of the verified checkpoint entry (>= 0). */
+  seq: number
+  /** SHA-256 hex (64 lowercase hex) of the entry at `seq`. */
+  hash: string
+}
+
+const CHAIN_HASH_HEX = /^[0-9a-f]{64}$/
+const MALFORMED_CHAIN_FLOOR =
+  "chainFloor must be { genesis: 64 lowercase hex, seq: integer from 0 to 2^53-1, hash: 64 lowercase hex }"
+
+/** Read the caller's chain floor option once; a getter that throws makes it malformed. */
+export function readChainFloor(opts: { chainFloor?: ChainFloor }): ChainFloor | undefined {
+  try {
+    return opts.chainFloor
+  } catch (cause) {
+    fail("invalid_request", MALFORMED_CHAIN_FLOOR, { cause })
+  }
+}
+
+/** Validate a caller-supplied chain floor and return a defensive copy. */
+export function parseChainFloor(floor: ChainFloor | undefined): ChainFloor | undefined {
+  if (floor === undefined) {
+    return undefined
+  }
+  if (typeof floor !== "object" || floor === null || Array.isArray(floor)) {
+    fail("invalid_request", MALFORMED_CHAIN_FLOOR)
+  }
+  let genesis: unknown
+  let seq: unknown
+  let hashValue: unknown
+  try {
+    genesis = floor.genesis
+    seq = floor.seq
+    hashValue = floor.hash
+  } catch (cause) {
+    fail("invalid_request", MALFORMED_CHAIN_FLOOR, { cause })
+  }
+  if (
+    typeof genesis !== "string" ||
+    !CHAIN_HASH_HEX.test(genesis) ||
+    typeof seq !== "number" ||
+    !Number.isSafeInteger(seq) ||
+    seq < 0 ||
+    typeof hashValue !== "string" ||
+    !CHAIN_HASH_HEX.test(hashValue) ||
+    (seq === 0 && hashValue !== genesis)
+  ) {
+    fail("invalid_request", MALFORMED_CHAIN_FLOOR)
+  }
+  return {
+    genesis,
+    seq,
+    hash: hashValue,
+  }
+}
+
+/** Refuse a chain whose genesis differs, whose head is behind `floor`, or whose history diverges at `floor.seq`. */
+function checkChainFloor(state: State, floor: ChainFloor): void {
+  if (state.hashes[0] !== floor.genesis) {
+    denied(
+      `the published chain genesis ${state.hashes[0]} does not match the chain floor genesis ${floor.genesis}`,
+    )
+  }
+  if (state.seq < floor.seq || state.hashes[floor.seq] !== floor.hash) {
+    denied(
+      `the published chain head ${state.seq} does not reach the chain floor ${floor.seq} (${floor.hash})`,
+    )
+  }
+}
+
 /** The pins of the router check, derived from what the router publishes. */
 export interface PublishedPolicy {
   meshCaPem: string
@@ -125,6 +205,8 @@ export interface PublishedPolicy {
   pinPolicies: string[]
   routeDigests: string[]
   allowlist: Uint8Array
+  /** The verified chain head, to persist as `chainFloor` across restarts. */
+  chainHead: ChainFloor
 }
 
 const BINDINGS = ["approver_key", "launch_file", "launch_file_digest", "launch_file_field"]
@@ -719,11 +801,15 @@ async function refresh(
   kept: PublishedCache,
   now: () => Date,
   renew: boolean,
+  floor?: ChainFloor,
 ): Promise<{ chain: Chain; ca: Uint8Array; committed: boolean }> {
   const start = { ...kept }
   // A kept chain keeps its genesis, so only a new one needs the keys.
   const trusted = start.chain === undefined ? await parseKeys(operatorKeys, "operatorKeys") : []
   const chain = await readChain(f, url, trusted, start.chain)
+  if (floor !== undefined) {
+    checkChainFloor(chain.state, floor)
+  }
   // Evidence age is judged on the clock read after the fetch it follows, as
   // checkEvidence judges it, so a slow answer cannot stretch it.
   let evidence = start.evidence
@@ -773,7 +859,9 @@ export async function publishedPolicy(
   collateral: CollateralPolicy = {},
   kept: PublishedCache = {},
   now: Date | (() => Date) = () => new Date(),
+  chainFloor?: ChainFloor,
 ): Promise<PublishedPolicy> {
+  const floor = parseChainFloor(chainFloor)
   const clock = typeof now === "function" ? now : () => now
   // Each answer is one the cache committed: a check that another committed
   // ahead of extends what that one kept, so it never answers from a head
@@ -791,6 +879,7 @@ export async function publishedPolicy(
       kept,
       clock,
       renew,
+      floor,
     )
     renew = false
   } while (!checked.committed)
@@ -823,5 +912,10 @@ export async function publishedPolicy(
     routeDigests: [bytesToHex(sha256(state.manifest))],
     // The allowlist the cluster serves now: the newest policy entry's, or the seed.
     allowlist: state.policy ?? seed,
+    chainHead: {
+      genesis: state.hashes[0],
+      seq: state.seq,
+      hash: state.hashes[state.seq],
+    },
   }
 }
