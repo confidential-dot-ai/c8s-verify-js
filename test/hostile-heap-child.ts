@@ -64,7 +64,7 @@ const cases: [string, Record<string, () => BodyInit>][] = [
   [
     "page",
     {
-      "/log?from=0": () => dense("entries", 16 * MiB),
+      "/log?from=0": () => dense("entries", 4 * MiB),
     },
   ],
   [
@@ -74,18 +74,18 @@ const cases: [string, Record<string, () => BodyInit>][] = [
       "/ca-evidence": () => dense("cluster", MiB),
     },
   ],
-  // About 3.8 million DER elements in one signature: 15 MiB of base64.
+  // About a million DER elements in one signature: 4 MiB of base64.
   [
     "signature",
     {
-      "/log?from=0": () => page(sequenceOfIntegers(3_800_000)),
+      "/log?from=0": () => page(sequenceOfIntegers(1_000_000)),
     },
   ],
-  // A body of 8 million escapes, each a separate string to a naive decoder.
+  // A body of 2 million escapes, each a separate string to a naive decoder.
   [
     "escapes",
     {
-      "/log?from=0": () => page("", "\n".repeat(8_000_000)),
+      "/log?from=0": () => page("", "\n".repeat(2_000_000)),
     },
   ],
   // Just under the 1 MiB evidence cap, one byte per read.

@@ -15,10 +15,12 @@ import { loadFixtures } from "./helpers.js"
 import {
   OID_15_DER,
   basicConstraintsExt,
+  extension,
   keyUsageExt,
   mintLeaf,
   mintSelfSigned,
   nameDer,
+  tlv,
 } from "./mint-cert.js"
 import { readFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
@@ -150,6 +152,87 @@ test("rejects a leaf whose issuer name is not the CA's subject name", async () =
   )
 })
 
+// An extension OID under 1.2.3 that no verifier knows, marked critical.
+const unknownCriticalExt = (): number[] =>
+  SEQ([0x06, 0x02, 0x2a, 0x03], tlv(0x01, [0xff]), OCT([0x05, 0x00]))
+
+test("rejects a chain that carries a critical extension the verifier does not process", async () => {
+  const caExts = [basicConstraintsExt(true), keyUsageExt(true)]
+  const badCa = mintSelfSigned({
+    subjectCN: "critical-ca.c8s.local",
+    extensions: [...caExts, unknownCriticalExt()],
+  })
+  const goodCa = mintSelfSigned({
+    subjectCN: "real-ca.c8s.local",
+    extensions: caExts,
+  })
+  for (const [label, ca, leafExts] of [
+    ["CA", badCa, []],
+    ["leaf", goodCa, [unknownCriticalExt()]],
+  ] as const) {
+    const { leafDer } = mintLeaf(ca.leafDer, ca.leafKeyPem, {
+      extensions: [...leafExts],
+    })
+    await assert.rejects(
+      () => verifyCertChain(leafDer, ca.leafDer),
+      (e: unknown) =>
+        e instanceof C8sVerifyError &&
+        e.code === "cert_chain" &&
+        e.message.includes("critical extension 1.2.3"),
+      label,
+    )
+  }
+})
+
+test("rejects a critical extension whose OID would wrap to subjectAltName", async () => {
+  const ca = mintSelfSigned({
+    subjectCN: "real-ca.c8s.local",
+    extensions: [basicConstraintsExt(true), keyUsageExt(true)],
+  })
+  const aliased = SEQ(
+    [0x06, 0x07, 0x55, 0x1d, 0x90, 0x80, 0x80, 0x80, 0x11],
+    tlv(0x01, [0xff]),
+    OCT([0x30, 0x00]),
+  )
+  const { leafDer } = mintLeaf(ca.leafDer, ca.leafKeyPem, {
+    extensions: [aliased],
+  })
+  await assert.rejects(
+    () => verifyCertChain(leafDer, ca.leafDer),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "cert_chain" &&
+      e.message.includes("2.5.29.4294967313"),
+  )
+})
+
+test("a non-critical unknown extension and a critical subjectAltName still verify", async () => {
+  const ca = mintSelfSigned({
+    subjectCN: "real-ca.c8s.local",
+    extensions: [basicConstraintsExt(true), keyUsageExt(true)],
+  })
+  const san = SEQ([0x06, 0x03, 0x55, 0x1d, 0x11], tlv(0x01, [0xff]), OCT(SEQ(tlv(0x82, [0x61]))))
+  const { leafDer } = mintLeaf(ca.leafDer, ca.leafKeyPem, {
+    extensions: [extension([0x06, 0x02, 0x2a, 0x03], [0x05, 0x00]), san],
+  })
+  await assert.doesNotReject(() => verifyCertChain(leafDer, ca.leafDer))
+})
+
+test("rejects a CA whose cA BOOLEAN is not DER TRUE", async () => {
+  const ca = mintSelfSigned({
+    subjectCN: "lax-ca.c8s.local",
+    extensions: [
+      SEQ([0x06, 0x03, 0x55, 0x1d, 0x13], tlv(0x01, [0xff]), OCT(SEQ(tlv(0x01, [0x01])))),
+      keyUsageExt(true),
+    ],
+  })
+  const { leafDer } = mintLeaf(ca.leafDer, ca.leafKeyPem)
+  await assert.rejects(
+    () => verifyCertChain(leafDer, ca.leafDer),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "cert_chain",
+  )
+})
+
 test("a leaf minted by a well-formed CA still verifies", async () => {
   const ca = mintSelfSigned({
     subjectCN: "real-ca.c8s.local",
@@ -261,6 +344,17 @@ function synthCert(...trailing: number[][]): Uint8Array {
 }
 
 const extBlock = (...exts: number[][]): number[] => T(0xa3, SEQ(...exts))
+
+test("rejects a validity that does not hold exactly two times", () => {
+  const spki = SEQ(SEQ(T(0x06, [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01])), T(0x03, [0x00, 0x04]))
+  for (const validity of [SEQ(UTC("260101000000Z")), SEQ(), OCT([0x00])]) {
+    const tbs = SEQ(T(0xa0, INT(2)), INT(1), SEQ(), SEQ(), validity, SEQ(), spki)
+    assert.throws(
+      () => parseCertificate(new Uint8Array(SEQ(tbs, SEQ(), T(0x03, [0x00, 0x30, 0x00])))),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_cert",
+    )
+  }
+})
 
 test("the shipped matched-workload OID is what the DER encoding decodes to", () => {
   const cert = parseCertificate(synthCert(extBlock(SEQ(OID_MW_DER, OCT([0xcc])))))
