@@ -152,10 +152,10 @@ digest refusal. The router refuses any value other than `true` or `false`
 (`connect({ followDigests: true })`).
 
 `router_key: true` asks for the replica's router key (see
-[Router key](#router-key)); the handshake is otherwise unchanged and still
-admits a session. The router refuses any value other than `true` or `false`
-(`400 invalid_request`); the client sends the member only as `true`
-(`connect({ routerKey: true })`).
+[Router key](#router-key)). The transcript then also commits the key; the
+handshake is otherwise unchanged and still admits a session. The router
+refuses any value other than `true` or `false` (`400 invalid_request`); the
+client sends the member only as `true` (`connect({ routerKey: true })`).
 
 The endpoint takes no other field or parameter — there is **no version, suite,
 or binding negotiation and no fallback**: a `GET` (the pre-client-first shape),
@@ -203,6 +203,10 @@ a `C8sVerifyError` whose code is `identity_binding` and whose message is
 The tunnel record layer v2 that `session.fetch()` speaks first ships in C8s
 v0.141.0. Earlier routers attest, but answer every tunnel request with HTTP 400:
 `channel_error` with `details.sealed` false.
+
+A handshake that asks for the router key needs a router that commits the key
+in the transcript ([Router key](#router-key)); against an earlier router it
+fails, as does an earlier client against a router that commits it.
 
 The [historical test captures](test/fixtures/c8s-verify-v1/) use the older
 `c8s-verify/v1` envelope. Tests read them as recorded hardware evidence.
@@ -334,10 +338,18 @@ transcript = LP("c8s-verify/v1")
           || LP(session_id(16))
           || LP(nonce(32))
           || LP(route_digest(32))
+          [ || LP("c8s/router-key-commit/v1")      only when the request
+            || LP(key_id(16))                       has "router_key": true
+            || LP(router_xwing_ek(1216)) ]
 
 transcript_hash = SHA-384(transcript)
 report_data      = transcript_hash, then zero-padded from 48 to 64 bytes
 ```
+
+`key_id` and `router_xwing_ek` are the bundle's `router_key` members. A
+request without `router_key` gets the nine-field transcript, byte for byte.
+Every use of `transcript_hash` below (report data, identity proof, session
+secrets, router key statement) takes the same value.
 
 The transcript commits **both key-exchange messages**: tampering with either
 the client's encapsulation key or the server's ciphertext anywhere on the path
@@ -955,7 +967,13 @@ replica's memory and lasts until the replica restarts; nothing else replaces
 it.
 
 **Verifying the key.** A client asks with `"router_key": true` and the bundle
-carries `router_key`. The key statement is
+carries `router_key`. The client reads the member once, checks its sizes, and
+appends its key ID and encapsulation key to the transcript (see
+[Report-data and mesh-identity binding](#report-data-and-mesh-identity-binding)),
+so the hardware report data commits the key. A key other than the one the
+router committed fails with `report_data_mismatch`, and the client refuses the
+key when report data was not matched (`requireFreshness: false`). The key
+statement is
 
 ```
 SHA-384( LP("c8s/router-key/v1") || LP(key_id) || LP(xwing_ek) || LP(transcript_hash) )
@@ -963,14 +981,22 @@ SHA-384( LP("c8s/router-key/v1") || LP(key_id) || LP(xwing_ek) || LP(transcript_
 
 where `LP(x)` is `be32(len(x)) || x` and `transcript_hash` is the handshake's
 48-byte transcript hash. After every check of the bundle passes, the client
-checks the member's sizes, recomputes the statement from the transcript it
-verified, and verifies `proof` (ECDSA over SHA-384, DER as in
-`identity_proof`) with the mesh leaf it verified `identity_proof` with. Any
-failure is `key_binding`. A client uses `router_key` only when it asked for
+recomputes the statement from the transcript it verified, and verifies `proof`
+(ECDSA over SHA-384, DER as in `identity_proof`) with the mesh leaf it verified
+`identity_proof` with. A missing or malformed member, or a proof that does not
+verify, is `key_binding`. A client uses `router_key` only when it asked for
 one, and ignores one it did not ask for.
 
+This is a wire change: a client and a router disagree on the transcript when
+only one of them commits the key, so a handshake that asks for the router key
+fails between versions on either side. Handshakes without `router_key` are
+unaffected.
+
 **Key record.** The client publishes what it verified as this JSON object
-(`Session.keyRecord()` writes it, `openSender` reads it):
+(`Session.keyRecord()` writes it, `openSender` reads it). `keyRecord()`
+requires the handshake to have pinned `workloadName`, so the record names the
+router workload's key; `{ allowUnpinnedWorkload: true }` publishes the key of
+whichever mesh member answered.
 
 ```json
 { "version": 1, "keyId": "<b64url, 16 bytes>", "xwingEk": "<b64url, 1216 bytes>",
