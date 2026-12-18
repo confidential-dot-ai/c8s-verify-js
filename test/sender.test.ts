@@ -858,8 +858,10 @@ test("a sender fails closed on a clock that is not a finite number", async () =>
     now: NOW,
   }
   const s = sender(r, clock)
+  const prepared = await s.prepare("/")
   clock.now = NaN
   await assert.rejects(s.fetch("/"), denied("clock"))
+  await assert.rejects(prepared.send(), denied("clock"))
   assert.equal(r.bodies.length, 0)
 })
 

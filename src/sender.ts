@@ -245,13 +245,7 @@ export class Sender {
         "a sender names the digests of its key record: open a record that holds the digest",
       )
     }
-    if (!Number.isFinite(this.now())) {
-      fail("key_record_denied", "the clock is not a finite number of seconds", {
-        details: {
-          reason: "clock",
-        },
-      })
-    }
+    this.checkClock()
     if (this.recordKey !== undefined) {
       this.signatureChecked ??= verifyRecordSignature(this.record, this.recordKey)
       await this.signatureChecked
@@ -263,6 +257,7 @@ export class Sender {
       requestId: id,
       timestamp: prepared.timestamp,
       send: async (options) => {
+        this.checkClock()
         this.dropStale()
         const slot = this.slots.get(id)
         if ((slot === undefined || slot.done) && this.tunnel.ended === undefined) {
@@ -290,6 +285,17 @@ export class Sender {
           }
         }
       },
+    }
+  }
+
+  /** Fail closed on a clock no expiry or replay window can be judged by. */
+  private checkClock(): void {
+    if (!Number.isFinite(this.now())) {
+      fail("key_record_denied", "the clock is not a finite number of seconds", {
+        details: {
+          reason: "clock",
+        },
+      })
     }
   }
 
