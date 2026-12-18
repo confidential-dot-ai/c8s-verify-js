@@ -32,6 +32,10 @@
       "types": "./dist/holder.d.ts",
       "default": "./dist/holder.js"
     },
+    "./sender": {
+      "types": "./dist/sender.d.ts",
+      "default": "./dist/sender.js"
+    },
     "./wasm": "./dist/wasm/attestation_wasm_bg.wasm",
     "./wasm/attestation_wasm_bg.wasm": "./dist/wasm/attestation_wasm_bg.wasm",
     "./package.json": "./package.json"

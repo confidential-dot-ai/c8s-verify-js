@@ -528,14 +528,28 @@ export interface PreparedRequest {
   send(options?: { signal?: AbortSignal }): Promise<TunnelResponse>
 }
 
+/** A sealed request body and the request secret its response opens under. */
+export interface SealedRequest {
+  body: Uint8Array
+  /** The request secret; throws once the caller may no longer send the request. */
+  secret: () => CryptoKey
+}
+
 export interface TunnelOptions {
   /** Base URL without a trailing slash. */
   baseUrl: string
   prefix: string
   fetch: typeof fetch
+  /** The session ID, or a router key's ID. */
   sessionId: Uint8Array
-  /** The request secret, as {@link importRequestSecret} returns it. */
-  requestSecret: CryptoKey
+  /** The request secret, as {@link importRequestSecret} returns it; or `seal`. */
+  requestSecret?: CryptoKey
+  /** Seal each request under a secret of its own, in place of `requestSecret`. */
+  seal?: (plaintext: Uint8Array, requestId: Uint8Array, timestamp: bigint) => Promise<SealedRequest>
+  /** Bytes `seal` puts before the session layout of a request body. */
+  sealedPrefixBytes?: number
+  /** The `redirect` mode of every tunnel POST; default the runtime's. */
+  redirect?: RequestRedirect
   /** Unix seconds from which the session is erased. */
   expiresAt: number
   /**
@@ -569,6 +583,9 @@ export class Tunnel {
   private readonly now: () => number
   private readonly admit?: (host: string, path: string) => void
   private readonly onEnd?: () => void
+  private readonly seal?: TunnelOptions["seal"]
+  private readonly sealedPrefixBytes: number
+  private readonly redirect?: RequestRedirect
   private secret?: CryptoKey
   private endedBy?: string
   private _expect?: Expect
@@ -587,7 +604,13 @@ export class Tunnel {
     this.url = `${o.baseUrl}${o.prefix}/tunnel`
     this.host = originHost(o.baseUrl)
     this._fetch = o.fetch
+    if ((o.requestSecret === undefined) === (o.seal === undefined)) {
+      fail("channel_error", "a tunnel takes a request secret or a sealer")
+    }
     this.secret = o.requestSecret
+    this.seal = o.seal
+    this.sealedPrefixBytes = o.sealedPrefixBytes ?? 0
+    this.redirect = o.redirect
     this.expiresAt = o.expiresAt
     this.followDigests = o.followDigests === true
     this.now = o.now ?? (() => Date.now() / 1000)
@@ -642,22 +665,34 @@ export class Tunnel {
     }
   }
 
-  private live(): CryptoKey {
+  private live(): void {
     const ended = this.ended
-    if (ended !== undefined || this.secret === undefined) {
+    if (ended !== undefined) {
       fail("channel_error", `the session ended (${ended}): connect again`, {
         details: {
           ended,
         },
       })
     }
-    return this.secret
+  }
+
+  /** Seal under the session's request secret; the caller checked that the session is live. */
+  private async sealWithSecret(
+    plaintext: Uint8Array,
+    requestId: Uint8Array,
+    timestamp: bigint,
+  ): Promise<SealedRequest> {
+    const secret = this.secret!
+    return {
+      body: await sealRequest(secret, this.sessionIdBytes, plaintext, requestId, timestamp),
+      secret: () => secret,
+    }
   }
 
   /** The request secret, for the response to a request the router may have run. */
-  private liveAfterSend(): CryptoKey {
+  private liveAfterSend(secret: () => CryptoKey): CryptoKey {
     const ended = this.ended
-    if (ended !== undefined || this.secret === undefined) {
+    if (ended !== undefined) {
       fail(
         "channel_error",
         `the session ended (${ended}) after the request was sent: its outcome is unknown`,
@@ -669,7 +704,7 @@ export class Tunnel {
         },
       )
     }
-    return this.secret
+    return secret()
   }
 
   /** Seal and send one request; see `Session.fetch`. */
@@ -704,7 +739,8 @@ export class Tunnel {
     const host = headers.find(([name]) => name.toLowerCase() === "host")?.[1] ?? ""
     this.admit?.(host, path)
     const plaintext = encodeRequest({ method, path, headers, body, expect })
-    const size = REQUEST_ID_BYTES + TIMESTAMP_BYTES + plaintext.length + TAG_BYTES
+    const size =
+      this.sealedPrefixBytes + REQUEST_ID_BYTES + TIMESTAMP_BYTES + plaintext.length + TAG_BYTES
     if (size > MAX_REQUEST_BYTES) {
       fail(
         "invalid_request",
@@ -715,9 +751,8 @@ export class Tunnel {
     const requestId = randomBytes(REQUEST_ID_BYTES)
     const offset = this.clockOffset
     const timestamp = Math.max(0, Math.floor(this.now()) + offset)
-    const sealed = await sealRequest(
-      this.live(),
-      this.sessionIdBytes,
+    this.live()
+    const sealed = await (this.seal ?? this.sealWithSecret.bind(this))(
       plaintext,
       requestId,
       BigInt(timestamp),
@@ -731,7 +766,7 @@ export class Tunnel {
   }
 
   private async send(
-    sealed: Uint8Array,
+    sealed: SealedRequest,
     requestId: Uint8Array,
     timestamp: bigint,
     offset: number,
@@ -744,8 +779,11 @@ export class Tunnel {
         "content-type": "application/octet-stream",
         "x-c8s-session": this.sessionId,
       },
-      body: sealed,
+      body: sealed.body,
       signal,
+      ...(this.redirect !== undefined && {
+        redirect: this.redirect,
+      }),
     })
     if (res.status !== 200) {
       const err = await this.outerError(res)
@@ -757,7 +795,7 @@ export class Tunnel {
       sessionId: this.sessionIdBytes,
       requestId,
       responseKey: (responseId) =>
-        deriveResponseKey(this.liveAfterSend(), requestId, timestamp, responseId),
+        deriveResponseKey(this.liveAfterSend(sealed.secret), requestId, timestamp, responseId),
       signal,
     })
     let head: ReturnType<typeof decodeResponseHead>
