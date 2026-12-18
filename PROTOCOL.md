@@ -975,7 +975,7 @@ one, and ignores one it did not ask for.
 ```json
 { "version": 1, "keyId": "<b64url, 16 bytes>", "xwingEk": "<b64url, 1216 bytes>",
   "routeDigests": ["<64 hex>"], "routerDigests": ["<64 hex, or empty>"],
-  "expiresAt": 1800003600 }
+  "expiresAt": 1800003600, "signature": "<b64url, 64 bytes, optional>" }
 ```
 
 Both strings are unpadded canonical base64url. `routeDigests` holds 1 to 8
@@ -983,9 +983,27 @@ distinct 32-byte digests, and `routerDigests` 1 to 8 digests of 32 bytes or
 empty (an unstamped leaf). `expiresAt` is whole Unix seconds. A reader refuses
 any other field, length or version. The bundle's lifetimes bind nothing here
 and the router enforces no lifetime on its key, so the client sets the expiry,
-one hour after the handshake by default. The record holds no secret, but its
-store needs integrity: a party that can change a record can put its own key in
-it, then read and answer the senders' requests.
+one hour after the handshake by default and at most. A reader refuses a record
+that expires more than one hour plus 120 seconds after its clock, or whose
+clock is not a finite number (`key_record_denied`).
+
+The record holds no secret, but its store needs integrity: a party that can
+change a record can put its own key in it, then read and answer the senders'
+requests. Without a record key, every writer of the store is trusted. With
+one, the verifier signs the record with Ed25519 and a sender configured with
+the public key refuses a record that is unsigned or whose signature does not
+verify, before sealing any request (`key_record_denied`). The signature covers
+
+```
+LP("c8s/key-record/v1") || LP(be32(version)) || LP(key_id) || LP(xwing_ek)
+  || LP(be32(n) || LP(route_digest_1) || ... || LP(route_digest_n))
+  || LP(be32(m) || LP(router_digest_1) || ... || LP(router_digest_m))
+  || LP(be64(expires_at))
+```
+
+over the decoded bytes, digests in record order, so every field is under the
+signature. A reader that does not require a signature ignores one; a reader
+that predates the field refuses a signed record as having an unknown field.
 
 **Key requests.** A sender seals each request to the key with a fresh X-Wing
 encapsulation:
