@@ -1095,10 +1095,9 @@ test(
     const newerHead = kept.evidence?.head
     assert.equal(newerHead?.seq, 3)
     unblock()
-    const [delayed] = await Promise.allSettled([slow])
+    const delayed = await slow
     assert.deepEqual(kept.evidence?.head, newerHead)
-    assert.equal(delayed.status, "fulfilled")
-    assert.deepEqual(delayed.value.routeDigests, fast.routeDigests)
+    assert.deepEqual(delayed.routeDigests, fast.routeDigests)
   },
 )
 
