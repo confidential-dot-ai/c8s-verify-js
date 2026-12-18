@@ -114,8 +114,10 @@ are this client's. A JSON value budget counts every value in the document.
 | Route publication body | 4 MiB (F2) | c8s verify | `route_manifest_invalid` |
 | Route envelope | 16 JSON values | client | `route_manifest_invalid` |
 | Route write token | 16 KiB | client | `route_manifest_denied` |
-| `log` page | 16 MiB, 1024 JSON values | c8s verify, client | `published_denied` |
-| `ca-evidence` | 1 MiB, 256 JSON values | c8s verify, client | `published_denied` |
+| `log` page | 16 MiB | c8s verify | `published_denied` |
+| `log` page | 1024 JSON values | client | `published_denied` |
+| `ca-evidence` | 1 MiB | c8s verify | `published_denied` |
+| `ca-evidence` | 256 JSON values | client | `published_denied` |
 | Chain entry signature | 256 base64 characters; longer does not verify | client | `published_denied` |
 | Certificate from unauthenticated bytes | 64 KiB | client | `invalid_cert` or `published_denied` |
 
