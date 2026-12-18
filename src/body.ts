@@ -3,7 +3,8 @@
 /**
  * Read a response body, or undefined once it exceeds max bytes. A streamed
  * body is cancelled at the cap, before the rest is held in memory; a runtime
- * that gives no stream buffers the body first.
+ * that gives no stream buffers the body first. The cancel is not awaited: a
+ * stream that never settles it, or rejects it, still yields undefined.
  */
 export async function readCapped(res: Response, max: number): Promise<Uint8Array | undefined> {
   if (res.body == null) {
@@ -21,7 +22,7 @@ export async function readCapped(res: Response, max: number): Promise<Uint8Array
       break
     }
     if (value.length > max - length) {
-      await reader.cancel()
+      void reader.cancel().catch(() => undefined)
       return undefined
     }
     if (length + value.length > buf.length) {
@@ -32,5 +33,7 @@ export async function readCapped(res: Response, max: number): Promise<Uint8Array
     buf.set(value, length)
     length += value.length
   }
-  return length === buf.length ? buf : buf.slice(0, length)
+  // A view, not a copy: the buffer is at most twice the body, and a copy
+  // would hold both.
+  return buf.subarray(0, length)
 }

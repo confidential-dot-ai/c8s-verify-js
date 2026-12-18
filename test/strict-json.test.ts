@@ -60,6 +60,37 @@ test("readCapped assembles small chunks and stops at the cap", async () => {
   assert.equal(await readCapped(chunks(200_001), 200_000), undefined)
 })
 
+test("readCapped refuses an oversized body whatever its cancel does", async () => {
+  const over = (cancel: () => Promise<void>) =>
+    new Response(
+      new ReadableStream<Uint8Array>({
+        pull(c) {
+          c.enqueue(new Uint8Array(1024))
+        },
+        cancel,
+      }),
+    )
+  // Never settles, and rejects.
+  assert.equal(
+    await readCapped(
+      over(() => new Promise(() => undefined)),
+      4096,
+    ),
+    undefined,
+  )
+  assert.equal(
+    await readCapped(
+      over(() => Promise.reject(new Error("refused"))),
+      4096,
+    ),
+    undefined,
+  )
+  // A clone's cancel settles only once the other branch is cancelled too.
+  const res = over(() => Promise.resolve())
+  res.clone()
+  assert.equal(await readCapped(res, 4096), undefined)
+})
+
 test("an ECDSA signature longer than two integers is refused before it is parsed", () => {
   const der = new Uint8Array(6 + 3 * 1000)
   der.set([0x30, 0x84, 0, 0, 0x0b, 0xb8])

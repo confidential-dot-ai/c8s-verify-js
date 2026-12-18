@@ -14,25 +14,52 @@ export type JsonValue =
 // before 64, so the lower bound changes no verdict and keeps recursion shallow.
 const MAX_DEPTH = 64
 
-const ESCAPES: Record<string, string> = {
-  '"': '"',
-  "\\": "\\",
-  "/": "/",
-  b: "\b",
-  f: "\f",
-  n: "\n",
-  r: "\r",
-  t: "\t",
+/** An object, whose source text is decoded from the document when read. */
+class ObjectValue {
+  readonly kind = "object"
+  constructor(
+    readonly members: Map<string, JsonValue>,
+    private readonly source: Uint8Array,
+    private readonly start: number,
+    private readonly stop: number,
+  ) {}
+
+  get text(): string {
+    return utf8(this.source.subarray(this.start, this.stop))
+  }
 }
 
-/** The string of UTF-16 code units, built a few thousand at a time. */
-function fromUnits(units: Uint16Array): string {
-  const parts: string[] = []
-  for (let k = 0; k < units.length; k += 4096) {
-    parts.push(String.fromCharCode(...units.subarray(k, k + 4096)))
-  }
-  return parts.join("")
+// The byte each two-character escape stands for, by the byte after the
+// backslash; 0 for none.
+const ESCAPES = new Uint8Array(128)
+for (const [e, b] of [
+  ['"', 0x22],
+  ["\\", 0x5c],
+  ["/", 0x2f],
+  ["b", 0x08],
+  ["f", 0x0c],
+  ["n", 0x0a],
+  ["r", 0x0d],
+  ["t", 0x09],
+] as const) {
+  ESCAPES[e.charCodeAt(0)] = b
 }
+
+// ignoreBOM keeps a string's leading U+FEFF.
+const UTF8 = new TextDecoder("utf-8", {
+  fatal: true,
+  ignoreBOM: true,
+})
+
+function utf8(bytes: Uint8Array): string {
+  try {
+    return UTF8.decode(bytes)
+  } catch {
+    throw new Error("JSON must be UTF-8")
+  }
+}
+
+const isDigit = (b: number | undefined) => b !== undefined && b >= 0x30 && b <= 0x39
 
 /**
  * JSON.parse after a linear scan refuses nesting past MAX_DEPTH. Node 26
@@ -63,57 +90,57 @@ export function parseShallowJson(
   return JSON.parse(text, reviver) as unknown
 }
 
-const NUMBER = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y
-
 /**
  * Parse `bytes` strictly. Throws an Error that never quotes document content.
  *
- * A parsed value costs tens to hundreds of bytes, so a dense document costs
+ * The bytes are parsed as they are: only strings and the source text of
+ * objects are decoded, each from its own bytes, so a document costs its
+ * values and never a second copy of itself. An object's text is decoded from
+ * `bytes` when read, so leave them unchanged while the value is in use. A
+ * parsed value costs tens to hundreds of bytes, so a dense document costs
  * many times its size: pass `maxValues` for one read before any signature
  * over it is checked.
  */
 export function parseStrictJson(bytes: Uint8Array, maxValues = Infinity): JsonValue {
-  let text: string
-  try {
-    // ignoreBOM keeps a leading BOM in the text, where it is a syntax error.
-    text = new TextDecoder("utf-8", {
-      fatal: true,
-      ignoreBOM: true,
-    }).decode(bytes)
-  } catch {
-    throw new Error("JSON must be UTF-8")
-  }
+  const end = bytes.length
   let i = 0
   let values = 0
 
   const syntax = (): never => {
     throw new Error(
-      i >= text.length ? "JSON document is empty or truncated" : `invalid JSON at offset ${i}`,
+      i >= end ? "JSON document is empty or truncated" : `invalid JSON at offset ${i}`,
     )
   }
   const skipSpace = () => {
-    while (i < text.length && " \t\n\r".includes(text[i])) {
+    while (
+      i < end &&
+      (bytes[i] === 0x20 || bytes[i] === 0x09 || bytes[i] === 0x0a || bytes[i] === 0x0d)
+    ) {
       i++
     }
   }
   const hex4 = (): number => {
-    const h = text.slice(i, i + 4)
-    if (!/^[0-9a-fA-F]{4}$/.test(h)) {
-      syntax()
+    let unit = 0
+    for (const stop = i + 4; i < stop; i++) {
+      const b = bytes[i]
+      const lower = b | 0x20
+      const d = isDigit(b) ? b - 0x30 : lower >= 0x61 && lower <= 0x66 ? lower - 0x57 : -1
+      if (d < 0) {
+        syntax()
+      }
+      unit = unit * 16 + d
     }
-    i += 4
-    return parseInt(h, 16)
+    return unit
   }
 
   const string = (): string => {
     const begin = ++i // past the opening quote
-    // Find the closing quote first. A string without escapes is one slice;
-    // one with escapes decodes into a buffer no longer than its source, so
-    // nothing is kept per character or per escape.
+    // Find the closing quote first: a quote or backslash byte is never part
+    // of a multibyte UTF-8 character.
     let close = begin
     let escapes = false
-    while (close < text.length && text.charCodeAt(close) !== 0x22) {
-      if (text.charCodeAt(close) === 0x5c) {
+    while (close < end && bytes[close] !== 0x22) {
+      if (bytes[close] === 0x5c) {
         escapes = true
         close++
       }
@@ -121,50 +148,54 @@ export function parseStrictJson(bytes: Uint8Array, maxValues = Infinity): JsonVa
     }
     if (!escapes) {
       for (; i < close; i++) {
-        if (text.charCodeAt(i) < 0x20) {
+        if (bytes[i] < 0x20) {
           syntax()
         }
       }
-      if (i >= text.length) {
+      if (i >= end) {
         syntax()
       }
       i++
-      return text.slice(begin, close)
+      return utf8(bytes.subarray(begin, close))
     }
-    const units = new Uint16Array(close - begin)
+    // An escape's UTF-8 is never longer than the escape, so the string's
+    // UTF-8 fits in its source's length. It is decoded once, at the end: an
+    // escape yields whole characters, so bytes that are not UTF-8 stay so.
+    const out = new Uint8Array(close - begin)
     let n = 0
     for (;;) {
-      if (i >= text.length) {
+      if (i >= end) {
         syntax()
       }
-      const c = text.charCodeAt(i)
+      const c = bytes[i]
       if (c === 0x22) {
         i++
-        return fromUnits(units.subarray(0, n))
+        return utf8(out.subarray(0, n))
       }
       if (c < 0x20) {
         syntax()
       }
       if (c !== 0x5c) {
-        units[n++] = c
+        out[n++] = c
         i++
         continue
       }
-      const e = text[i + 1]
-      i += 2
-      if (e !== undefined && e in ESCAPES) {
-        units[n++] = ESCAPES[e].charCodeAt(0)
+      const e = bytes[++i]
+      if (e !== undefined && e < 0x80 && ESCAPES[e] !== 0) {
+        out[n++] = ESCAPES[e]
+        i++
         continue
       }
-      if (e !== "u") {
+      if (e !== 0x75) {
         syntax()
       }
-      const unit = hex4()
-      if (unit >= 0xdc00 && unit <= 0xdfff) {
+      i++
+      let cp = hex4()
+      if (cp >= 0xdc00 && cp <= 0xdfff) {
         throw new Error("unpaired Unicode surrogate")
       }
-      if (unit >= 0xd800 && unit <= 0xdbff) {
-        if (text[i] !== "\\" || text[i + 1] !== "u") {
+      if (cp >= 0xd800 && cp <= 0xdbff) {
+        if (bytes[i] !== 0x5c || bytes[i + 1] !== 0x75) {
           throw new Error("unpaired Unicode surrogate")
         }
         i += 2
@@ -172,12 +203,66 @@ export function parseStrictJson(bytes: Uint8Array, maxValues = Infinity): JsonVa
         if (low < 0xdc00 || low > 0xdfff) {
           throw new Error("unpaired Unicode surrogate")
         }
-        units[n++] = unit
-        units[n++] = low
-        continue
+        cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00)
       }
-      units[n++] = unit
+      if (cp < 0x80) {
+        out[n++] = cp
+      } else if (cp < 0x800) {
+        out[n++] = 0xc0 | (cp >> 6)
+        out[n++] = 0x80 | (cp & 0x3f)
+      } else if (cp < 0x10000) {
+        out[n++] = 0xe0 | (cp >> 12)
+        out[n++] = 0x80 | ((cp >> 6) & 0x3f)
+        out[n++] = 0x80 | (cp & 0x3f)
+      } else {
+        out[n++] = 0xf0 | (cp >> 18)
+        out[n++] = 0x80 | ((cp >> 12) & 0x3f)
+        out[n++] = 0x80 | ((cp >> 6) & 0x3f)
+        out[n++] = 0x80 | (cp & 0x3f)
+      }
     }
+  }
+
+  const literal = (word: string): boolean => {
+    for (let k = 0; k < word.length; k++) {
+      if (bytes[i + k] !== word.charCodeAt(k)) {
+        return false
+      }
+    }
+    i += word.length
+    return true
+  }
+
+  const digits = () => {
+    if (!isDigit(bytes[i])) {
+      syntax()
+    }
+    while (isDigit(bytes[i])) {
+      i++
+    }
+  }
+  const number = (): string => {
+    const start = i
+    if (bytes[i] === 0x2d) {
+      i++
+    }
+    if (bytes[i] === 0x30) {
+      i++
+    } else {
+      digits()
+    }
+    if (bytes[i] === 0x2e) {
+      i++
+      digits()
+    }
+    if (bytes[i] === 0x65 || bytes[i] === 0x45) {
+      i++
+      if (bytes[i] === 0x2b || bytes[i] === 0x2d) {
+        i++
+      }
+      digits()
+    }
+    return utf8(bytes.subarray(start, i))
   }
 
   const value = (depth: number): JsonValue => {
@@ -185,24 +270,24 @@ export function parseStrictJson(bytes: Uint8Array, maxValues = Infinity): JsonVa
       throw new Error(`JSON holds more than ${maxValues} values`)
     }
     skipSpace()
-    const c = text[i]
-    if (c === "{" || c === "[") {
+    const c = bytes[i]
+    if (c === 0x7b || c === 0x5b) {
       const start = i
       if (depth >= MAX_DEPTH) {
         throw new Error(`JSON exceeds nesting depth ${MAX_DEPTH}`)
       }
       i++
       skipSpace()
-      const close = c === "{" ? "}" : "]"
+      const close = c + 2 // } or ]
       const members = new Map<string, JsonValue>()
       const items: JsonValue[] = []
-      if (text[i] === close) {
+      if (bytes[i] === close) {
         i++
       } else {
         for (;;) {
-          if (c === "{") {
+          if (c === 0x7b) {
             skipSpace()
-            if (text[i] !== '"') {
+            if (bytes[i] !== 0x22) {
               syntax()
             }
             const key = string()
@@ -210,35 +295,35 @@ export function parseStrictJson(bytes: Uint8Array, maxValues = Infinity): JsonVa
               throw new Error("duplicate JSON object key")
             }
             skipSpace()
-            if (text[i++] !== ":") {
+            if (bytes[i] !== 0x3a) {
               syntax()
             }
+            i++
             members.set(key, value(depth + 1))
           } else {
             items.push(value(depth + 1))
           }
           skipSpace()
-          const sep = text[i++]
+          const sep = bytes[i]
+          if (sep !== close && sep !== 0x2c) {
+            syntax()
+          }
+          i++
           if (sep === close) {
             break
           }
-          if (sep !== ",") {
-            syntax()
-          }
         }
       }
-      return c === "{"
-        ? {
-            kind: "object",
-            members,
-            text: text.slice(start, i),
-          }
-        : {
-            kind: "array",
-            items,
-          }
+      if (c === 0x5b) {
+        return {
+          kind: "array",
+          items,
+        }
+      }
+      // Decoded on use: a nested object's text is part of its parent's.
+      return new ObjectValue(members, bytes, start, i)
     }
-    if (c === '"') {
+    if (c === 0x22) {
       return {
         kind: "string",
         value: string(),
@@ -249,29 +334,22 @@ export function parseStrictJson(bytes: Uint8Array, maxValues = Infinity): JsonVa
       ["false", false],
       ["null", null],
     ] as const) {
-      if (text.startsWith(word, i)) {
-        i += word.length
+      if (literal(word)) {
         return {
           kind: "literal",
           value: v,
         }
       }
     }
-    NUMBER.lastIndex = i
-    const m = NUMBER.exec(text)
-    if (m === null) {
-      return syntax()
-    }
-    i += m[0].length
     return {
       kind: "number",
-      text: m[0],
+      text: number(),
     }
   }
 
   const doc = value(0)
   skipSpace()
-  if (i !== text.length) {
+  if (i !== end) {
     throw new Error("expected exactly one JSON document")
   }
   return doc

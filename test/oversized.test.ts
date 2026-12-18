@@ -152,6 +152,40 @@ test("hostile router answers within their caps stay inside a 128 MB heap", () =>
   ])
 })
 
+test(
+  "a hostile log page costs a few times its size in heap and buffers together",
+  {
+    skip: process.platform !== "linux" && "measures resident memory through /proc",
+  },
+  () => {
+    // A 16 MiB page held 150 to 190 MiB here when every escaped string was
+    // decoded through a buffer of its source's length and the page through a
+    // second copy of itself. The heap limit above counts no buffers; this
+    // counts everything the process holds, as a Worker's 128 MB limit does.
+    for (const [name, want] of [
+      ["multilingual", "published_denied a log page: body: must be standard base64"],
+      [
+        "escapes",
+        "published_denied the chain's genesis is signed by none of the operator keys you trust",
+      ],
+    ]) {
+      const child = spawnSync(
+        process.execPath,
+        ["--expose-gc", "--import", "tsx", join(HERE, "peak-memory-child.ts"), name],
+        {
+          encoding: "utf8",
+          timeout: 120_000,
+        },
+      )
+      assert.equal(child.status, 0, child.stderr)
+      const [outcome, peak] = child.stdout.trim().split("\n")
+      assert.match(outcome, new RegExp(`^${name} \\([0-9.]+ MiB\\): ${want}$`))
+      const mib = Number(/^peak (-?\d+) MiB$/.exec(peak)?.[1])
+      assert.ok(mib <= 96, `${name}: peak ${mib} MiB`)
+    }
+  },
+)
+
 test("a log page past 16 MiB is refused without reading the rest", async () => {
   const pulled = {
     bytes: 0,

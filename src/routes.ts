@@ -177,14 +177,27 @@ export async function verifyPublishedRoutes(
   operatorKeysPem: string,
 ): Promise<PublishedRoutes> {
   const keys = await importRouteOperatorKeys(parseRouteOperatorKeys(operatorKeysPem))
+  // A string holds at least as many UTF-8 bytes as characters.
+  if (typeof body === "string" && body.length > MAX_ROUTE_PUBLICATION_BYTES) {
+    throw tooLarge()
+  }
   return verifySignedRoutes(typeof body === "string" ? utf8ToBytes(body) : body, keys)
 }
+
+const tooLarge = () =>
+  new C8sVerifyError(
+    "route_manifest_invalid",
+    `invalid route publication: more than ${MAX_ROUTE_PUBLICATION_BYTES} bytes`,
+  )
 
 /** {@link verifyPublishedRoutes} with imported keys. */
 export async function verifySignedRoutes(
   body: Uint8Array,
   keys: CryptoKey[],
 ): Promise<PublishedRoutes> {
+  if (body.length > MAX_ROUTE_PUBLICATION_BYTES) {
+    throw tooLarge()
+  }
   let envelope: { manifest: Uint8Array; token: string }
   try {
     envelope = parseEnvelope(body)

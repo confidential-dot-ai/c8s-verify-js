@@ -206,6 +206,20 @@ test("a write token past 16 KiB is refused before its segments are decoded", asy
   )
 })
 
+test("a publication past 4 MiB is refused before it is parsed, as a string or as bytes", async () => {
+  const { operator_public_key_pem: p256 } = await shared()
+  // Not even JSON: a parse would fail on it first.
+  const over = "[".repeat((4 << 20) + 1)
+  for (const body of [over, new TextEncoder().encode(over)]) {
+    await assert.rejects(
+      () => verifyPublishedRoutes(body, p256),
+      (e: unknown) =>
+        hasCode("route_manifest_invalid")(e) &&
+        (e as Error).message.includes("more than 4194304 bytes"),
+    )
+  }
+})
+
 test("edge vectors: manifests get the c8s verdict", async () => {
   const v = await edge()
   const key = await operator()
