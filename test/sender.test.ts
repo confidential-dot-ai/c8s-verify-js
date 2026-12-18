@@ -183,7 +183,7 @@ test("a sender seals each request to the key anew and names every digest of its 
   const [a, b] = r.bodies.map((body) => bytesToHex(body.subarray(0, KEY_CT_BYTES)))
   assert.notEqual(a, b, "each request encapsulates anew")
   for (const init of r.inits) {
-    assert.equal(init.redirect, "error")
+    assert.equal(init.redirect, "manual")
   }
   assert.equal(s.ended, undefined)
 })
@@ -207,6 +207,17 @@ test("a sender passes the request's signal to fetch", async () => {
   const signal = new AbortController().signal
   await sender(r).fetch("/", { signal })
   assert.equal(r.inits[0].signal, signal)
+})
+
+test("a sender follows no redirect: a 3xx fails unsealed", async () => {
+  const r = await router()
+  r.next = new Response(null, { status: 307, headers: { location: "https://elsewhere.test/" } })
+  await assert.rejects(
+    sender(r).fetch("/"),
+    (e: unknown) =>
+      e instanceof C8sVerifyError && e.details.sealed === false && e.details.status === 307,
+  )
+  assert.equal(r.bodies.length, 1)
 })
 
 test("a sender never names a digest its record does not hold", async () => {

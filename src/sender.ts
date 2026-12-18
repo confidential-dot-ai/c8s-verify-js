@@ -126,7 +126,9 @@ export class Sender {
       // A digest refusal ends nothing: there is no session.
       followDigests: true,
       now,
-      redirect: "error",
+      // Not "error": Workers refuse it without a compatibility flag. A 3xx is
+      // an outer error like any answer but 200.
+      redirect: "manual",
       sealedPrefixBytes: KEY_CT_BYTES,
       seal: async (plaintext, requestId, timestamp) => {
         const { ct, sharedSecret } = await xwingEncapsulate(xwingEk)
