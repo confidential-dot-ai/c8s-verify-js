@@ -32,6 +32,11 @@ async function open(raw: string, baseUrl: string, recordKey: string): Promise<Se
   }
 }
 
+/** Whether `s` is the canonical unpadded base64url of 32 bytes: the last of 43 characters leaves 2 bits, which must be zero. */
+function isRecordKey(s: string): boolean {
+  return /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(s);
+}
+
 /** The sender of the record in KV and that record, or the 503 to answer while there is none. */
 async function sender(
   env: Env,
@@ -85,7 +90,7 @@ export default {
     const base = parseHttpsBaseUrl(env.UPSTREAM_BASE_URL);
     // Without the record key, whoever can write KV would pick the key requests are sealed to.
     const recordKey = env.RECORD_PUBLIC_KEY?.trim();
-    if (base === undefined || recordKey === undefined || !/^[A-Za-z0-9_-]{43}$/.test(recordKey)) {
+    if (base === undefined || recordKey === undefined || !isRecordKey(recordKey)) {
       return Response.json({ error: "config_invalid" }, { status: 500 });
     }
     const maxUpload = env.MAX_UPLOAD_BYTES === undefined ? undefined : Number(env.MAX_UPLOAD_BYTES);

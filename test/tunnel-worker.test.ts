@@ -599,6 +599,7 @@ test("tunnel-worker fails closed without a well-formed RECORD_PUBLIC_KEY, before
     "  ",
     "not a key",
     bytesToBase64Url(new Uint8Array(31)),
+    "A".repeat(42) + "B",
   ]) {
     let reads = 0
     const env = {

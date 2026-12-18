@@ -82,7 +82,9 @@ verifies under its public half.
    `UPSTREAM_BASE_URL` (must be `https:`), `FMSPC` (12 hex characters),
    `PCK_CA` (`platform` or `processor`), `CF_ACCOUNT_ID`, `KV_NAMESPACE_ID`
    `CF_API_TOKEN` (a token allowed to read and write that namespace) and
-   `RECORD_SIGNING_KEY` (the contents of `record-signing.pem`) set.
+   `RECORD_SIGNING_KEY` (the contents of `record-signing.pem`) set. Keep
+   the PEM in the scheduler's secret store (such as a systemd credential),
+   readable only by the refresher.
    Set `ROUTER_WORKLOAD_NAME` (recommended) to pin the router's matched-workload
    name on its mesh leaf; without it, any member of the attested cluster's mesh
    passes as the router. Run one scheduler instance so overlapping runs do not
@@ -157,7 +159,7 @@ The Worker answers 503 with a JSON `error`:
 |---|---|
 | `record_unavailable` | the KV read failed |
 | `record_missing` | KV holds no record: the refresher has not stored one yet |
-| `record_invalid` | the record is not a valid, unexpired key record signed with `RECORD_PUBLIC_KEY`'s private key, or expires more than an hour (plus 120 seconds) ahead; the Worker reports it through `c8s:retired` when it names a key |
+| `record_invalid` | the record is not a valid, unexpired key record signed with `RECORD_PUBLIC_KEY`'s private key, or expires more than an hour (plus 120 seconds) ahead; the Worker reports it through `c8s:retired` when it names a key. A `RECORD_PUBLIC_KEY` that is not the public half of `RECORD_SIGNING_KEY` gives this on every request, and the refresher then runs a handshake on every run |
 | `route_digest_changed`, `router_digest_changed` | the router refused the request under a digest the record does not hold. The sender stays live: once the refresher stores a record with the new digest, the Worker sends under it |
 | `sender_ended` | the request was not sent: the router answered 401 (the key's replica restarted, or someone on the path forged the 401), or the record expired. The Worker fails closed until the refresher stores a new record |
 
