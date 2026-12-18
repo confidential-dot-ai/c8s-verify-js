@@ -682,11 +682,13 @@ function seedAllowlist(state: State): Uint8Array {
 /**
  * What a client keeps between checks: the verified chain, which it extends
  * from its head, and the verified evidence, which it uses until it is
- * REVERIFY_AGE old.
+ * REVERIFY_AGE old or the chain changes its accepted Trust Authority builds.
  */
 export interface PublishedCache {
   chain?: Chain
   evidence?: CAEvidence
+  /** The accepted builds the kept evidence was verified against. */
+  accepted?: State["accepted"]
 }
 
 /** The Trust Authority quote's collateral policy, as the router check's. */
@@ -696,7 +698,7 @@ export type CollateralPolicy = Pick<VerifyEvidenceOptions, "tdxCollateral" | "td
  * Extend the kept chain and evidence, as one snapshot, and commit both once
  * they verify unless another check committed since the snapshot was taken.
  * `renew` fetches evidence past REVERIFY_AGE. A retry passes false and reuses
- * what the winning check committed, which still has to bind and be in MAX_AGE.
+ * what the winning check committed until MAX_AGE, so each check renews once.
  */
 async function refresh(
   verifiers: Verifiers,
@@ -713,22 +715,25 @@ async function refresh(
   // A kept chain keeps its genesis, so only a new one needs the keys.
   const trusted = start.chain === undefined ? await parseKeys(operatorKeys, "operatorKeys") : []
   const chain = await readChain(f, url, trusted, start.chain)
-  // Evidence age is judged on this clock.
+  // Evidence age is judged on this clock, as checkEvidence judges it.
   let evidence = start.evidence
   if (
     evidence === undefined ||
-    (renew && now.getTime() / 1000 - evidence.issuedAt > REVERIFY_AGE)
+    start.accepted !== chain.state.accepted ||
+    Math.floor(now.getTime() / 1000) - evidence.issuedAt > (renew ? REVERIFY_AGE : MAX_AGE)
   ) {
     evidence = readEvidence(await getBytes(f, `${url}/ca-evidence`, MAX_EVIDENCE_BYTES))
     const { reportData } = checkEvidence(chain.state, evidence, now)
     await verifyTAEvidence(verifiers, chain.state, taImages, evidence, reportData, collateral)
   }
-  // Kept evidence skips the quote check, but must still bind to this chain and stay fresh.
+  // Kept evidence skips the quote check while the chain accepts the same
+  // builds, but must still bind to this chain and stay fresh.
   const { ca } = checkEvidence(chain.state, evidence, now)
   const committed = kept.chain === start.chain && kept.evidence === start.evidence
   if (committed) {
     kept.chain = chain
     kept.evidence = evidence
+    kept.accepted = chain.state.accepted
   } else if (kept.chain !== undefined) {
     // An empty retry page cannot show a fork at or before the committed head.
     // Compare the two verified histories while we still have both.

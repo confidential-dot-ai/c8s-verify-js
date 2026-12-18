@@ -1,4 +1,4 @@
-import { test } from "node:test"
+import { test, type TestContext } from "node:test"
 import assert from "node:assert/strict"
 import { createHash, generateKeyPairSync, sign, X509Certificate } from "node:crypto"
 import { readFile } from "node:fs/promises"
@@ -1219,4 +1219,91 @@ test("parallel checks of evidence due for renewal fetch it at most once each", a
   }
   assert.ok(renewals <= parallel, `${parallel} checks fetched evidence ${renewals} times`)
   assert.ok(reads <= 4 * parallel, `${parallel} checks made ${reads} requests`)
+})
+
+const MAX_AGE_S = 30 * 60
+
+/** A synthetic cluster with one node image and routes, and a check over it. */
+async function servedCluster(t: TestContext) {
+  pinClock(OCT_2026, t)
+  const c = await syntheticCluster()
+  c.add("nodes", {
+    nodes: c.image({
+      launch_file_digest: NODE_LAUNCH,
+    }),
+  })
+  c.routes("revision 1")
+  const kept: PublishedCache = {}
+  const derive = (f: typeof fetch, now?: Date) =>
+    publishedPolicy(
+      c.verifiers,
+      f,
+      PREFIX,
+      parseImages(c.image({}), "t"),
+      c.operatorPem,
+      SYNTHETIC,
+      kept,
+      now,
+    )
+  return { c, kept, derive }
+}
+
+/** Serve the cluster's CA evidence as issued at `issued` (seconds). */
+const issuedAt =
+  (f: typeof fetch, issued: number): typeof fetch =>
+  async (input, init) => {
+    const response = await f(input, init)
+    if (!(input as string).endsWith("/ca-evidence")) {
+      return response
+    }
+    return Response.json({
+      ...(await response.json()),
+      issued_at: issued,
+    })
+  }
+
+test("a retry renews evidence the winning check committed that is past MAX_AGE on its clock", async (t) => {
+  const { c, kept, derive } = await servedCluster(t)
+  const at = Math.floor(OCT_2026.getTime() / 1000)
+  // The early check's evidence is in MAX_AGE on its clock and past it on the late one's.
+  const early = new Date(at * 1000)
+  const late = new Date((at + 10) * 1000)
+  let unblock!: () => void
+  let signal!: () => void
+  const gate = new Promise<void>((resolve) => (unblock = resolve))
+  const ready = new Promise<void>((resolve) => (signal = resolve))
+  const fresh = issuedAt(c.fetch, at + 10)
+  const lateCheck = derive(async (input, init) => {
+    const response = await fresh(input, init)
+    if ((input as string).endsWith("/ca-evidence")) {
+      signal()
+      await gate
+    }
+    return response
+  }, late)
+  await ready
+  await derive(issuedAt(c.fetch, at - MAX_AGE_S + 5), early)
+  assert.equal(kept.evidence?.issuedAt, at - MAX_AGE_S + 5)
+  unblock()
+  await lateCheck
+  assert.equal(kept.evidence?.issuedAt, at + 10)
+})
+
+test("kept evidence is verified again once the chain stops accepting its build", async (t) => {
+  const { c, kept, derive } = await servedCluster(t)
+  await derive(c.fetch)
+  assert.ok(kept.evidence !== undefined)
+  // Young kept evidence, but the build it was verified against is no longer accepted.
+  c.add("accepted", {
+    accepted: [
+      {
+        measurements: c.image({
+          mrtd: "cd".repeat(48),
+          launch_file: "workloads: {}\n",
+        }),
+        version: "v2.0.0",
+      },
+    ],
+  })
+  await assert.rejects(derive(c.fetch), deniedWith(/no Trust Authority build the chain accepts/))
 })
