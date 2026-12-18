@@ -146,6 +146,9 @@ export type { PreparedRequest, RequestInit, TunnelResponse } from "./tunnel.js"
 export type { Expect } from "./envelope.js"
 export type { SharedSession } from "./holder.js"
 export type { KeyRecord } from "./router-key.js"
+// The sender entry point's API, for a bundle that has only this entry point.
+export { openSender, Sender } from "./sender.js"
+export type { SenderOptions, SenderRequestInit } from "./sender.js"
 export type { RouterKey } from "./router-key-proof.js"
 
 export interface C8sClientOptions {

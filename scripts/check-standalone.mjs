@@ -16,7 +16,7 @@ const foreign = specifiers.filter((s) => !s.startsWith("node:"));
 if (foreign.length > 0) throw new Error(`the bundle imports ${foreign.join(", ")}`);
 
 const lib = await import(pathToFileURL(bundle).href);
-for (const name of ["createPublishedClient", "createPinnedClient", "C8sClient", "initVerifier", "verifyAttestLB", "verifyAttestation"]) {
+for (const name of ["createPublishedClient", "createPinnedClient", "C8sClient", "initVerifier", "verifyAttestLB", "verifyAttestation", "openSender"]) {
   if (typeof lib[name] !== "function") throw new Error(`the bundle does not export ${name}`);
 }
 await lib.initVerifier(readFileSync(join(out, "attestation_wasm_bg.wasm")));
