@@ -64,8 +64,13 @@ router digests the handshake verified, and an expiry.
 2. Deploy the Worker from `tunnel.config.ts`. It loads no WASM.
 3. Next to `pins.ts`, run `refresh-key.ts` once a minute from a scheduler of
    yours (cron, a systemd timer) on Node 20.19 or later, with
-   `UPSTREAM_BASE_URL`, `FMSPC`, `PCK_CA`, `CF_ACCOUNT_ID`, `KV_NAMESPACE_ID`
+   `UPSTREAM_BASE_URL` (must be `https:`), `FMSPC` (12 hex characters),
+   `PCK_CA` (`platform` or `processor`), `CF_ACCOUNT_ID`, `KV_NAMESPACE_ID`
    and `CF_API_TOKEN` (a token allowed to read and write that namespace) set.
+   Set `ROUTER_WORKLOAD_NAME` (recommended) to pin the router's matched-workload
+   name on its mesh leaf; without it, any member of the attested cluster's mesh
+   passes as the router. Run one scheduler instance so overlapping runs do not
+   race.
 4. Check that `npx wrangler kv key get c8s:key --namespace-id <id> --remote`
    shows `{"version":1,"keyId":"...",...}`, and that requests through the
    Worker return `200` and stream.
@@ -90,38 +95,40 @@ decrypted response back. Every request names the record's digests. The
 Worker holds no secret beyond each request's own, which it drops once the
 request ends.
 
-The Worker passes the client's headers on, except `Host` and those about the
-client's address: `Forwarded`, `X-Forwarded-*`, `X-Real-IP`,
-`True-Client-IP`, `CDN-Loop` and Cloudflare's `CF-*` (`CF-Connecting-IP`,
-`CF-IPCountry`, ...).
+The Worker drops `Host`, `Cookie`, `Authorization` (by default), and headers
+about the client's address or proxies (`Forwarded`, `X-Forwarded-*`,
+`X-Real-IP`, `True-Client-IP`, `CDN-Loop` and Cloudflare's `CF-*`). To send a
+backend credential, pass `providerAuthorization` to `forward()` (or opt in to
+forwarding the caller's `Authorization` with `forwardAuthorization: true`).
+When the backend response omits `Cache-Control`, the Worker appends
+`Cache-Control: no-store`. Mount the Worker on a dedicated hostname: backend
+response headers, including `Set-Cookie` and `Location`, pass through to the
+caller.
 
 ### How the refresher keeps the record
 
 Each run of `refresh-key.ts` acts on what KV holds (the decisions are in
 `refresh.ts`, the KV layout in `key-store.ts`):
 
-- No readable record, or one within 12 minutes of its expiry (one hour after
-  its handshake): it verifies the router with
-  `createPublishedClient(...).connect({ routerKey: true })` and stores
-  `session.keyRecord()`, expiring with the record. It closes the session: it
-  sends nothing itself.
-- A route digest change the Worker reported: it verifies the new digest and
-  adds it to the record, keeping the newest 8, without a handshake. The
-  digest must be that of the manifest the router publishes at
-  `/.well-known/c8s/routes` (at most 4 MiB) under your operator's keys. A
-  digest it cannot verify triggers a handshake, which applies the full policy.
-- A router digest change the Worker reported: a handshake. The new stamp must
-  name the allowlist of the Trust Authority's chain, which your operator
-  signs (see [Published trust](../../docs/verification.md#published-trust)).
-  Only the full policy checks that.
-- A record the Worker reported as ended or unopenable: a handshake.
+- No readable record, one within 12 minutes of its expiry (one hour after
+  its handshake), a record the Worker reported as ended or unopenable, or any
+  `route_digest_changed` or `router_digest_changed` signal the Worker reported:
+  it loads the persisted Trust Authority chain checkpoint from KV
+  (`c8s:chain-floor`), verifies the router with
+  `createPublishedClient({ ..., chainFloor, workloadName }).connect({ routerKey: true })`,
+  persists the advanced `client.chainFloor` back to KV, and stores
+  `session.keyRecord()`, expiring with the record. The published record carries
+  only the single active route digest and router digest verified under the Trust
+  Authority chain's current operator keys. It closes the session: it sends
+  nothing itself.
 
-The refresher replaces a record only with one a handshake verified, and never
-deletes one. When a handshake fails, the record and the Worker's signals stay
-for the next run. The Worker reports a digest refusal through KV key
-`c8s:signal`, and an ended or unopenable record through `c8s:retired`, each
-naming the record's key ID and expiry, so a signal about an older record is
-ignored.
+The refresher replaces a record only with one a full attested handshake
+verified, re-checks KV before writing or deleting signals so an overlapping run
+does not clobber a newer record or signal, and never deletes a record. When a
+handshake fails, the record and the Worker's signals stay for the next run. The
+Worker reports a digest refusal through KV key `c8s:signal`, and an ended or
+unopenable record through `c8s:retired`, each naming the record's key ID and
+expiry, so a signal about an older record is ignored.
 
 ### Errors
 
@@ -136,8 +143,9 @@ The Worker answers 503 with a JSON `error`:
 | `sender_ended` | the request was not sent: the router answered 401 (the key's replica restarted, or someone on the path forged the 401), or the record expired. The Worker fails closed until the refresher stores a new record |
 
 An upload over the limit returns `413 {"error":"upload_too_large"}` unsent;
-the Worker refuses a declared `Content-Length` over it before reading. An
-invalid `MAX_UPLOAD_BYTES` returns `500 {"error":"config_invalid"}`. Any other
+the Worker refuses a declared `Content-Length` over it before reading. A
+non-`https:` `UPSTREAM_BASE_URL` or invalid `MAX_UPLOAD_BYTES` returns
+`500 {"error":"config_invalid"}`. Any other
 failure inside the tunnel, including a status or header the Workers runtime
 cannot send, returns `502 {"error":"tunnel_failed"}`. A 502 does not say
 whether the router ran the request: it covers a sealed `tunnel_busy`
@@ -202,12 +210,21 @@ TEE sealed, use the [Sealed Worker](#sealed-worker).
 
 It works this way:
 
-- A Cron Trigger runs `createPublishedClient(...).attestLB()` every minute
-  and, only when the cluster verifies, writes the verdict to Workers KV.
-- On each request, the Worker checks that KV holds a verified verdict younger
-  than `VERDICT_TTL_SECONDS`, and refuses with `503` otherwise.
-- Requests then go to the cluster with plain `fetch()`, following no
-  redirect. Streaming (SSE) responses pass through unchanged.
+- A Cron Trigger keeps a hoisted `createPublishedClient` per isolate, loads and
+  persists the Trust Authority chain checkpoint (`c8s:chain-floor`), runs
+  `attestLB()` every minute, writes a verdict bound to `upstream` with
+  `expirationTtl` only when the cluster verifies, and deletes `c8s:verdict` on
+  `C8sVerifyError`.
+- On each request, the Worker requires an `https:` `UPSTREAM_BASE_URL` (`500`
+  otherwise), checks that KV holds a verified verdict for that upstream within
+  `VERDICT_TTL_SECONDS` (default `300`, max `3600`, 5 s clock-skew tolerance),
+  and refuses with `503` otherwise.
+- Requests then go to the cluster with plain `fetch()`, following no redirect
+  and stripping the same privacy/credential headers as `forward.ts` (`Host`,
+  `Cookie`, `Authorization`, `Forwarded`, `X-Forwarded-*`, `X-Real-IP`,
+  `True-Client-IP`, `CDN-Loop`, `CF-*`). When the backend omits
+  `Cache-Control`, the Worker appends `Cache-Control: no-store`. Streaming
+  (SSE) responses pass through unchanged.
 
 ### Configure the gate
 
@@ -223,11 +240,12 @@ Without npm, import `./vendor/attestation_wasm_bg.wasm` and
 
 | Binding | Kind | Value |
 |---|---|---|
-| `VERDICTS` | KV namespace | where the cron stores the verdict (key `c8s:verdict`) |
-| `UPSTREAM_BASE_URL` | text | the cluster's public URL, e.g. `https://api.example.com`; its front door must serve a certificate of a public CA (`acme`), since Workers `fetch()` answers 526 for one the Trust Authority issues (`ta`) |
-| `VERDICT_TTL_SECONDS` | text, optional | how old a verdict may be before requests are refused; default `300` |
-| `FMSPC` | text, optional | the cluster's Intel TDX FMSPC; default `70a06d070000`, the platform of `api.confidential.ai` |
+| `VERDICTS` | KV namespace | where the cron stores the verdict (`c8s:verdict`) and chain floor (`c8s:chain-floor`) |
+| `UPSTREAM_BASE_URL` | text | the cluster's public `https:` URL, e.g. `https://api.example.com`; its front door must serve a certificate of a public CA (`acme`), since Workers `fetch()` answers 526 for one the Trust Authority issues (`ta`) |
+| `VERDICT_TTL_SECONDS` | text, optional | how old a verdict may be before requests are refused; default `300`, max `3600` |
+| `FMSPC` | text, optional | the cluster's Intel TDX FMSPC (12 hex characters); default `70a06d070000`, the platform of `api.confidential.ai` |
 | `PCK_CA` | text, optional | `platform` or `processor`, the CA of the hosts' PCK certificates; default `platform` |
+| `ROUTER_WORKLOAD_NAME` | text, optional | recommended: pins the router's matched-workload name on its mesh leaf |
 
 Plus a Cron Trigger `* * * * *`,
 `compatibility_flags = ["nodejs_compat", "enable_request_signal"]`,
@@ -266,12 +284,14 @@ For `api.confidential.ai`, leave `FMSPC` and `PCK_CA` unset.
    forward a request to this cluster:
 
    ```ts
-   import { validateCachedVerdict } from "./verdict";
+   import { upstreamKey, validateCachedVerdict } from "./verdict";
 
+   const base = new URL(env.UPSTREAM_BASE_URL);
    const error = validateCachedVerdict(
      await env.VERDICTS.get("c8s:verdict"),
      Date.now(),
      env.VERDICT_TTL_SECONDS,
+     upstreamKey(base),
    );
    if (error !== undefined) {
      return Response.json({ error }, { status: 503 });
@@ -297,10 +317,10 @@ The gate's refusals, all `503` with a JSON `error`:
 | `error` | Meaning |
 |---|---|
 | `verdict_missing` | the cron has not written a verdict yet |
-| `verdict_stale` | the last verdict is older than `VERDICT_TTL_SECONDS` (or dated in the future): the cron has been failing |
-| `verdict_invalid` | KV holds something that is not a verified, specific-cluster verdict |
+| `verdict_stale` | the last verdict is older than `VERDICT_TTL_SECONDS` (or dated more than 5 s in the future): the cron has been failing |
+| `verdict_invalid` | KV holds something that is not a verified, specific-cluster verdict for this `UPSTREAM_BASE_URL` |
 | `verdict_unavailable` | the KV read failed |
-| `config_invalid` | `VERDICT_TTL_SECONDS` is blank, not a number, zero or negative |
+| `config_invalid` | `VERDICT_TTL_SECONDS` is blank, not a number, zero, negative, or above `3600` (a non-`https:` `UPSTREAM_BASE_URL` returns `500`) |
 
 `VERDICT_TTL_SECONDS` therefore bounds how long traffic keeps flowing after
 the cluster stops verifying. Fractions such as `"0.5"` are allowed.

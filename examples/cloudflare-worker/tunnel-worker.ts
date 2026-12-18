@@ -4,7 +4,7 @@
 
 import { openSender, type Sender } from "@confidential.ai/c8s-verify/sender";
 import { MAX_UPLOAD_BYTES, forward, unavailable } from "./forward";
-import { KEY_KEY, RETIRED_KEY, SIGNAL_KEY, toHex, type Signal } from "./key-store";
+import { KEY_KEY, RETIRED_KEY, SIGNAL_KEY, parseHttpsBaseUrl, toHex, type Signal } from "./key-store";
 import { parseRecord } from "./refresh";
 
 export interface Env {
@@ -16,10 +16,14 @@ export interface Env {
 
 // The sender of this isolate and the KV value it was opened from. A replaced
 // sender is dropped, not closed, so requests still in flight on it finish.
-let current: { raw: string; sender?: Sender } | undefined;
+let current: { raw: string; baseUrl: string; sender?: Sender } | undefined;
 
 /** The sender of the record in KV and that record, or the 503 to answer while there is none. */
-async function sender(env: Env, ctx: ExecutionContext): Promise<{ raw: string; sender?: Sender } | Response> {
+async function sender(
+  env: Env,
+  baseUrl: string,
+  ctx: ExecutionContext,
+): Promise<{ raw: string; sender?: Sender } | Response> {
   let raw: string | null;
   try {
     raw = await env.KEYS.get(KEY_KEY);
@@ -29,10 +33,10 @@ async function sender(env: Env, ctx: ExecutionContext): Promise<{ raw: string; s
   if (raw === null) {
     return unavailable("record_missing");
   }
-  if (current?.raw !== raw) {
-    current = { raw };
+  if (current?.raw !== raw || current.baseUrl !== baseUrl) {
+    current = { raw, baseUrl };
     try {
-      current.sender = openSender(JSON.parse(raw), { baseUrl: env.UPSTREAM_BASE_URL });
+      current.sender = openSender(JSON.parse(raw), { baseUrl });
     } catch {
       // Reported below.
     }
@@ -67,7 +71,15 @@ export default {
   // Seal the request to the router key, so the TLS leg to the router carries
   // only ciphertext. Without a live sender, answer 503.
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const opened = await sender(env, ctx);
+    const base = parseHttpsBaseUrl(env.UPSTREAM_BASE_URL);
+    if (base === undefined) {
+      return Response.json({ error: "config_invalid" }, { status: 500 });
+    }
+    const maxUpload = env.MAX_UPLOAD_BYTES === undefined ? undefined : Number(env.MAX_UPLOAD_BYTES);
+    if (maxUpload !== undefined && !(maxUpload > 0 && maxUpload <= MAX_UPLOAD_BYTES)) {
+      return Response.json({ error: "config_invalid" }, { status: 500 });
+    }
+    const opened = await sender(env, base.toString(), ctx);
     if (opened instanceof Response) {
       return opened;
     }
@@ -75,10 +87,6 @@ export default {
     const s = opened.sender!;
     // openSender accepted it, so it parses.
     const record = parseRecord(raw)!;
-    const maxUpload = env.MAX_UPLOAD_BYTES === undefined ? undefined : Number(env.MAX_UPLOAD_BYTES);
-    if (maxUpload !== undefined && !(maxUpload > 0 && maxUpload <= MAX_UPLOAD_BYTES)) {
-      return Response.json({ error: "config_invalid" }, { status: 500 });
-    }
     // An ended sender stays refused until the refresher stores a new record.
     const res =
       s.ended === undefined

@@ -54,7 +54,7 @@ async function main() {
     keyId: bytesToBase64Url(router.keyId),
     xwingEk: bytesToBase64Url(router.ek),
     routeDigests: [ROUTE],
-    routerDigests: [""],
+    routerDigests: ["cd".repeat(32)],
     expiresAt: Math.floor(Date.now() / 1000) + 3600,
   }
   let forge401 = false

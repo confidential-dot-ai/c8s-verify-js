@@ -14,7 +14,15 @@ import {
   forward,
   type DigestRefusal,
 } from "../examples/cloudflare-worker/forward.js"
-import { KEY_KEY, RETIRED_KEY, rotateAt, toHex } from "../examples/cloudflare-worker/key-store.js"
+import { fetchIntelTdxCollateral } from "../examples/cloudflare-worker/collateral.js"
+import {
+  CHAIN_FLOOR_KEY,
+  KEY_KEY,
+  RETIRED_KEY,
+  rotateAt,
+  toHex,
+} from "../examples/cloudflare-worker/key-store.js"
+import { C8sVerifyError } from "../src/errors.js"
 import type { Refusal } from "../src/envelope.js"
 import { openSender } from "../src/sender.js"
 import { bytesToBase64Url } from "../src/base64.js"
@@ -72,7 +80,7 @@ async function sender(
       keyId: bytesToBase64Url(server.keyId),
       xwingEk: bytesToBase64Url(server.ek),
       routeDigests: ["ab".repeat(32)],
-      routerDigests: [""],
+      routerDigests: ["cd".repeat(32)],
       expiresAt: NOW + 3600,
     },
     {
@@ -131,7 +139,7 @@ async function errorOf(res: Response): Promise<[number, string]> {
   return [res.status, ((await res.json()) as { error: string }).error]
 }
 
-test("forward streams the backend's response", async () => {
+test("forward streams the backend's response and adds cache-control: no-store when omitted", async () => {
   const { h } = await sender({
     status: 201,
     headers: [["x-a", "1"]],
@@ -140,7 +148,26 @@ test("forward streams the backend's response", async () => {
   const res = await forward(new Request("https://worker.test/p?q=1"), h)
   assert.equal(res.status, 201)
   assert.equal(res.headers.get("x-a"), "1")
+  assert.equal(res.headers.get("cache-control"), "no-store")
   assert.deepEqual(new Uint8Array(await res.arrayBuffer()), new Uint8Array([1, 2]))
+
+  const cached = await sender({
+    status: 200,
+    headers: [["Cache-Control", "private, max-age=10"]],
+    body: new Uint8Array([3]),
+  })
+  const res2 = await forward(new Request("https://worker.test/"), cached.h)
+  assert.equal(res2.headers.get("cache-control"), "private, max-age=10")
+})
+
+test("forward fails a bodyless response that carries body bytes after one frame", async () => {
+  const { h, stub } = await sender({
+    status: 204,
+    body: new Uint8Array([1, 2, 3]),
+  })
+  const res = await forward(new Request("https://worker.test/"), h)
+  assert.deepEqual(await errorOf(res), [502, "tunnel_failed"])
+  assert.ok(stub.cancelled)
 })
 
 test("forward sends an encoded body as is", async (t) => {
@@ -233,12 +260,14 @@ test("forward reads an upload without a length into one growing buffer", async (
   assert.deepEqual(stub.bodies[0].subarray(-4), new Uint8Array([1, 2, 2, 2]))
 })
 
-test("forward drops the client's forwarding headers and what Cloudflare adds about the client", async () => {
+test("forward drops cookies, caller authorization by default, forwarding headers and Cloudflare client headers", async () => {
   const { h, stub } = await sender({
     status: 204,
   })
   const request = new Request("https://worker.test/", {
     headers: [
+      ["cookie", "sid=secret"],
+      ["authorization", "Bearer end-user-token"],
       ["forwarded", "for=192.0.2.1"],
       ["x-forwarded-for", "192.0.2.1"],
       ["x-forwarded-proto", "http"],
@@ -251,8 +280,30 @@ test("forward drops the client's forwarding headers and what Cloudflare adds abo
       ["x-a", "1"],
     ],
   })
-  assert.equal((await forward(request, h)).status, 204)
+  const res = await forward(request, h)
+  assert.equal(res.status, 204)
+  assert.equal(res.headers.get("cache-control"), "no-store")
   assert.deepEqual(stub.headers[0], [
+    ["x-a", "1"],
+    ["Host", "lb.test"],
+  ])
+
+  // Explicit providerAuthorization replaces caller authorization while still dropping cookies.
+  await forward(request.clone(), h, undefined, {
+    providerAuthorization: "Bearer provider-key",
+  })
+  assert.deepEqual(stub.headers[1], [
+    ["x-a", "1"],
+    ["authorization", "Bearer provider-key"],
+    ["Host", "lb.test"],
+  ])
+
+  // Opt-in forwardAuthorization passes caller authorization while still dropping cookies.
+  await forward(request.clone(), h, undefined, {
+    forwardAuthorization: true,
+  })
+  assert.deepEqual(stub.headers[2], [
+    ["authorization", "Bearer end-user-token"],
     ["x-a", "1"],
     ["Host", "lb.test"],
   ])
@@ -479,7 +530,7 @@ test("the Worker reports a record it cannot open again once a KV write failed", 
       version: 1,
       keyId: "k",
       routeDigests: ["ab".repeat(32)],
-      routerDigests: [""],
+      routerDigests: ["cd".repeat(32)],
       expiresAt: NOW + 3600,
     }),
   )
@@ -513,4 +564,329 @@ test("the Worker reports a record it cannot open again once a KV write failed", 
     expiresAt: NOW + 3600,
     code: "record_invalid",
   })
+})
+
+test("tunnel-worker refuses a non-https UPSTREAM_BASE_URL with 500 config_invalid without retiring KV", async () => {
+  const fetchHandler = await workerFetch()
+  const kv = new Map<string, string>()
+  const env = {
+    UPSTREAM_BASE_URL: "http://lb.test",
+    KEYS: {
+      get: (key: string) => Promise.resolve(kv.get(key) ?? null),
+      put: (key: string, value: string) => {
+        kv.set(key, value)
+        return Promise.resolve()
+      },
+    },
+  }
+  const pending: Promise<unknown>[] = []
+  const res = await fetchHandler(new Request("https://worker.test/"), env, {
+    waitUntil: (p) => void pending.push(p),
+  })
+  await Promise.allSettled(pending)
+  assert.deepEqual(await errorOf(res), [500, "config_invalid"])
+  assert.equal(kv.size, 0)
+})
+
+test("collateral validates fmspc and PCK_CA before issuing fetches", async () => {
+  for (const badFmspc of ["", "70a06d07000", "70a06d0700000", "70a06d07000z", "70a06d070000&x=1"]) {
+    await assert.rejects(
+      fetchIntelTdxCollateral(badFmspc, "platform"),
+      /config_invalid: FMSPC/,
+      badFmspc,
+    )
+  }
+  for (const badCa of ["", "other", "platform&x=1", "PROCESSOR"]) {
+    await assert.rejects(
+      fetchIntelTdxCollateral("70a06d070000", badCa),
+      /config_invalid: PCK_CA/,
+      badCa,
+    )
+  }
+})
+
+/** Bundle worker.ts with stubbed pins, wasm, and verifier module for unit testing. */
+async function livenessWorker(stubModule: string): Promise<{
+  fetch: (request: Request, env: unknown) => Promise<Response>
+  scheduled: (
+    controller: unknown,
+    env: unknown,
+    ctx: { waitUntil(p: Promise<unknown>): void },
+  ) => Promise<void>
+}> {
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..")
+  const bundle = await build({
+    entryPoints: [join(root, "examples", "cloudflare-worker", "worker.ts")],
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    plugins: [
+      {
+        name: "worker-stubs",
+        setup(b) {
+          b.onResolve(
+            {
+              filter: /^@confidential\.ai\/c8s-verify\/wasm\//,
+            },
+            () => ({
+              path: "stub-wasm",
+              namespace: "stub",
+            }),
+          )
+          b.onResolve(
+            {
+              filter: /^@confidential\.ai\/c8s-verify$/,
+            },
+            () => ({
+              path: "stub-verify",
+              namespace: "stub",
+            }),
+          )
+          b.onResolve(
+            {
+              filter: /^\.\/pins$/,
+            },
+            () => ({
+              path: "stub-pins",
+              namespace: "stub",
+            }),
+          )
+          b.onResolve(
+            {
+              filter: /^\.\/collateral$/,
+            },
+            () => ({
+              path: "stub-collateral",
+              namespace: "stub",
+            }),
+          )
+          b.onLoad(
+            {
+              filter: /^stub-wasm$/,
+              namespace: "stub",
+            },
+            () => ({
+              contents: "export default new Uint8Array(0);",
+            }),
+          )
+          b.onLoad(
+            {
+              filter: /^stub-pins$/,
+              namespace: "stub",
+            },
+            () => ({
+              contents:
+                'export const TA_IMAGES_JSON = "{}"; export const OPERATOR_KEYS_PEM = "pem";',
+            }),
+          )
+          b.onLoad(
+            {
+              filter: /^stub-collateral$/,
+              namespace: "stub",
+            },
+            () => ({
+              contents: `export async function fetchIntelTdxCollateral() {
+              return {
+                tcbInfo: "tcb",
+                tcbInfoIssuerChain: "chain",
+                qeIdentity: "qe",
+                qeIdentityIssuerChain: "qechain",
+                pckCrl: new Uint8Array([1]),
+                pckCrlIssuerChain: "crlchain",
+                rootCaCrl: new Uint8Array([2]),
+              };
+            }`,
+            }),
+          )
+          b.onLoad(
+            {
+              filter: /^stub-verify$/,
+              namespace: "stub",
+            },
+            () => ({
+              contents: stubModule,
+            }),
+          )
+        },
+      },
+    ],
+    write: false,
+  })
+  const source = Buffer.from(bundle.outputFiles[0].text).toString("base64")
+  return (await import(`data:text/javascript;base64,${source}`)).default
+}
+
+test("worker.ts enforces https upstream, strips privacy/credential headers, adds cache-control: no-store, and manages verdict + chainFloor", async (t) => {
+  const leaf = "ab".repeat(32)
+  const genesis = "11".repeat(32)
+  const hash1 = "22".repeat(32)
+  const stubState = {
+    failVerify: false,
+    clientsCreated: 0,
+    lastOpts: undefined as Record<string, unknown> | undefined,
+    chainFloor: {
+      genesis,
+      seq: 1,
+      hash: hash1,
+    },
+  }
+  ;(globalThis as Record<string, unknown>).__workerTestState = stubState
+  t.after(() => {
+    delete (globalThis as Record<string, unknown>).__workerTestState
+  })
+
+  const w = await livenessWorker(`
+    export class C8sVerifyError extends Error {
+      constructor(code, message) {
+        super(message);
+        this.code = code;
+      }
+    }
+    export async function initVerifier() {}
+    export function createPublishedClient(opts) {
+      const s = globalThis.__workerTestState;
+      s.clientsCreated++;
+      s.lastOpts = opts;
+      return {
+        get chainFloor() {
+          return s.chainFloor;
+        },
+        async attestLB() {
+          if (s.failVerify) {
+            throw new C8sVerifyError("published_denied", "truncated chain");
+          }
+          return {
+            verdict: "verified",
+            trustClass: "specific-cluster",
+            servingLeafSha256: ${JSON.stringify(leaf)},
+          };
+        },
+      };
+    }
+  `)
+
+  const kv = new Map<string, string>()
+  const putOpts = new Map<string, unknown>()
+  const env = {
+    UPSTREAM_BASE_URL: "https://api.example.com",
+    VERDICT_TTL_SECONDS: "120",
+    ROUTER_WORKLOAD_NAME: "c8s-router",
+    VERDICTS: {
+      get: (k: string) => Promise.resolve(kv.get(k) ?? null),
+      put: (k: string, v: string, opts?: unknown) => {
+        kv.set(k, v)
+        putOpts.set(k, opts)
+        return Promise.resolve()
+      },
+      delete: (k: string) => {
+        kv.delete(k)
+        return Promise.resolve()
+      },
+    },
+  }
+
+  // Non-https UPSTREAM_BASE_URL gives 500 config_invalid.
+  const badRes = await w.fetch(new Request("https://worker.test/"), {
+    ...env,
+    UPSTREAM_BASE_URL: "http://api.example.com",
+  })
+  assert.deepEqual(await errorOf(badRes), [500, "config_invalid"])
+
+  // Scheduled run writes verdict (with upstream + expirationTtl) and chainFloor, and passes workloadName.
+  const runCron = async () => {
+    const pending: Promise<unknown>[] = []
+    await w.scheduled({}, env, {
+      waitUntil: (p) => void pending.push(p),
+    })
+    await Promise.all(pending)
+  }
+  await runCron()
+  assert.equal(stubState.clientsCreated, 1)
+  assert.equal(stubState.lastOpts?.workloadName, "c8s-router")
+  assert.deepEqual(JSON.parse(kv.get(CHAIN_FLOOR_KEY)!), {
+    genesis,
+    seq: 1,
+    hash: hash1,
+  })
+  const storedVerdict = JSON.parse(kv.get("c8s:verdict")!)
+  assert.equal(storedVerdict.upstream, "https://api.example.com")
+  assert.deepEqual(putOpts.get("c8s:verdict"), {
+    expirationTtl: 120,
+  })
+
+  // Second cron run reuses the hoisted client in the same isolate.
+  await runCron()
+  assert.equal(stubState.clientsCreated, 1)
+
+  // Fetch strips cookies, authorization, CF-* and forwarding headers, and appends cache-control: no-store.
+  const captured: { headers: Headers; url: string }[] = []
+  const origFetch = globalThis.fetch
+  globalThis.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+    captured.push({
+      url: typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url,
+      headers: new Headers(init?.headers),
+    })
+    return Promise.resolve(
+      new Response("ok", {
+        status: 200,
+        headers: {
+          "x-backend": "1",
+        },
+      }),
+    )
+  }
+  t.after(() => {
+    globalThis.fetch = origFetch
+  })
+
+  const proxied = await w.fetch(
+    new Request("https://worker.test/v1/chat", {
+      headers: [
+        ["cookie", "sid=1"],
+        ["authorization", "Bearer user"],
+        ["cf-connecting-ip", "192.0.2.1"],
+        ["true-client-ip", "192.0.2.1"],
+        ["x-forwarded-for", "192.0.2.1"],
+        ["x-real-ip", "192.0.2.1"],
+        ["forwarded", "for=192.0.2.1"],
+        ["cdn-loop", "cloudflare"],
+        ["x-keep", "yes"],
+      ],
+    }),
+    env,
+  )
+  assert.equal(proxied.status, 200)
+  assert.equal(proxied.headers.get("cache-control"), "no-store")
+  assert.equal(captured.length, 1)
+  for (const stripped of [
+    "cookie",
+    "authorization",
+    "cf-connecting-ip",
+    "true-client-ip",
+    "x-forwarded-for",
+    "x-real-ip",
+    "forwarded",
+    "cdn-loop",
+    "host",
+  ]) {
+    assert.equal(captured[0].headers.get(stripped), null, stripped)
+  }
+  assert.equal(captured[0].headers.get("x-keep"), "yes")
+
+  // Verdict bound to another upstream is refused.
+  const wrongUpstream = await w.fetch(new Request("https://worker.test/"), {
+    ...env,
+    UPSTREAM_BASE_URL: "https://other.example.com",
+  })
+  assert.deepEqual(await errorOf(wrongUpstream), [503, "verdict_invalid"])
+
+  // On C8sVerifyError, cron deletes the cached verdict immediately.
+  stubState.failVerify = true
+  await runCron()
+  assert.equal(kv.has("c8s:verdict"), false)
+  // C8sVerifyError was handled inside scheduled(), keeping the chain floor intact.
+  assert.equal(kv.has(CHAIN_FLOOR_KEY), true)
+  const afterRevoke = await w.fetch(new Request("https://worker.test/"), env)
+  assert.deepEqual(await errorOf(afterRevoke), [503, "verdict_missing"])
+  assert.ok(C8sVerifyError)
 })
