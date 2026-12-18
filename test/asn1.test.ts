@@ -171,6 +171,27 @@ test("decodeTime tolerates missing seconds and ignores fractional seconds", () =
   )
 })
 
+test("decodeTime refuses a time that is not a real UTC instant", () => {
+  for (const [tag, s] of [
+    [TAG.UTC_TIME, "ZZZZZZZZZZZZZ"],
+    [TAG.UTC_TIME, "230615120000"],
+    [TAG.UTC_TIME, "230615120000+0500"],
+    [TAG.UTC_TIME, "231332120000Z"],
+    [TAG.UTC_TIME, "230230120000Z"],
+    [TAG.UTC_TIME, "230615246000Z"],
+    [TAG.UTC_TIME, " 30615120000Z"],
+    [TAG.GENERALIZED_TIME, "2026AB01000000Z"],
+    [TAG.GENERALIZED_TIME, "20230615120000"],
+    [TAG.GENERALIZED_TIME, "202306151200Z"],
+  ] as const) {
+    assert.throws(
+      () => decodeTimeStr(tag, s),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_cert",
+      s,
+    )
+  }
+})
+
 test("decodeTime rejects a non-time tag", () => {
   const int = readTLV(der(TAG.INTEGER, Uint8Array.of(0x01)), 0)
   assert.throws(() => decodeTime(int), /not a time tag/)

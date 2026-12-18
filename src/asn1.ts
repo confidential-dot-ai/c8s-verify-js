@@ -186,27 +186,40 @@ export function requireMinimalLength(node: DERNode, what: string): void {
 }
 
 /**
- * Parse a DER time (UTCTime or GeneralizedTime) into a Date.
+ * Parse a DER time (UTCTime or GeneralizedTime) into a Date. The time must be
+ * UTC (`Z`) and name a real instant; seconds may be absent from a UTCTime and
+ * a GeneralizedTime's fraction is dropped. Anything else fails `invalid_cert`,
+ * so no validity check ever compares against an invalid date.
  */
 export function decodeTime(node: DERNode): Date {
   const s = new TextDecoder().decode(node.content)
-  let year: number, rest: string
+  let m: RegExpExecArray | null
+  let year: number
   if (node.tag === TAG.UTC_TIME) {
-    // YYMMDDHHMMSSZ — pivot at 50 per RFC 5280.
-    const yy = parseInt(s.slice(0, 2), 10)
-    year = yy >= 50 ? 1900 + yy : 2000 + yy
-    rest = s.slice(2)
+    m = /^(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)?Z$/.exec(s)
+    // Pivot at 50 per RFC 5280.
+    year = m === null ? NaN : Number(m[1]) >= 50 ? 1900 + Number(m[1]) : 2000 + Number(m[1])
   } else if (node.tag === TAG.GENERALIZED_TIME) {
-    year = parseInt(s.slice(0, 4), 10)
-    rest = s.slice(4)
+    m = /^(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)(?:\.\d+)?Z$/.exec(s)
+    year = m === null ? NaN : Number(m[1])
   } else {
     throw new C8sVerifyError("invalid_cert", `ASN.1: not a time tag (0x${node.tag.toString(16)})`)
   }
-  const mo = parseInt(rest.slice(0, 2), 10)
-  const da = parseInt(rest.slice(2, 4), 10)
-  const ho = parseInt(rest.slice(4, 6), 10)
-  const mi = parseInt(rest.slice(6, 8), 10)
-  const se =
-    rest.length >= 10 && /\d\d/.test(rest.slice(8, 10)) ? parseInt(rest.slice(8, 10), 10) : 0
-  return new Date(Date.UTC(year, mo - 1, da, ho, mi, se))
+  if (m === null) {
+    throw new C8sVerifyError("invalid_cert", "ASN.1: malformed certificate time")
+  }
+  const [mo, da, ho, mi, se] = m.slice(2, 7).map((v) => Number(v ?? 0))
+  const date = new Date(Date.UTC(year, mo - 1, da, ho, mi, se))
+  // Date.UTC rolls month 13 or day 32 over; a time that does not round-trip is not a real one.
+  if (
+    date.getUTCFullYear() !== year ||
+    date.getUTCMonth() !== mo - 1 ||
+    date.getUTCDate() !== da ||
+    date.getUTCHours() !== ho ||
+    date.getUTCMinutes() !== mi ||
+    date.getUTCSeconds() !== se
+  ) {
+    throw new C8sVerifyError("invalid_cert", "ASN.1: certificate time out of range")
+  }
+  return date
 }
