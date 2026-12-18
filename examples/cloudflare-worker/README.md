@@ -70,13 +70,13 @@ proves the cluster is theirs and not another deployment of the same software.
 | Binding | Kind | Value |
 |---|---|---|
 | `VERDICTS` | KV namespace | where the cron stores the verdict (key `c8s:verdict`) |
-| `UPSTREAM_BASE_URL` | text | the cluster's public URL, e.g. `https://api.example.com` |
+| `UPSTREAM_BASE_URL` | text | the cluster's public URL, e.g. `https://api.example.com`; its front door must serve a certificate of a public CA (`acme`), since Workers `fetch()` answers 526 for one the Trust Authority issues (`ta`) |
 | `VERDICT_TTL_SECONDS` | text, optional | how old a verdict may be before requests are refused; default `300` |
 | `FMSPC` | text, optional | the cluster's Intel TDX FMSPC; default `70a06d070000`, the platform of `api.confidential.ai` |
 | `PCK_CA` | text, optional | `platform` or `processor`, the CA of the hosts' PCK certificates; default `platform` |
 
 Plus a Cron Trigger `* * * * *`, `compatibility_flags = ["nodejs_compat"]`,
-and a **Workers Paid** plan: one `attestLB()` run uses about 1-2 s of CPU,
+and a **Workers Paid** plan: one `attestLB()` run uses about 0.2 s of CPU,
 above the Free plan's 10 ms.
 
 `cloudflare.config.ts` has all of this for `cf`. With Wrangler, the same in
@@ -247,6 +247,11 @@ only when its content changes. It answers 503 with:
   The Worker fails closed on that session until the refresher stores a new
   one.
 
+The Worker passes the client's headers on, except `Host` and those about the
+client's address: `Forwarded`, `X-Forwarded-*`, `X-Real-IP`,
+`True-Client-IP`, `CDN-Loop` and Cloudflare's `CF-*` (`CF-Connecting-IP`,
+`CF-IPCountry`, ...).
+
 An upload over 7.75 MiB returns `413 {"error":"upload_too_large"}` unsent: the
 router's 8 MiB limit also covers the headers and the envelope. Any other
 failure inside the tunnel, including a status or header the Workers runtime
@@ -254,13 +259,28 @@ cannot send, returns `502 {"error":"tunnel_failed"}`. A 502 does not say
 whether the router ran the request: it covers a sealed `tunnel_busy`
 refusal, which records nothing, the 401 `channel_error` that retires the
 session, a request in flight when the session ended, and failures after the
-request was sent. Retry a 502 only when the request may run twice.
+request was sent. Retry a 502 only when the request may run twice. When the
+router refused the request, the 502 names the refusal, such as
+`{"error":"tunnel_failed","refused":{"status":429,"sealed":false}}` for a
+rate limit: back off. `sealed: false` means the refusal is not
+authenticated: anything on the path to the router could have sent it.
 
 ### Limits
 
 - **Where the handshake runs.** The handshake runs in Node. The Worker uses
   only the holder entry point, which needs nothing but `fetch`, WebCrypto and
-  streams.
+  streams. `connect()` also runs in a Worker, with the WASM verifier loaded
+  as in `worker.ts`: a Cron Trigger can call `refresh()` with the Worker's KV
+  binding instead. A handshake uses about 0.3 s of CPU.
+- **CPU.** The Worker unseals every response frame: a streamed chat
+  completion of 150 events uses about 25 ms of CPU, above the Free plan's
+  10 ms, so this Worker needs the Workers Paid plan too.
+- **One rate limit for all isolates.** Every isolate sends on the same
+  session, so the router's per-session limit (200 requests a second, burst
+  400, by default) bounds the Worker's total throughput; requests past it
+  answer 502 with `refused.status` 429. Cloudflare sends the Worker's
+  requests from several addresses, so the router's per-address limits bind
+  later.
 - **The KV namespace holds a secret.** The shared session's request secret
   decrypts and forges all of the session's traffic until the session ends.
   Bind the namespace to this Worker only, scope the API token to it, and keep
@@ -279,6 +299,11 @@ request was sent. Retry a 502 only when the request may run twice.
 - **Digest changes.** Requests refused under a new digest fail with 503
   until the refresher publishes it: about one refresh interval plus KV
   propagation.
+- **KV propagation.** A Worker may read a KV value up to 60 seconds old. With
+  a refresher run each minute, expect one to two minutes of 503s after a
+  digest change, an idle expiry or a router restart, and up to 60 seconds of
+  `session_missing` after the first refresh. Each isolate that still holds
+  an ended session answers one 502 before it answers `session_ended`.
 - **Upgrade order.** The refresher asks for a following session. A router
   without following sessions ignores the request's `follow_digests` and opens
   a strict session, so the refresher's `connect` fails with `key_binding` on

@@ -46,17 +46,47 @@ function endedBeforeSending(e: unknown): boolean {
   return details?.ended !== undefined && details.sent !== true;
 }
 
-const tunnelFailed = () => Response.json({ error: "tunnel_failed" }, { status: 502 });
+const tunnelFailed = (refused?: { status: number; code?: string; sealed: boolean }) =>
+  Response.json({ error: "tunnel_failed", ...(refused !== undefined && { refused }) }, { status: 502 });
 
-/** The answer to a request that failed without a response: 503 only when its session ended before it was sent. */
-function failedBeforeResponse(e: unknown): Response {
-  return endedBeforeSending(e) ? unavailable("session_ended") : tunnelFailed();
+/** The router's refusal `e` reports, sealed or not, such as a rate limit's 429 or `tunnel_busy`. */
+function refusalOf(e: unknown): { status: number; code?: string; sealed: boolean } | undefined {
+  const details = (e as { details?: Record<string, unknown> } | null)?.details;
+  if (typeof details?.status !== "number") {
+    return undefined;
+  }
+  return {
+    status: details.status,
+    ...(typeof details.code === "string" && { code: details.code }),
+    sealed: details.sealed === true,
+  };
 }
 
-/** Whether the backend gets the client's header `name`: not Host, nor a claim about the client's address or proxies. */
+/**
+ * The answer to a request that failed without a response: 503 only when its
+ * session ended before it was sent. A 502 names the router's refusal, if any,
+ * so callers can back off; an unsealed one is unauthenticated.
+ */
+function failedBeforeResponse(e: unknown): Response {
+  return endedBeforeSending(e) ? unavailable("session_ended") : tunnelFailed(refusalOf(e));
+}
+
+/**
+ * Whether the backend gets the client's header `name`: not Host, nor a claim
+ * about the client's address or proxies, nor what Cloudflare adds about the
+ * client (`CF-Connecting-IP`, `CF-IPCountry`, `True-Client-IP`, ...).
+ */
 function passesToBackend(name: string): boolean {
   const lower = name.toLowerCase();
-  return lower !== "host" && lower !== "forwarded" && lower !== "x-real-ip" && !lower.startsWith("x-forwarded-");
+  return (
+    lower !== "host" &&
+    lower !== "forwarded" &&
+    lower !== "x-real-ip" &&
+    lower !== "true-client-ip" &&
+    lower !== "cdn-loop" &&
+    !lower.startsWith("x-forwarded-") &&
+    !lower.startsWith("cf-")
+  );
 }
 
 /** The request body, or undefined when it exceeds `max` bytes. */
