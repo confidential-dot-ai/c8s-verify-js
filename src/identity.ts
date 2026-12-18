@@ -11,6 +11,7 @@ import { NONCE_BYTES } from "./nonce.js"
 import { verifyECDSASignature, type Certificate } from "./x509.js"
 import { XWING_CT_BYTES, XWING_EK_BYTES } from "./xwing.js"
 import { SESSION_ID_BYTES } from "./tunnel.js"
+import { KEY_EK_BYTES, KEY_ID_BYTES } from "./router-key.js"
 
 /**
  * Binding identifier of the `attest-pq` response bundle. Each endpoint's
@@ -40,6 +41,7 @@ export const IDENTITY_TRANSCRIPT_BYTES = 48
 export const ROUTE_DIGEST_BYTES = 32
 
 const TRANSCRIPT_DOMAIN = utf8ToBytes(TRANSCRIPT_DOMAIN_TAG)
+const ROUTER_KEY_COMMIT = utf8ToBytes("c8s/router-key-commit/v1")
 
 export interface MeshIdentityProof {
   algorithm: string
@@ -64,6 +66,8 @@ async function sha256(input: Uint8Array): Promise<Uint8Array> {
  * commits the front-door mode and the complete key exchange — the client's
  * X-Wing encapsulation key, the server's ciphertext, the session id, and the
  * nonce — plus the exact mesh leaf, the issuing mesh CA, and the route digest.
+ * When the handshake asks for the router key, `routerKey` appends the tag, its
+ * key ID and its encapsulation key, so the report data commits the key too.
  */
 export async function identityTranscriptHash(
   frontDoorMode: string,
@@ -74,6 +78,7 @@ export async function identityTranscriptHash(
   leafDer: Uint8Array,
   caDer: Uint8Array,
   routeDigest: Uint8Array,
+  routerKey?: { keyId: Uint8Array; xwingEk: Uint8Array },
 ): Promise<Uint8Array> {
   if (frontDoorMode === "") {
     fail("identity_binding", "identity transcript requires a front-door mode")
@@ -111,6 +116,15 @@ export async function identityTranscriptHash(
       `identity transcript route digest must be ${ROUTE_DIGEST_BYTES} bytes, got ${routeDigest.length}`,
     )
   }
+  if (
+    routerKey !== undefined &&
+    (routerKey.keyId.length !== KEY_ID_BYTES || routerKey.xwingEk.length !== KEY_EK_BYTES)
+  ) {
+    fail(
+      "key_binding",
+      `identity transcript router key takes a ${KEY_ID_BYTES}-byte key ID and a ${KEY_EK_BYTES}-byte key`,
+    )
+  }
 
   // Most-stable fields first so a signer can reuse the hash state across sessions.
   const encoded = concatBytes(
@@ -123,6 +137,13 @@ export async function identityTranscriptHash(
     lengthPrefixed(sessionId),
     lengthPrefixed(nonce),
     lengthPrefixed(routeDigest),
+    ...(routerKey === undefined
+      ? []
+      : [
+          lengthPrefixed(ROUTER_KEY_COMMIT),
+          lengthPrefixed(routerKey.keyId),
+          lengthPrefixed(routerKey.xwingEk),
+        ]),
   )
   return new Uint8Array(await subtle().digest("SHA-384", encoded))
 }
