@@ -137,17 +137,29 @@ export function decodeOID(content: Uint8Array): string {
   if (content.length === 0) {
     throw new C8sVerifyError("invalid_cert", "ASN.1: empty OID")
   }
-  const first = content[0]
-  const parts = [Math.floor(first / 40), first % 40]
+  // Each arc is base-128, high bit set on all but its last byte. DER gives an
+  // arc one encoding: a leading 0x80 byte, a truncated arc or an arc too large
+  // to hold exactly would let two byte strings read as the same OID.
+  const arcs: number[] = []
   let value = 0
-  for (let i = 1; i < content.length; i++) {
-    value = (value << 7) | (content[i] & 0x7f)
+  for (let i = 0; i < content.length; i++) {
+    if (value === 0 && content[i] === 0x80) {
+      throw new C8sVerifyError("invalid_cert", "ASN.1: OID arc is not minimally encoded")
+    }
+    value = value * 128 + (content[i] & 0x7f)
+    if (value > Number.MAX_SAFE_INTEGER) {
+      throw new C8sVerifyError("invalid_cert", "ASN.1: OID arc is too large")
+    }
     if ((content[i] & 0x80) === 0) {
-      parts.push(value)
+      arcs.push(value)
       value = 0
+    } else if (i === content.length - 1) {
+      throw new C8sVerifyError("invalid_cert", "ASN.1: OID ends inside an arc")
     }
   }
-  return parts.join(".")
+  const first = arcs[0]
+  const head = first < 80 ? [Math.floor(first / 40), first % 40] : [2, first - 80]
+  return [...head, ...arcs.slice(1)].join(".")
 }
 
 /** Number of bytes needed to represent a non-negative integer. */

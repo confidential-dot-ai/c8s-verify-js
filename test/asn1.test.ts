@@ -136,6 +136,26 @@ test("decodeOID decodes dotted-decimal, including multi-byte arcs", () => {
   assert.throws(() => decodeOID(new Uint8Array(0)), /empty OID/)
 })
 
+test("decodeOID gives each OID one encoding", () => {
+  // 2.999.3: the first arc spans two bytes.
+  assert.equal(decodeOID(Uint8Array.of(0x88, 0x37, 0x03)), "2.999.3")
+  for (const [name, content] of [
+    ["a leading 0x80 byte", Uint8Array.of(0x55, 0x1d, 0x80, 0x11)],
+    ["an arc past 2^53", Uint8Array.of(0x55, 0x1d, ...new Array<number>(8).fill(0xff), 0x7f)],
+    ["an arc that wraps 32 bits", Uint8Array.of(0x55, 0x1d, 0x90, 0x80, 0x80, 0x80, 0x11)],
+    ["a truncated arc", Uint8Array.of(0x55, 0x1d, 0x91)],
+  ] as const) {
+    let decoded: string | undefined
+    try {
+      decoded = decodeOID(content)
+    } catch (e) {
+      assert.ok(e instanceof C8sVerifyError && e.code === "invalid_cert", name)
+      continue
+    }
+    assert.notEqual(decoded, "2.5.29.17", name)
+  }
+})
+
 test("decodeTime parses UTCTime with the RFC 5280 year pivot at 50", () => {
   assert.deepEqual(
     decodeTimeStr(TAG.UTC_TIME, "230615120000Z"),

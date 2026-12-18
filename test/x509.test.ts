@@ -184,6 +184,28 @@ test("rejects a chain that carries a critical extension the verifier does not pr
   }
 })
 
+test("rejects a critical extension whose OID would wrap to subjectAltName", async () => {
+  const ca = mintSelfSigned({
+    subjectCN: "real-ca.c8s.local",
+    extensions: [basicConstraintsExt(true), keyUsageExt(true)],
+  })
+  const aliased = SEQ(
+    [0x06, 0x07, 0x55, 0x1d, 0x90, 0x80, 0x80, 0x80, 0x11],
+    tlv(0x01, [0xff]),
+    OCT([0x30, 0x00]),
+  )
+  const { leafDer } = mintLeaf(ca.leafDer, ca.leafKeyPem, {
+    extensions: [aliased],
+  })
+  await assert.rejects(
+    () => verifyCertChain(leafDer, ca.leafDer),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "cert_chain" &&
+      e.message.includes("2.5.29.4294967313"),
+  )
+})
+
 test("a non-critical unknown extension and a critical subjectAltName still verify", async () => {
   const ca = mintSelfSigned({
     subjectCN: "real-ca.c8s.local",
