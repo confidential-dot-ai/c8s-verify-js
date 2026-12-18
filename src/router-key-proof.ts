@@ -1,13 +1,12 @@
 // The router key in a verified attest-pq bundle: its shape, and the mesh
 // leaf's signature over its key statement for this handshake's transcript.
 
-import { subtle } from "./crypto-env.js"
-import { base64UrlToBytes, bytesToBase64Url, constantTimeEqual } from "./base64.js"
+import { base64UrlToBytes, bytesToBase64Url } from "./base64.js"
 import { C8sVerifyError, fail } from "./errors.js"
 import { decodePEM } from "./pem.js"
 import { KEY_EK_BYTES, KEY_ID_BYTES, routerKeyStatement } from "./router-key.js"
 import { OID_MATCHED_WORKLOAD, parseMatchedWorkload } from "./workload.js"
-import { parseCertificate, verifyECDSASignature } from "./x509.js"
+import { fingerprintSHA256, parseCertificate, verifyECDSASignature } from "./x509.js"
 import type { AttestationBundle } from "./verify.js"
 
 /** A router key a handshake verified. */
@@ -20,7 +19,8 @@ export interface RouterKey {
 
 /**
  * Verify the bundle's `router_key` against the transcript the handshake
- * verified, with the mesh leaf that signed the identity proof. Returns the key
+ * verified, with the mesh leaf it verified (`verifiedLeafSha256`, hex). The
+ * bundle is read again here, so its leaf must match that fingerprint. Returns the key
  * and the leaf's router digest (empty for an unstamped leaf). Call it only
  * once every other check of the bundle passed. Fails `key_binding`, saying
  * which check failed.
@@ -28,6 +28,7 @@ export interface RouterKey {
 export async function verifyRouterKey(
   bundle: AttestationBundle,
   transcriptHash: Uint8Array,
+  verifiedLeafSha256: string,
 ): Promise<{ key: RouterKey; routerDigest: Uint8Array }> {
   const member: unknown = (bundle as { router_key?: unknown }).router_key
   if (member === undefined) {
@@ -45,11 +46,9 @@ export async function verifyRouterKey(
   const xwingEk = field(xwing_ek, "xwing_ek", KEY_EK_BYTES)
   const signature = field(proof, "proof")
 
-  // The identity proof verified with this leaf, the first block of ta_cert_pem.
   const [leafDer] = decodePEM(bundle.ta_cert_pem, "CERTIFICATE")
-  const leafHash = new Uint8Array(await subtle().digest("SHA-256", leafDer))
-  if (!constantTimeEqual(leafHash, base64UrlToBytes(bundle.identity_proof.leaf_sha256))) {
-    fail("key_binding", "router key: the bundle's leaf is not the one its identity proof names")
+  if ((await fingerprintSHA256(leafDer)) !== verifiedLeafSha256) {
+    fail("key_binding", "router key: the bundle's leaf is not the one the handshake verified")
   }
   const leaf = parseCertificate(leafDer)
   const statement = await routerKeyStatement(keyId, xwingEk, transcriptHash)

@@ -466,9 +466,10 @@ test("end-to-end: a router key, its record and senders", async () => {
     )
     assert.equal(otherRouter.ended, undefined)
 
-    // A record with a flipped key: nothing authenticates at the router.
+    // A record with a flipped key: nothing authenticates at the router. The
+    // flipped byte is in the ML-KEM seed, so the key still encapsulates.
     const ek = base64UrlToBytes(record.xwingEk)
-    ek[0] ^= 1
+    ek[1152] ^= 1
     await assert.rejects(
       openSender(
         {
@@ -544,6 +545,49 @@ test("end-to-end: a router key, its record and senders", async () => {
         name,
       )
     }
+
+    // A bundle that shows another leaf once the handshake verified one fails.
+    class Shifting extends C8sClient {
+      reads = 0
+      shiftAfter = Infinity
+      override async fetchAttestation<K extends { readonly ek: Uint8Array }>(
+        nonce: Uint8Array,
+        keyPair: K,
+        followDigests?: boolean,
+        routerKey?: boolean,
+      ) {
+        const bundle = await super.fetchAttestation(nonce, keyPair, followDigests, routerKey)
+        const pem = bundle.ta_cert_pem
+        const ca = pem.slice(pem.indexOf("-----BEGIN", 1))
+        Object.defineProperty(bundle, "ta_cert_pem", {
+          enumerable: true,
+          get: () => (++this.reads > this.shiftAfter ? ca : pem),
+        })
+        return bundle
+      }
+    }
+    const shiftingClient = () =>
+      new Shifting({
+        baseUrl,
+        measurements: DEMO_MEASUREMENTS,
+        requireFreshness: DEMO_REQUIRE_FRESHNESS,
+        meshCaPem,
+        routeDigests: [DEMO_ROUTE_DIGEST],
+        now,
+      })
+    const counting = shiftingClient()
+    await counting.connect({
+      routerKey: true,
+    })
+    const shifted = shiftingClient()
+    // The router key's check reads the leaf last.
+    shifted.shiftAfter = counting.reads - 1
+    await assert.rejects(
+      shifted.connect({
+        routerKey: true,
+      }),
+      keyBinding(/not the one the handshake verified/),
+    )
     for (const [name, value] of [
       [
         "a short key",

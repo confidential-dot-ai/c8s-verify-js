@@ -766,7 +766,7 @@ export class C8sClient {
       // A router_key the handshake did not ask for is not used.
       const routerKey =
         askRouterKey && bundle !== undefined
-          ? await verifyRouterKey(bundle, attestation.keyAgreementContext)
+          ? await verifyRouterKey(bundle, attestation.keyAgreementContext, attestation.cert.sha256)
           : undefined
       const sharedSecret = await xwingDecapsulate(keyPair, attestation.keyExchange.xwingCt)
       return {
