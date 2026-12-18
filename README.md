@@ -20,7 +20,7 @@ Browsers cannot inspect custom X.509 extensions for RA-TLS. Instead, `client.con
 
 An outer TLS terminator can relay traffic, but cannot read or forge it. Identity authentication is classical (ECDSA); recorded-traffic confidentiality is post-quantum (X-Wing: X25519 + ML-KEM-768 via `@noble/post-quantum`).
 
-- **Supported platforms:** `"snp"`, `"az-snp"`, `"tdx"`, `"az-tdx"`.
+- **Supported platforms:** `"snp"` (bare-metal AMD SEV-SNP) and `"tdx"` (bare-metal Intel TDX). Azure confidential VMs (`"az-snp"`, `"az-tdx"`) are not supported in this release and are refused.
 - **Revocation collateral is required on every verification:** WASM does no I/O and AMD KDS / Intel PCS omit CORS headers, so callers fetch collateral server-side or through a cache (`snpCrl`/`snpVlekCrl` on SNP, `tdxCollateral` on TDX). Transport needs no trust — the verifier checks vendor roots — and there is **zero grace past `nextUpdate`**.
 
 ## Library
@@ -33,7 +33,7 @@ Choose the entry point for your flow (existing `new C8sClient(options)` calls al
 | Verify with out-of-band pins (mesh CA and/or allowlist) | `createPinnedClient` | `"snp"` | [docs/verification.md](docs/verification.md#pinned-trust) |
 | Send on a shared session (no WASM; Cloudflare Workers) | `openHolder` (`@confidential.ai/c8s-verify/holder`) | — | [docs/sessions.md](docs/sessions.md#sharing-a-session-with-holders) |
 | Verify a serving TLS leaf (raw TLS transports only) | `client.attestLB()` | client's | [docs/attest-lb-and-evidence.md](docs/attest-lb-and-evidence.md#attesting-a-tls-connection-attest-lb) |
-| Verify bare hardware evidence or raw WASM envelopes | `verifySnpEvidence`, `verifyTdxEvidence`, `verifyAzureSnpEvidence`, `verifyAzureTdxEvidence`, `verifyEvidence` | explicit (`verifyEvidence`: `"snp"`) | [docs/attest-lb-and-evidence.md](docs/attest-lb-and-evidence.md#verifying-bare-evidence) |
+| Verify bare hardware evidence or raw WASM envelopes | `verifySnpEvidence`, `verifyTdxEvidence`, `verifyEvidence` | explicit (`verifyEvidence`: `"snp"`) | [docs/attest-lb-and-evidence.md](docs/attest-lb-and-evidence.md#verifying-bare-evidence) |
 
 ### Quick start
 
@@ -72,7 +72,7 @@ const res = await session.fetch("/health");
 console.log(session.attestation.trustClass, res.status, await res.text());
 ```
 
-On Intel TDX with `createPinnedClient`, set `platform: "tdx"` (or `"az-tdx"`), pass `tdxImage: parseImageManifest(manifestBytes)` instead of `measurements`, and pass `tdxCollateral` instead of `snpCrl`.
+On Intel TDX with `createPinnedClient`, set `platform: "tdx"`, pass `tdxImage: parseImageManifest(manifestBytes)` instead of `measurements`, and pass `tdxCollateral` instead of `snpCrl`.
 
 **Runtime notes:**
 - **Browsers:** require a secure context (HTTPS or localhost) and must serve `@confidential.ai/c8s-verify/wasm` at `./wasm/attestation_wasm_bg.wasm` relative to the JS bundle (or pass an explicit URL/module to `initVerifier`).

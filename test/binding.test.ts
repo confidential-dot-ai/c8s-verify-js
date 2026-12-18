@@ -30,7 +30,7 @@ import { extendRegister } from "../src/rtmr3.js"
 import { bytesToHex, hexToBytes } from "../src/base64.js"
 import { rtmr3_event, rtmr3_extend, rtmr3_seed } from "../src/wasm/attestation_wasm.js"
 import { collateralNeeded, initVerifier, verifyEnvelope } from "../src/wasm-loader.js"
-import type { Evidence } from "../src/hcl.js"
+import type { Evidence } from "../src/evidence-types.js"
 import {
   DEC_2026,
   HW_DIR,
@@ -328,15 +328,6 @@ test("binding pins the verifier could not enforce are refused upfront", async ()
       },
     },
     {
-      name: "hostDataBinding on az-snp",
-      opts: {
-        platform: "az-snp",
-        hostDataBinding: {
-          anchor: ANCHOR,
-        },
-      },
-    },
-    {
       name: "hostDataBinding and initDataHash",
       opts: {
         platform: "snp",
@@ -471,7 +462,9 @@ test("the binding helpers refuse malformed input", async () => {
     await assert.rejects(canonicalDigest(bad), code("invalid_request"), bad)
   }
   await assert.rejects(rtmr3Expected(ANCHOR, ["not a digest"]), code("invalid_request"))
-  await assert.rejects(launchFileDigest("sev", ANCHOR), code("invalid_request"))
+  for (const platform of ["sev", "az-snp", "az-tdx", "gcp-snp", "gcp-tdx"]) {
+    await assert.rejects(launchFileDigest(platform, ANCHOR), code("invalid_request"), platform)
+  }
   const partial = await parseJournal(`${JOURNAL}sha256:0123`)
   assert.deepEqual(partial.digests, manifest.journal_digests)
   assert.deepEqual(partial.skipped, ["sha256:0123"])

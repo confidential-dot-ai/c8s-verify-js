@@ -220,6 +220,29 @@ test("evidence naming a head the chain does not hold is refused", async () => {
   await assert.rejects(derive(f, at), deniedWith(/does not hold the head/))
 })
 
+test("evidence naming a platform this library does not route is refused", async () => {
+  const { at } = await recorded()
+  for (const platform of ["az-tdx", "az-snp", "gcp-tdx"]) {
+    const f = await served((name, body) => {
+      if (name !== "ca-evidence.json") {
+        return body
+      }
+      const e = JSON.parse(body)
+      const envelope = JSON.parse(Buffer.from(e.evidence, "base64").toString())
+      e.evidence = Buffer.from(JSON.stringify({ ...envelope, platform })).toString("base64")
+      return JSON.stringify(e)
+    })
+    await assert.rejects(
+      derive(f, at),
+      (e: unknown) =>
+        deniedWith(/unsupported platform/)(e) &&
+        (e as C8sVerifyError).cause instanceof C8sVerifyError &&
+        ((e as C8sVerifyError).cause as C8sVerifyError).code === "invalid_request",
+      platform,
+    )
+  }
+})
+
 test("evidence of a Trust Authority image the caller does not accept is refused", async () => {
   const { at } = await recorded()
   const other = (await taImages()).map((image) => ({

@@ -9,13 +9,15 @@ import { decodePEM } from "./pem.js"
 import {
   bytesToBase64,
   bytesToHex,
+  base64ToBytes,
   base64UrlToBytes,
   constantTimeEqual,
   hexToBytes,
 } from "./base64.js"
 import { C8sVerifyError, fail } from "./errors.js"
 import { CALLER_REGISTER_HEX, CANONICAL_REGISTER_HEX } from "./formats.js"
-import { snpReportVersion, toWasmEvidence, type Evidence } from "./hcl.js"
+import { validateNamedPlatform, validatePlatform } from "./platforms.js"
+import type { Evidence, SnpEvidence } from "./evidence-types.js"
 import {
   BINDING_ATTEST_LB,
   BINDING_ATTEST_PQ,
@@ -116,12 +118,12 @@ export interface VerifyPolicy {
    * the two are mutually exclusive.
    */
   measurements?: string[]
-  /** default "snp"; also "az-snp" | "az-tdx" | "tdx" (bare-metal Intel TDX) */
+  /** default "snp"; also "tdx" (bare-metal Intel TDX) */
   platform?: string
   /**
    * SEV-SNP processor generation ("milan" | "genoa" | "turin"), pinned out of
-   * band. `platform: "snp"` only — az-snp and TDX declare none, so a pin
-   * elsewhere would enforce nothing and is rejected rather than dropped.
+   * band. `platform: "snp"` only — TDX declares none, so a pin elsewhere
+   * would enforce nothing and is rejected rather than dropped.
    *
    * Optional: the verifier picks the VEK chain from the report, not from the
    * generation the response declares. A pin requires both the declared
@@ -223,8 +225,8 @@ export interface VerifyPolicy {
   /**
    * HOSTDATA as runtimemeasure binds it: SHA-256 of the launch file `anchor`,
    * or `anchorDigest` itself. A mismatch fails with `init_data_denied`.
-   * `platform: "snp"` only (the az-snp paravisor owns HOSTDATA); excludes
-   * `initDataHash`, which pins the same field.
+   * `platform: "snp"` only; excludes `initDataHash`, which pins the same
+   * field.
    */
   hostDataBinding?: BindingPin
   /**
@@ -243,8 +245,8 @@ export interface VerifyPolicy {
   /**
    * Expected init-data digest: SHA-256 hex of the init-data document the
    * guest carries, as `c8s verify --init-data` takes it. Compared against
-   * HOST_DATA on SNP, MRCONFIGID on TDX and vTPM PCR[8] on the Azure
-   * platforms (`init_data_denied` on a mismatch).
+   * HOST_DATA on SNP and MRCONFIGID on TDX (`init_data_denied` on a
+   * mismatch).
    */
   initDataHash?: string
   /**
@@ -286,7 +288,7 @@ export interface VerifyPolicy {
    * report whose reported TCB is below any component fails closed
    * (`tcb_denied`). Measurement pinning does not replace this: a genuine,
    * correctly-measured guest on unpatched platform firmware verifies without
-   * it. SNP platforms only ("snp" | "az-snp") — TDX has its own TCB model, so
+   * it. `platform: "snp"` only — TDX has its own TCB model, so
    * the pin is rejected elsewhere rather than silently dropped.
    */
   minTcb?: SnpMinTcb
@@ -393,9 +395,9 @@ export interface WasmVerifyResult {
   platform: string
   passed: boolean
   report_data_match: boolean | null
-  /** MRCONFIGID (bare TDX) or PCR[8] (az-tdx) against the init-data digest. */
+  /** TDX MRCONFIGID against the init-data digest. */
   init_data_match?: boolean | null
-  /** HOST_DATA (bare SNP) or PCR[8] (az-snp) against the init-data digest. */
+  /** SNP HOST_DATA against the init-data digest. */
   host_data_match?: boolean | null
   /** SNP launch digest against the accepted ones. */
   launch_digest_match?: boolean | null
@@ -535,25 +537,9 @@ function errMessage(e: unknown): string {
   return String((e as { message?: unknown })?.message ?? e)
 }
 
-/**
- * The TDX platform family, as c8s's `ratls.NormalizePlatform` defines it: the
- * bare-metal tag and the cloud-prefixed ones name one TEE, so every TDX-only
- * policy rule applies to all of them.
- *
- * Kept apart from the platform tags used elsewhere in this file, which must
- * stay exact — the tag picks how the verifier reads the evidence (bare DCAP
- * vs. the vTPM path), while the *policy class* must not depend on which cloud
- * stamped the evidence.
- * Conflating the two is how az-tdx used to escape the measurement policy
- * outright: its MRTD surfaces as `claims.launch_digest` and it carries
- * `platform_data.rtmr_*` exactly like bare TDX, yet an image tuple or an
- * RTMR[3] pin was refused as "not TDX" — leaving an az-tdx deployment on
- * MRTD-only policy with no pin available and no warning that the guest kernel
- * and rootfs went unmeasured.
- */
-const TDX_PLATFORMS = new Set(["tdx", "az-tdx", "gcp-tdx"])
+/** The platforms the TDX-only policy rules apply to. */
+const TDX_PLATFORMS = new Set(["tdx"])
 
-/** Whether a platform tag names Intel TDX, whatever the cloud prefix. */
 function isTdxPlatform(platform: string): boolean {
   return TDX_PLATFORMS.has(platform.trim().toLowerCase())
 }
@@ -565,26 +551,13 @@ const TDX_PLATFORM_LIST = [...TDX_PLATFORMS].map((p) => JSON.stringify(p)).join(
  * The platforms this library's SNP-only policy rules (minTcb, snpCrl) apply
  * to.
  */
-const SNP_PLATFORMS = new Set(["snp", "az-snp"])
+const SNP_PLATFORMS = new Set(["snp"])
 
 /** How the SNP-only policy rules name the platforms they accept. */
 const SNP_PLATFORM_LIST = [...SNP_PLATFORMS].map((p) => JSON.stringify(p)).join(" | ")
 
 function isSnpPlatform(platform: string): boolean {
   return SNP_PLATFORMS.has(platform.trim().toLowerCase())
-}
-
-/** The platform tags this library verifies, compared exactly. */
-const ROUTED_PLATFORMS = new Set(["snp", "az-snp", "tdx", "az-tdx"])
-
-/** Refuse a platform this library does not route, typed `invalid_request`. */
-export function validatePlatform(platform: string): void {
-  if (!ROUTED_PLATFORMS.has(platform)) {
-    fail(
-      "invalid_request",
-      `unsupported platform ${JSON.stringify(platform)}: want one of ${[...ROUTED_PLATFORMS].map((p) => JSON.stringify(p)).join(" | ")}`,
-    )
-  }
 }
 
 /** A NaN Date would pass every validity window and serialize as null. */
@@ -760,10 +733,9 @@ async function verifyHardware(
   verifiers: Verifiers,
   req: HardwareRequest,
 ): Promise<WasmVerifyResult> {
-  const evidence = req.platform === "snp" ? toWasmEvidence(req.evidence) : req.evidence
   const envelope = JSON.stringify({
     platform: req.platform,
-    evidence,
+    evidence: req.evidence,
   })
   const policies = policiesFor(req)
   let result: WasmVerifyResult
@@ -824,9 +796,16 @@ function outdatedCollateral(result: WasmVerifyResult): string[] {
     .map((c) => `collateral ${String(c?.name)} not current`)
 }
 
-/** The verified report's version: the SNP report's, 0 on TDX. */
+/** The verified report's version: the SNP report's (u32 LE at offset 0), 0 on TDX. */
 function reportVersionOf(platform: string, evidence: Evidence): number {
-  return isSnpPlatform(platform) ? snpReportVersion(evidence) : 0
+  if (!isSnpPlatform(platform)) {
+    return 0
+  }
+  const report = base64ToBytes((evidence as SnpEvidence).attestation_report)
+  if (report.length < 4) {
+    fail("verification_failed", "SNP report too short")
+  }
+  return new DataView(report.buffer, report.byteOffset, 4).getUint32(0, true)
 }
 
 /** The verdict fields that must be `true` for `req`. */
@@ -1315,7 +1294,7 @@ function bindingPins(
     if (platform !== "snp") {
       fail(
         "invalid_request",
-        `hostDataBinding requires platform "snp" (got ${JSON.stringify(platform)}): the az-snp paravisor owns HOSTDATA, and TDX has none`,
+        `hostDataBinding requires platform "snp" (got ${JSON.stringify(platform)}): TDX has no HOSTDATA`,
       )
     }
     if (initDataHash !== undefined) {
@@ -1458,7 +1437,7 @@ function validateGeneration(platform: string, generation: unknown): void {
   if (platform !== "snp") {
     fail(
       "invalid_request",
-      `generation requires platform "snp" (got ${JSON.stringify(platform)}): az-snp detects it from the report CPUID and TDX has no generation, so the pin could not be enforced`,
+      `generation requires platform "snp" (got ${JSON.stringify(platform)}): TDX has no generation, so the pin could not be enforced`,
     )
   }
 }
@@ -2139,6 +2118,9 @@ async function verifyBundle(
   const sentNonce = Uint8Array.from(nonce)
   const binding = bind(sentNonce)
   const fields = parseIdentityFields(bundle, binding)
+  // The policy, not the response, picks the verifier, but a response naming a
+  // platform this library refuses must not pass as the policy's.
+  validateNamedPlatform(bundle.platform)
   const declared = wantPlatform === "snp" ? bundle.generation : undefined
   const evidence = bundle.evidence
   const identity = await prepareIdentity(fields, binding, sentNonce, policy, warnings)
@@ -2378,15 +2360,10 @@ export interface VerifyEvidenceOptions {
   measurements?: string[]
   /**
    * raw bytes the freshness anchor must equal (e.g. SHA-384(pubkey ‖ nonce));
-   * when provided, a mismatch fails closed. For "snp" and "tdx" this is the
-   * hardware quote's report_data; for "az-snp"/"az-tdx" it is the vTPM
-   * quote's extraData.
+   * when provided, a mismatch fails closed: the hardware quote's report_data.
    */
   expectedReportData?: Uint8Array
-  /**
-   * default "snp"; set "az-snp"/"az-tdx" for full Azure vTPM verification, or
-   * "tdx" for bare-metal Intel TDX DCAP evidence
-   */
+  /** default "snp"; set "tdx" for bare-metal Intel TDX DCAP evidence */
   platform?: string
   /**
    * expected TDX RTMR[3] (96 hex chars), pinned out of band; a mismatch fails

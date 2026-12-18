@@ -18,7 +18,6 @@ import {
   requireVerified,
   validateCollateralPolicy,
   validatePins,
-  validatePlatform,
   validateRouteDigests,
   verifiersOf,
   verifyAttestationWith,
@@ -48,6 +47,7 @@ import type { RtmrPins } from "./pins.js"
 import type { BindingPin, Rtmr3Binding } from "./binding.js"
 import { validateCollateral, type TdxCollateral } from "./collateral.js"
 import { validateTdxTcbPolicy, type TdxTcbStatus } from "./tdx-tcb.js"
+import { validatePlatform } from "./platforms.js"
 import {
   parseImages,
   publishedPolicy,
@@ -80,13 +80,8 @@ export {
 } from "./verify.js"
 export {
   verifySnpEvidence,
-  verifyAzureSnpEvidence,
   verifyTdxEvidence,
-  verifyAzureTdxEvidence,
-  type AzureSnpEvidence,
-  type AzureTdxEvidence,
   type VerifySnpEvidenceOptions,
-  type VerifyAzureSnpEvidenceOptions,
   type VerifyTdxEvidenceOptions,
 } from "./evidence.js"
 export type {
@@ -139,7 +134,7 @@ export type { PublishedRoutes, RouteFloor } from "./routes.js"
 export { decodePEM, decodeOnePEM, encodePEM } from "./pem.js"
 export { generateNonce } from "./nonce.js"
 export { initVerifier, collateralNeeded, evaluateEnvelope, verifyEnvelope } from "./wasm-loader.js"
-export type { Evidence, SnpEvidence, AzSnpEvidence, AzTdxEvidence, TdxEvidence } from "./hcl.js"
+export type { Evidence, SnpEvidence, TdxEvidence } from "./evidence-types.js"
 export type { PreparedRequest, RequestInit, TunnelResponse } from "./tunnel.js"
 export type { Expect } from "./envelope.js"
 export type { SharedSession } from "./holder.js"

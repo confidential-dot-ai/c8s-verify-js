@@ -23,7 +23,7 @@ async function headerCode(file: string): Promise<string> {
 function calls(code: string): string[] {
   const found = []
   for (const m of code.matchAll(
-    /(?:new C8sClient|createPinnedClient|createPublishedClient|verifyEvidence|verify(?:Azure)?(?:Snp|Tdx)Evidence)\(/g,
+    /(?:new C8sClient|createPinnedClient|createPublishedClient|verifyEvidence|verify(?:Snp|Tdx)Evidence)\(/g,
   )) {
     let depth = 0
     let end = m.index + m[0].length - 1
@@ -58,7 +58,7 @@ async function docSources(): Promise<Record<string, string>> {
 
 function assertCollateral(file: string, found: string[]): void {
   for (const call of found) {
-    const tdx = /platform: "(az-)?tdx"|taImages|^verify(?:Azure)?TdxEvidence/.test(call)
+    const tdx = /platform: "tdx"|taImages|^verifyTdxEvidence/.test(call)
     const key = tdx ? "tdxCollateral" : "snpCrl"
     assert.match(call, new RegExp(`\\b${key}\\b`), `${file}: ${call}`)
   }

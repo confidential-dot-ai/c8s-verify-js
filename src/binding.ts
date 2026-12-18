@@ -16,6 +16,7 @@ import { initVerifier } from "./wasm-loader.js"
 import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes, utf8ToBytes } from "./base64.js"
 import { fail } from "./errors.js"
 import { CANONICAL_SHA256_DIGEST } from "./formats.js"
+import { validatePlatform } from "./platforms.js"
 
 /** The most digests a pin or a journal may list, as attestation-rs allows. */
 export const MAX_EXTENDS = 4096
@@ -185,7 +186,11 @@ export function hostData(anchor: string | Uint8Array): Promise<string> {
  * The digest (hex) a binding pin's `anchorDigest` holds for `anchor` on
  * `platform`: SHA-384 on TDX platforms, SHA-256 on SNP ones.
  */
-export function launchFileDigest(platform: string, anchor: string | Uint8Array): Promise<string> {
+export async function launchFileDigest(
+  platform: string,
+  anchor: string | Uint8Array,
+): Promise<string> {
+  validatePlatform(platform)
   return call(() => launch_file_digest(platform, bytesToBase64(anchorBytes(anchor))))
 }
 
