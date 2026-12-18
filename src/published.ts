@@ -60,6 +60,8 @@ const MAX_PAGE_BYTES = 16 << 20
 const MAX_PAGE_VALUES = 1024
 /** The mesh CA evidence: a quote and a certificate, tens of KiB. */
 const MAX_EVIDENCE_BYTES = 1 << 20
+/** Base64 of the longest DER ECDSA signature, with room for whitespace. */
+const MAX_SIGNATURE_CHARS = 256
 const SIGN_DOMAIN = utf8ToBytes("c8s-cds-chain-sign-v1\0")
 const ENTRY_DOMAIN = utf8ToBytes("c8s-cds-chain-entry-v1\0")
 const LABEL = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/
@@ -255,6 +257,10 @@ interface SignedEntry {
 
 /** Whether one of keys signed the entry's body (operatorauth.VerifyDetached). */
 async function signedBy(keys: Key[], entry: SignedEntry): Promise<boolean> {
+  // A DER ECDSA signature on the largest curve is under 150 bytes.
+  if (entry.sig.length > MAX_SIGNATURE_CHARS) {
+    return false
+  }
   const der = goBase64(entry.sig.trim(), STD_ALPHABET, true)
   if (der === undefined || der.length === 0) {
     return false

@@ -25,6 +25,15 @@ const ESCAPES: Record<string, string> = {
   t: "\t",
 }
 
+/** The string of UTF-16 code units, built a few thousand at a time. */
+function fromUnits(units: Uint16Array): string {
+  const parts: string[] = []
+  for (let k = 0; k < units.length; k += 4096) {
+    parts.push(String.fromCharCode(...units.subarray(k, k + 4096)))
+  }
+  return parts.join("")
+}
+
 const NUMBER = /-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?/y
 
 /**
@@ -68,34 +77,54 @@ export function parseStrictJson(bytes: Uint8Array, maxValues = Infinity): JsonVa
   }
 
   const string = (): string => {
-    i++ // opening quote
-    // Unescaped runs are kept as slices and joined once: a string built a
-    // character at a time costs tens of bytes per character.
-    const out: string[] = []
-    let run = i
+    const begin = ++i // past the opening quote
+    // Find the closing quote first. A string without escapes is one slice;
+    // one with escapes decodes into a buffer no longer than its source, so
+    // nothing is kept per character or per escape.
+    let close = begin
+    let escapes = false
+    while (close < text.length && text.charCodeAt(close) !== 0x22) {
+      if (text.charCodeAt(close) === 0x5c) {
+        escapes = true
+        close++
+      }
+      close++
+    }
+    if (!escapes) {
+      for (; i < close; i++) {
+        if (text.charCodeAt(i) < 0x20) {
+          syntax()
+        }
+      }
+      if (i >= text.length) {
+        syntax()
+      }
+      i++
+      return text.slice(begin, close)
+    }
+    const units = new Uint16Array(close - begin)
+    let n = 0
     for (;;) {
       if (i >= text.length) {
         syntax()
       }
       const c = text.charCodeAt(i)
       if (c === 0x22) {
-        out.push(text.slice(run, i))
         i++
-        return out.join("")
+        return fromUnits(units.subarray(0, n))
       }
       if (c < 0x20) {
         syntax()
       }
       if (c !== 0x5c) {
+        units[n++] = c
         i++
         continue
       }
-      out.push(text.slice(run, i))
       const e = text[i + 1]
       i += 2
       if (e !== undefined && e in ESCAPES) {
-        out.push(ESCAPES[e])
-        run = i
+        units[n++] = ESCAPES[e].charCodeAt(0)
         continue
       }
       if (e !== "u") {
@@ -114,12 +143,11 @@ export function parseStrictJson(bytes: Uint8Array, maxValues = Infinity): JsonVa
         if (low < 0xdc00 || low > 0xdfff) {
           throw new Error("unpaired Unicode surrogate")
         }
-        out.push(String.fromCharCode(unit, low))
-        run = i
+        units[n++] = unit
+        units[n++] = low
         continue
       }
-      out.push(String.fromCharCode(unit))
-      run = i
+      units[n++] = unit
     }
   }
 

@@ -10,26 +10,27 @@ export async function readCapped(res: Response, max: number): Promise<Uint8Array
     const body = new Uint8Array(await res.arrayBuffer())
     return body.length > max ? undefined : body
   }
+  // Copied into one buffer that at most doubles: a chunk is released once
+  // copied, so many small chunks cost no more than their bytes.
   const reader = res.body.getReader()
-  const chunks: Uint8Array[] = []
+  let buf = new Uint8Array(Math.min(max, 64 << 10))
   let length = 0
   for (;;) {
     const { done, value } = await reader.read()
     if (done) {
       break
     }
-    length += value.length
-    if (length > max) {
+    if (value.length > max - length) {
       await reader.cancel()
       return undefined
     }
-    chunks.push(value)
+    if (length + value.length > buf.length) {
+      const grown = new Uint8Array(Math.min(max, Math.max(buf.length * 2, length + value.length)))
+      grown.set(buf.subarray(0, length))
+      buf = grown
+    }
+    buf.set(value, length)
+    length += value.length
   }
-  const body = new Uint8Array(length)
-  let offset = 0
-  for (const chunk of chunks) {
-    body.set(chunk, offset)
-    offset += chunk.length
-  }
-  return body
+  return length === buf.length ? buf : buf.slice(0, length)
 }

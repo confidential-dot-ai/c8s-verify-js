@@ -128,12 +128,13 @@ test("an entry after the genesis is decoded only once its signature verifies", a
   await assert.rejects(derive(f), code("published_denied", /^entry 1: signature does not verify/))
 })
 
-test("dense JSON from a hostile router stays inside a 128 MB heap", () => {
-  // A parsed value costs far more than its bytes: without a value budget, a
-  // few MiB of {} exhausts this heap.
+test("hostile router answers within their caps stay inside a 128 MB heap", () => {
+  // Each answer fits its byte cap yet costs many times its size to hold if
+  // decoded naively: dense values, a signature of millions of DER elements,
+  // millions of escapes, and a body delivered one byte per read.
   const child = spawnSync(
     process.execPath,
-    ["--max-old-space-size=128", "--import", "tsx", join(HERE, "dense-json-child.ts")],
+    ["--max-old-space-size=128", "--import", "tsx", join(HERE, "hostile-heap-child.ts")],
     {
       encoding: "utf8",
       timeout: 120_000,
@@ -143,6 +144,9 @@ test("dense JSON from a hostile router stays inside a 128 MB heap", () => {
   assert.deepEqual(child.stdout.trim().split("\n"), [
     "page: published_denied a log page: JSON holds more than 1024 values",
     "evidence: published_denied the Trust Authority's evidence: JSON holds more than 256 values",
+    "signature: published_denied the chain's genesis is signed by none of the operator keys you trust",
+    "escapes: published_denied the chain's genesis is signed by none of the operator keys you trust",
+    "trickle: published_denied the Trust Authority's evidence: JSON document is empty or truncated",
   ])
 })
 

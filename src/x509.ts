@@ -279,6 +279,11 @@ function parseExtensions(der: Uint8Array, trailing: DERNode[]): Map<string, Uint
  * @param size curve component size in bytes
  */
 export function ecdsaDerToRaw(der: Uint8Array, size: number): Uint8Array {
+  // Two INTEGERs of at most size + 1 bytes under a SEQUENCE header: anything
+  // longer is refused before its children are read.
+  if (der.length > 2 * size + 9) {
+    throw new C8sVerifyError("invalid_cert", "malformed ECDSA signature")
+  }
   const seq = readTLV(der, 0)
   if (seq.tag !== TAG.SEQUENCE || seq.end !== der.length) {
     throw new C8sVerifyError("invalid_cert", "malformed ECDSA signature")
