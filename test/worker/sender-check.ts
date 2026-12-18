@@ -1,9 +1,10 @@
 // Run the Worker example's sealed path (examples/cloudflare-worker/tunnel-worker.ts,
 // with the sender entry point) inside workerd, the Cloudflare Workers runtime,
 // against the router's end of a router key (run via `npm run worker-check`).
-// It checks that requests reach the router sealed and come back opened, that
-// a 401 ends the sender without touching the stored record, and reports the
-// time one request takes in the Worker against a request that seals nothing.
+// It checks that an unsigned record is not used, that requests reach the
+// router sealed and come back opened, that a 401 ends the sender without
+// touching the stored record, and reports the time one request takes in the
+// Worker against a request that seals nothing.
 
 import assert from "node:assert/strict"
 import type { IncomingMessage, ServerResponse } from "node:http"
@@ -14,6 +15,7 @@ import { convertV4MiniflareOptions, Miniflare } from "miniflare"
 
 import { bytesToBase64Url } from "../../src/base64.js"
 import { cborEncode } from "../../src/cbor.js"
+import { signKeyRecord } from "../../src/router-key.js"
 import { RouterKeyServer } from "../../src/tunnel-server.js"
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), "..", "..")
@@ -49,14 +51,25 @@ async function main() {
     crypto.getRandomValues(new Uint8Array(16)),
     crypto.getRandomValues(new Uint8Array(32)),
   )
-  const record = {
-    version: 1,
+  const pair = (await crypto.subtle.generateKey(
+    {
+      name: "Ed25519",
+    },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair
+  const recordKey = bytesToBase64Url(
+    new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey)),
+  )
+  const unsigned = {
+    version: 1 as const,
     keyId: bytesToBase64Url(router.keyId),
     xwingEk: bytesToBase64Url(router.ek),
     routeDigests: [ROUTE],
     routerDigests: ["cd".repeat(32)],
     expiresAt: Math.floor(Date.now() / 1000) + 3600,
   }
+  const record = await signKeyRecord(unsigned, pair.privateKey)
   let forge401 = false
   const routed: string[] = []
   /** Milliseconds the router spent on each request it opened and answered. */
@@ -75,6 +88,7 @@ async function main() {
       kvNamespaces: ["KEYS"],
       bindings: {
         UPSTREAM_BASE_URL: "https://router.test",
+        RECORD_PUBLIC_KEY: recordKey,
       },
       outboundService: {
         node: async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
@@ -132,6 +146,14 @@ async function main() {
         body,
       })
 
+    // A record the refresher did not sign is not used.
+    await kv.put(KEY, JSON.stringify(unsigned))
+    const refused = await send("/")
+    assert.equal(((await refused.json()) as { error: string }).error, "record_invalid")
+    await waitFor(async () => (await kv.get(RETIRED)) !== null)
+    await kv.delete(KEY)
+    await kv.delete(RETIRED)
+
     // Before the refresher stored a record: answered without sealing anything.
     const missing = await send("/")
     assert.equal(missing.status, 503)
@@ -158,10 +180,15 @@ async function main() {
     // A newer record opens a new sender.
     await kv.put(
       KEY,
-      JSON.stringify({
-        ...record,
-        expiresAt: record.expiresAt + 1,
-      }),
+      JSON.stringify(
+        await signKeyRecord(
+          {
+            ...unsigned,
+            expiresAt: unsigned.expiresAt + 1,
+          },
+          pair.privateKey,
+        ),
+      ),
     )
     assert.equal((await send("/v1/echo", "again")).status, 200)
 

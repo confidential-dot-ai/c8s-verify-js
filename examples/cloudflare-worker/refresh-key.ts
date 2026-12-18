@@ -10,9 +10,10 @@
 // handshake persists the Trust Authority chain checkpoint in KV (`c8s:chain-floor`)
 // so subsequent runs refuse truncated or diverging chains, and replaces the
 // record with the single active route and router digest verified under the
-// chain's active operator keys.
+// chain's active operator keys. It signs each record with RECORD_SIGNING_KEY
+// and replaces a stored record that is not one it signed.
 
-import { createPublishedClient } from "@confidential.ai/c8s-verify";
+import { createPublishedClient, decodeOnePEM, signKeyRecord, verifyKeyRecord } from "@confidential.ai/c8s-verify";
 import { fetchIntelTdxCollateral } from "./collateral";
 import {
   CHAIN_FLOOR_KEY,
@@ -58,6 +59,15 @@ if (upstreamUrl === undefined) {
 }
 const upstream = upstreamUrl.toString();
 const workloadName = optionalEnv("ROUTER_WORKLOAD_NAME");
+// Extractable only so its JWK yields the public key the stored record is checked with.
+const signingKey = await crypto.subtle.importKey(
+  "pkcs8",
+  decodeOnePEM(env("RECORD_SIGNING_KEY"), "PRIVATE KEY"),
+  { name: "Ed25519" },
+  true,
+  ["sign"],
+);
+const recordKey = (await crypto.subtle.exportKey("jwk", signingKey)).x!;
 const accountId = encodeURIComponent(env("CF_ACCOUNT_ID"));
 const namespaceId = encodeURIComponent(env("KV_NAMESPACE_ID"));
 const kvUrl = (key: string) =>
@@ -112,7 +122,7 @@ async function handshake(): Promise<KeyRecord> {
     if (nextFloor !== undefined && (chainFloor === undefined || nextFloor.seq > chainFloor.seq)) {
       await kvPut(CHAIN_FLOOR_KEY, JSON.stringify(nextFloor));
     }
-    return session.keyRecord({ lifetimeSeconds: RECORD_LIFETIME_SECONDS });
+    return await signKeyRecord(session.keyRecord({ lifetimeSeconds: RECORD_LIFETIME_SECONDS }), signingKey);
   } finally {
     // Senders seal to the key; this process keeps no session.
     session.close();
@@ -126,5 +136,13 @@ await refresh({
   },
   store,
   handshake,
+  valid: async (raw) => {
+    try {
+      await verifyKeyRecord(JSON.parse(raw), { recordKey });
+      return true;
+    } catch {
+      return false;
+    }
+  },
   now: () => Date.now() / 1000,
 });
