@@ -184,6 +184,10 @@ a `C8sVerifyError` whose code is `identity_binding` and whose message is
 `attestation response omitted ta_cert_pem`. The v0.109.0 Go verifier reports
 `parse ta_cert_pem: no CERTIFICATE blocks found`.
 
+The tunnel record layer v2 that `session.fetch()` speaks first ships in C8s
+v0.141.0. Earlier routers attest, but answer every tunnel request with HTTP 400:
+`channel_error` with `details.sealed` false.
+
 The [historical test captures](test/fixtures/c8s-verify-v1/) use the older
 `c8s-verify/v1` envelope. Tests read them as recorded hardware evidence.
 

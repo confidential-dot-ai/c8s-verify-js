@@ -100,7 +100,7 @@ response against the test backend's expected status and body.
 | `route_denied` | The router applied a manifest outside your `routeDigests` pin set, or other than the one it publishes even after a re-fetch; during a rollout, connect again. |
 | `route_manifest_unavailable` with `details.status` 404 | Route publication is off on the router, or it has applied no manifest yet. |
 | `route_manifest_invalid` | The publication body is not a `{"manifest", "token"}` envelope, or exceeds 4 MiB. |
-| `channel_error` with `details.sealed` false and `details.status` 400 on every tunnel request | The router runs an earlier tunnel record layer; this client needs record layer v2 with timestamp-salted keys and sealed refusals. |
+| `channel_error` with `details.sealed` false and `details.status` 400 on every tunnel request | The router runs an earlier tunnel record layer; this client needs record layer v2 (C8s v0.141.0 or later) with timestamp-salted keys and sealed refusals. |
 | `channel_error` with `details.code` `request_replayed` | The router already accepted this request ID: an earlier copy was accepted, which does not mean it ran, and its response is lost. |
 | `channel_error` with `details.code` `request_expired` | The request's timestamp trails the newest the session accepted by 120 seconds or more; check the clocks of every holder of the session. |
 | `channel_error` with `details.code` `clock_skew` | The request's timestamp leads the router's clock by more than 60 seconds; the session now uses the router's clock, so requests sealed afterwards go through. A prepared request keeps its timestamp until the router's clock catches up. |
