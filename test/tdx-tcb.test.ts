@@ -17,11 +17,17 @@ import {
 import { enforceTdxTcb } from "../src/tdx-tcb.js"
 import { C8sVerifyError } from "../src/errors.js"
 import { generateNonce } from "../src/nonce.js"
-import type { Evidence } from "../src/hcl.js"
+import type { Evidence } from "../src/evidence-types.js"
 import { buildBundle } from "./helpers.js"
 import { heldCollateral } from "../src/collateral.js"
 import { collateralNeeded, evaluateEnvelope, verifyEnvelope } from "../src/wasm-loader.js"
-import { OCT_2026, pinClock, tdxCollateral, wasmVerify } from "./collateral.js"
+import {
+  OCT_2026,
+  outOfDateTdxEvidence,
+  pinClock,
+  tdxCollateral,
+  wasmVerify,
+} from "./collateral.js"
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures")
 
@@ -87,22 +93,19 @@ test("a TCB status outside the accepted set fails with tcb_denied", async (t) =>
 
 test("only an UpToDate TCB is accepted unless the policy lists more", async (t) => {
   pinClock(OCT_2026, t)
-  // An Azure TD whose TDX module Intel grades OutOfDate.
-  const { evidence: az } = JSON.parse(
-    await readFile(join(FIX, "az-tdx-evidence.json"), "utf8"),
-  ) as { evidence: Evidence }
+  const outOfDate = outOfDateTdxEvidence()
   const opts = {
-    platform: "az-tdx",
-    tdxCollateral: tdxCollateral("00806f050000"),
+    platform: "tdx",
+    tdxCollateral: tdxCollateral("b0c06f000000"),
   }
   await assert.rejects(
-    verifyEvidence(az, opts),
+    verifyEvidence(outOfDate, opts),
     (e: unknown) =>
       code("tcb_denied")(e) &&
       (e as C8sVerifyError).details.status === "OutOfDate" &&
       ((e as C8sVerifyError).details.failures as string[]).includes("tcb_status_accepted"),
   )
-  const r = await verifyEvidence(az, {
+  const r = await verifyEvidence(outOfDate, {
     ...opts,
     tdxTcbStatuses: ["UpToDate", "OutOfDate"],
   })
@@ -111,13 +114,11 @@ test("only an UpToDate TCB is accepted unless the policy lists more", async (t) 
 
 test("the verifier's own default accepts only an UpToDate TCB", async (t) => {
   pinClock(OCT_2026, t)
-  const { evidence: az } = JSON.parse(
-    await readFile(join(FIX, "az-tdx-evidence.json"), "utf8"),
-  ) as { evidence: Evidence }
+  const outOfDate = outOfDateTdxEvidence()
   const collateral = {
-    tdxCollateral: tdxCollateral("00806f050000"),
+    tdxCollateral: tdxCollateral("b0c06f000000"),
   }
-  await assert.rejects(wasmVerify("az-tdx", az, {}, collateral), (e: unknown) => {
+  await assert.rejects(wasmVerify("tdx", outOfDate, {}, collateral), (e: unknown) => {
     const { kind, failures, result } = e as {
       kind?: string
       failures: string[]
@@ -132,12 +133,12 @@ test("the verifier's own default accepts only an UpToDate TCB", async (t) => {
   })
   // evaluate reports the same verdict as a value, for reports only.
   const envelope = JSON.stringify({
-    platform: "az-tdx",
-    evidence: az,
+    platform: "tdx",
+    evidence: outOfDate,
   })
   const needed = JSON.parse(await collateralNeeded(envelope)) as string[]
   const held = JSON.stringify(heldCollateral(needed, collateral))
-  const report = JSON.parse(await evaluateEnvelope(envelope, '{"az-tdx":{}}', held))
+  const report = JSON.parse(await evaluateEnvelope(envelope, '{"tdx":{}}', held))
   assert.equal(report.passed, false)
   assert.equal(report.tcb_status_accepted, false)
 })
@@ -320,10 +321,10 @@ test("verifier answers that cannot be a sound verdict fail closed", async (t) =>
       verify: async (...args) =>
         JSON.stringify({
           ...(await real(...args)),
-          platform: "az-tdx",
+          platform: "snp",
         }),
       want: "verification_failed",
-      message: "unexpected platform az-tdx",
+      message: "unexpected platform snp",
     },
     {
       name: "a passing verdict without a TCB status",

@@ -4,7 +4,7 @@
 
 Report it privately through GitHub: on this repository's **Security** tab, click **Report a vulnerability** ([new advisory](https://github.com/confidential-dot-ai/c8s-verify-js/security/advisories/new)). Do not open a public issue.
 
-Include the library version or commit, the platform (`snp`, `az-snp`, `tdx`, `az-tdx`), the entry point you called, and the smallest input that shows the problem.
+Include the library version or commit, the platform (`snp` or `tdx`), the entry point you called, and the smallest input that shows the problem.
 
 ## What this library protects
 

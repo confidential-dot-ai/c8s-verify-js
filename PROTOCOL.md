@@ -27,10 +27,8 @@ The channel used to fetch the bundle (plain HTTPS) is **not trusted** — a mali
 TLS-terminating proxy may sit in front of the real LB. Verification is performed
 entirely on the returned payload:
 
-1. The LB returns **raw TEE evidence** (AMD SEV-SNP or Intel TDX, bare metal or
-   Azure vTPM-wrapped) whose hardware freshness anchor — `report_data` for the
-   bare platforms, the vTPM quote's `extraData` for the Azure ones — binds the
-   **complete key exchange** (the client's X-Wing encapsulation key and the
+1. The LB returns **raw TEE evidence** (bare-metal AMD SEV-SNP or Intel TDX)
+   whose hardware `report_data` binds the **complete key exchange** (the client's X-Wing encapsulation key and the
    LB's ciphertext), the session id, the client's nonce, the exact mesh leaf,
    and the issuing mesh CA.
 2. The client verifies the evidence **directly in the browser** with the
@@ -206,7 +204,7 @@ The [historical test captures](test/fixtures/c8s-verify-v1/) use the older
 ```jsonc
 {
   "version": "c8s/attest-pq/v1",
-  "platform": "snp",            // "snp" | "az-snp" | "az-tdx" | "tdx"
+  "platform": "snp",            // "snp" | "tdx"
   "generation": "genoa",        // declared AMD gen (milan|genoa|turin), must name the VEK chain the verifier used; empty for the other platforms
   "nonce": "<echoed b64url>",   // MUST equal the request nonce
   "evidence": {                 // attestation-rs SnpEvidence shape (std base64 fields)
@@ -258,8 +256,9 @@ All `b64url` fields are **unpadded** base64url (RFC 4648 §5 without `=`); the
 positive `INTEGER`s without redundant sign padding.
 
 The `evidence` object shape follows the bundle's `platform`: the block above
-shows bare `snp`; the vTPM (`az-snp`, `az-tdx`) and bare `tdx` shapes are
-specified in their sections below. Everything outside `evidence` (and the
+shows bare `snp`; the bare `tdx` shape is specified in its section below.
+Azure confidential VMs (`az-snp`, `az-tdx`) are not supported in this release
+and are refused. Everything outside `evidence` (and the
 binding recomputation) is platform-independent.
 
 The `version`, `ta_cert_pem`, `front_door_mode`, `xwing_ek`, `xwing_ct`,
@@ -389,8 +388,7 @@ and with no negotiation: a client and a router on different layouts fail
 verification, and the channel fails to open, with no version error.
 
 The 64-byte anchor is identical on every platform: SEV-SNP `report_data` and
-the TDX TD-quote `report_data` both carry 64 bytes natively, and the Azure vTPM
-platforms carry the same value in the TPM quote's `extraData` (see below).
+the TDX TD-quote `report_data` both carry 64 bytes natively.
 
 Most-stable fields come first so an implementation can reuse the hash state up
 to the per-session fields.
@@ -422,60 +420,6 @@ authentication.
 > fixed `report_data`; in that mode the client verifies the hardware signature +
 > measurement for real and exercises the binding math against the fixture's
 > recorded value.
-
-#### `platform: "az-snp"` (Azure Confidential VM, vTPM)
-
-Azure CVMs do not hand back a bare SNP report; the guest receives an **HCL report**
-(the SNP report wrapped by the paravisor, with the vTPM AK public key in its runtime
-data) plus a **vTPM quote**. The `evidence` object then has the attestation-rs
-`AzSnpEvidence` shape (base64url fields):
-
-```jsonc
-"evidence": {
-  "version": 1,
-  "hcl_report": "<base64url HCL report: header + 1184-byte SNP report + runtime data>",
-  "vcek":       "<base64url DER VCEK>",
-  "tpm_quote": {
-    "signature": "<hex RSA-2048 PKCS1v1.5 signature over message>",
-    "message":   "<hex TPMS_ATTEST: magic, extraData(=freshness anchor), PCR digest, ...>",
-    "pcrs":      ["<hex sha-256>", ... 24 entries]
-  }
-}
-```
-
-For az-snp the identity binding **moves out of the SNP `report_data` into the
-vTPM quote's `extraData`**. The SNP `report_data` instead binds the AK to the TEE
-(`report_data[..32] == SHA-256(runtime_data)`), and the quote, signed by that AK,
-carries the session binding. The client computes the binding specified above and
-passes it as `expected_report_data`; the verifier checks it against the quote's
-`extraData`. A passing `report_data_match`
-therefore proves the same freshness + key-binding property, now rooted in the AK
-rather than the bare report. `generation` is not required in the bundle for
-az-snp.
-
-The `generation` field, the bare-SNP `evidence.attestation_report`/`cert_chain`
-shape, and `platform: "az-snp"` are mutually exclusive with the bare-`snp` shape
-above: a bundle is one or the other.
-
-#### `platform: "az-tdx"` (Azure Confidential VM, Intel TDX)
-
-Same vTPM construction as az-snp — the `evidence` object has the attestation-rs
-`AzTdxEvidence` shape:
-
-```jsonc
-"evidence": {
-  "version": 1,
-  "hcl_report": "<base64url HCL report: header + TD report + runtime data>",
-  "td_quote":   "<base64url TD quote from Azure IMDS>",
-  "tpm_quote":  { "signature": "<hex>", "message": "<hex TPMS_ATTEST>", "pcrs": [ ... ] }
-}
-```
-
-The identity binding lives in the vTPM quote's `extraData` exactly as for
-az-snp: the client passes the computed binding as `expectedReportData` and the
-verifier checks it against the quote `extraData` after binding the AK to the
-TD (`td_report.report_data[..32] == SHA-256(runtime_data)`). `generation` is
-not applicable and is empty.
 
 #### `platform: "tdx"` (bare-metal Intel TDX)
 
@@ -581,8 +525,9 @@ evaluate(envelopeJson: string, policiesJson: string,
          collateralJson: string) -> Promise<string (JSON)> | throws
 ```
 
-`envelopeJson` is `{ "platform": "<snp|az-snp|tdx|az-tdx>", "evidence": { … } }`,
-the evidence object in the shapes above. `collateral_needed` lists the vendor
+`envelopeJson` is `{ "platform": "<snp|tdx>", "evidence": { … } }`,
+the evidence object in the shapes above. The JS layer refuses any other
+platform with `invalid_request` before calling the verifier. `collateral_needed` lists the vendor
 URLs whose responses the verifier needs: on SEV-SNP the AMD KDS CRL
 (`https://kdsintf.amd.com/vcek/v1/<product>/crl`, or `vlek` for a
 VLEK-signed report), and the VEK's own URL when the evidence carries no VEK;
@@ -602,13 +547,13 @@ attestation-rs `Policies` shape. The JS layer sends:
 {
   "<platform>": {
     "report_data": "<base64>",          // freshness anchor, when enforced
-    // SEV-SNP platforms
-    "host_data": "<base64 32 bytes>",   // initDataHash (PCR[8] on az-snp)
+    // SEV-SNP
+    "host_data": "<base64 32 bytes>",   // initDataHash
     "launch_digest": ["<base64 48 bytes>"],
     "min_tcb": { "bootloader": N, "tee": N, "snp": N, "microcode": N, "fmc"?: N },
     "host_data_binding": { "anchor" | "anchor_digest": "<base64>" },
-    // TDX platforms
-    "init_data": "<base64 32 bytes>",   // initDataHash (PCR[8] on az-tdx)
+    // TDX
+    "init_data": "<base64 32 bytes>",   // initDataHash
     "mrtd": ["<base64 48 bytes>"],
     "rtmr1": ["…"], "rtmr2": ["…"], "rtmr3": ["…"],
     "accepted_tcb_statuses": ["UpToDate"],
@@ -1060,7 +1005,7 @@ Pins that mirror `c8s verify` add `policy_history_absent`,
 `policy_history_unproven` (the client refused a `partial` verdict because
 `allowPartial` was not set),
 `init_data_denied` (the evidence commits another init-data digest: HOST_DATA
-on SNP, MRCONFIGID on TDX, vTPM PCR[8] on the Azure platforms) and
+on SNP, MRCONFIGID on TDX) and
 `sandbox_denied` (the leaf names another sandbox, none, or a malformed one).
 The hardware verifier adds `tcb_denied` (a TCB below `minTcb`, or a TDX TCB
 status outside `tdxTcbStatuses`), `collateral_denied` (a revoked certificate in the VEK or PCK chain,

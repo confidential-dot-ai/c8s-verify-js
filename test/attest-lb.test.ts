@@ -60,6 +60,18 @@ test("verifies an acme attest-lb bundle and reports the serving leaf to pin", as
   assert.equal("keyExchange" in r, false)
 })
 
+test("an attest-lb response naming a refused platform fails closed", async () => {
+  for (const platform of ["az-snp", "az-tdx", "gcp-tdx"]) {
+    const nonce = generateNonce()
+    const { bundle, meshCaPem } = await buildLBBundle(nonce, LEAF, { platform })
+    await assert.rejects(
+      verifyAttestLB(bundle, nonce, policy(meshCaPem)),
+      code("invalid_request"),
+      platform,
+    )
+  }
+})
+
 test("an observed serving leaf must be the one the bundle names", async () => {
   const nonce = generateNonce()
   const { bundle, meshCaPem } = await buildLBBundle(nonce, LEAF)

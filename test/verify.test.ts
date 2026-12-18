@@ -22,7 +22,11 @@ import { verifySnpEvidence, type SnpEvidence } from "../src/index.js"
 import { DEMO_MEASUREMENTS } from "../demo/config.js"
 import { buildBundle, loadFixtures, quoting as quotingRtmr3, TEST_ROUTE_DIGEST } from "./helpers.js"
 import { fixtureCollateral, OCT_2026, pinClock } from "./collateral.js"
-import { collateralNeeded, verifyEnvelope as verifyEnvelopeWasm } from "../src/wasm-loader.js"
+import {
+  collateralNeeded,
+  evaluateEnvelope,
+  verifyEnvelope as verifyEnvelopeWasm,
+} from "../src/wasm-loader.js"
 
 import {
   base64ToBytes,
@@ -44,7 +48,7 @@ import {
   mintSelfSigned,
   OID_15_DER,
 } from "./mint-cert.js"
-import type { Evidence } from "../src/hcl.js"
+import type { Evidence } from "../src/evidence-types.js"
 
 pinClock(OCT_2026)
 
@@ -783,7 +787,7 @@ test("verifyEvidence takes a generation pin on bare SNP only", async () => {
   await assert.rejects(
     () =>
       verifyEvidence(snpEvidence, {
-        platform: "az-snp",
+        platform: "tdx",
         generation: "genoa",
       }),
     (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
@@ -822,7 +826,7 @@ test("rejects a platform the verifier does not dispatch on", async () => {
   const nonce = generateNonce()
   const { bundle, meshCaPem } = await buildBundle(nonce)
   const { snpEvidence } = await loadFixtures()
-  for (const platform of ["sev", "gcp-tdx", "SNP", " snp", ""]) {
+  for (const platform of ["sev", "az-snp", "az-tdx", "gcp-tdx", "SNP", " snp", ""]) {
     await assert.rejects(
       () => verifyAttestation(bundle, nonce, policy(meshCaPem, { platform })),
       (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
@@ -839,6 +843,87 @@ test("rejects a platform the verifier does not dispatch on", async () => {
       platform,
     )
   }
+})
+
+// The WASM verifier still carries the Azure and GCP verifiers, so its raw
+// exports must refuse those platforms too.
+test("the raw verifier exports refuse a platform this library does not route", async () => {
+  const { snpEvidence } = await loadFixtures()
+  for (const platform of ["az-snp", "az-tdx", "gcp-tdx"]) {
+    const envelope = JSON.stringify({
+      platform,
+      evidence: snpEvidence,
+    })
+    const policies = JSON.stringify({
+      [platform]: {},
+    })
+    for (const call of [
+      () => collateralNeeded(envelope),
+      () => verifyEnvelopeWasm(envelope, policies, "[]"),
+      () => evaluateEnvelope(envelope, policies, "[]"),
+    ]) {
+      await assert.rejects(
+        call,
+        (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+        platform,
+      )
+    }
+  }
+  // The verifier refuses a repeated platform rather than reading the last one.
+  const repeated = `{"platform":"az-snp","evidence":${JSON.stringify(snpEvidence)},"platform":"snp"}`
+  for (const call of [
+    () => collateralNeeded(repeated),
+    () => verifyEnvelopeWasm(repeated, '{"snp":{}}', "[]"),
+    () => evaluateEnvelope(repeated, '{"snp":{}}', "[]"),
+  ]) {
+    await assert.rejects(call, /duplicate field `platform`/)
+  }
+})
+
+test("a response naming a refused platform fails closed", async () => {
+  for (const platform of ["az-snp", "az-tdx", "gcp-tdx"]) {
+    const nonce = generateNonce()
+    const { bundle, meshCaPem } = await buildBundle(nonce, { platform })
+    await assert.rejects(
+      () => verifyAttestation(bundle, nonce, policy(meshCaPem)),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+      platform,
+    )
+  }
+})
+
+// What the removed degraded mode accepted: an Azure HCL report (32-byte
+// header, then the SNP report) with its VCEK, under platform "snp".
+test("HCL-wrapped SNP evidence fails closed under the snp platform", async () => {
+  const { snpEvidence } = await loadFixtures()
+  const { attestation_report, cert_chain } = snpEvidence as SnpEvidence
+  const header = Buffer.alloc(32)
+  header.write("HCLA", 0, "latin1")
+  header.writeUInt32LE(2, 12)
+  const azure = {
+    version: 1,
+    hcl_report: Buffer.concat([header, Buffer.from(attestation_report, "base64")]).toString(
+      "base64url",
+    ),
+    vcek: cert_chain.vcek,
+    tpm_quote: {},
+  } as unknown as SnpEvidence
+  const notSnp = (e: unknown) => e instanceof C8sVerifyError && e.code === "verification_failed"
+  await assert.rejects(
+    () =>
+      verifyEvidence(azure, {
+        measurements: DEMO_MEASUREMENTS,
+      }),
+    notSnp,
+  )
+  await assert.rejects(
+    () =>
+      verifySnpEvidence(azure, {
+        measurements: DEMO_MEASUREMENTS,
+        snpCrl: fixtureCollateral().snpCrl,
+      }),
+    notSnp,
+  )
 })
 
 test("rejects an at that is not a valid Date", async () => {
@@ -1250,30 +1335,6 @@ test("reportVersion is the verified SNP report's version, and 0 on TDX", async (
   const { bundle, meshCaPem } = await buildBundle(nonce)
   assert.equal((await verifyAttestation(bundle, nonce, policy(meshCaPem))).reportVersion, 5)
 
-  const { evidence: azSnp } = JSON.parse(
-    await readFile(join(FIX, "az-snp-coco-bound.json"), "utf8"),
-  )
-  // The SNP report follows the 32-byte HCL header.
-  const want = Buffer.from(azSnp.hcl_report, "base64url").readUInt32LE(32)
-  const az = await verifyEvidence(azSnp, {
-    platform: "az-snp",
-  })
-  assert.equal(az.reportVersion, want)
-  // The HCL header's request type is unauthenticated, and the az-snp verifier
-  // does not read it; reading the version must not either.
-  const hcl = Buffer.from(azSnp.hcl_report, "base64url")
-  hcl.writeUInt32LE(3, 12)
-  const odd = await verifyEvidence(
-    {
-      ...azSnp,
-      hcl_report: hcl.toString("base64url"),
-    },
-    {
-      platform: "az-snp",
-    },
-  )
-  assert.equal(odd.reportVersion, want)
-
   const tdx = await verifyEvidence(await tdxEvidence(), {
     platform: "tdx",
     tdxImage: TDX_IMAGE,
@@ -1476,56 +1537,6 @@ test("TDX specific-cluster verdict without the tuple keeps the prominent warning
   assert.ok(!r2.warnings.some((w) => w.includes("not platform-complete")))
 })
 
-// The completeness rule follows the TEE, not the cloud prefix. az-tdx evidence
-// surfaces MRTD as claims.launch_digest and carries the same RTMR registers, so
-// an az-tdx deployment-class verdict on an MRTD-only policy leaves the guest
-// kernel and rootfs unmeasured exactly as bare TDX would — and used to pass
-// silently, with no pin even accepted to close the gap.
-test("an az-tdx deployment-class verdict is held to the same image-completeness rule", async () => {
-  const azTdxEvidence = JSON.parse(
-    await readFile(join(FIX, "az-tdx-evidence.json"), "utf8"),
-  ).evidence
-  const nonce = generateNonce()
-  const leaf = await stampedLeaf(await stampFor("sglang-dev"))
-  const { bundle } = await buildBundle(nonce, {
-    leaf,
-    evidence: azTdxEvidence,
-    platform: "az-tdx",
-  })
-  const azMrtd =
-    "024a32b070383331181619fa387cb4d55d1e38879f989933055ccad5bc2db795d1737b66205949d15469dc8c1ba7ab7b"
-  const base = {
-    measurements: [azMrtd],
-    platform: "az-tdx",
-    allowlist: await readAllowlistBytes(),
-  }
-  await assert.rejects(
-    () => verifyAttestationWith(transcriptBound, bundle, nonce, base),
-    (e: unknown) => e instanceof C8sVerifyError && e.code === "measurement_incomplete",
-  )
-
-  // And the tuple that closes the gap is now accepted rather than refused as
-  // "not TDX" — the registers are all-zero on the recorded fixture.
-  const nonce2 = generateNonce()
-  const { bundle: bundle2 } = await buildBundle(nonce2, {
-    leaf,
-    evidence: azTdxEvidence,
-    platform: "az-tdx",
-  })
-  const zero = "00".repeat(48)
-  const r = await verifyAttestationWith(transcriptBound, bundle2, nonce2, {
-    ...base,
-    measurements: undefined,
-    tdxImage: {
-      mrtd: azMrtd,
-      rtmr1: zero,
-      rtmr2: zero,
-    },
-  })
-  assert.equal(r.trustClass, "deployment-class")
-  assert.deepEqual(r.rtmrsPinned, [`1:${zero}`, `2:${zero}`])
-})
-
 // ---------------------------------------------------------------------------
 // The declared SNP generation
 // ---------------------------------------------------------------------------
@@ -1648,7 +1659,7 @@ test("the declared generation accepts its VLEK chain", async () => {
 test("a generation pin on a platform that has no generation is refused", async () => {
   const nonce = generateNonce()
   const { bundle, meshCaPem } = await buildBundle(nonce)
-  for (const platform of ["az-snp", "tdx", "az-tdx"]) {
+  for (const platform of ["tdx"]) {
     await assert.rejects(
       () =>
         verifyAttestation(
