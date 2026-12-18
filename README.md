@@ -77,7 +77,7 @@ On Intel TDX with `createPinnedClient`, set `platform: "tdx"` (or `"az-tdx"`), p
 **Runtime notes:**
 - **Browsers:** require a secure context (HTTPS or localhost) and must serve `@confidential.ai/c8s-verify/wasm` at `./wasm/attestation_wasm_bg.wasm` relative to the JS bundle (or pass an explicit URL/module to `initVerifier`).
 - **Cloudflare Workers:** pass the imported WASM module to `initVerifier(wasm)` once, or use `@confidential.ai/c8s-verify/holder` with no WASM.
-- **Router compatibility:** `session.fetch()` requires tunnel record layer v2; routers on v1 answer every tunnel request with HTTP 400.
+- **Router compatibility:** `session.fetch()` requires tunnel record layer v2 (C8s v0.141.0 or later); older routers answer every tunnel request with HTTP 400.
 
 ## Trust boundary and defaults
 

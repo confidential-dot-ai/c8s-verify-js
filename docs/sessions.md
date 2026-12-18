@@ -19,7 +19,7 @@ for (let r = await reader.read(); !r.done; r = await reader.read()) {
 - **Cancellation:** pass `{ signal }` to abort the request or an in-progress body read (rejects with `signal.reason`). Cancelling `res.body` cancels the outer response.
 - **Routing and limits:** `path` must start with `/`. Pass `headers` as a plain record or `[name, value][]` (`Headers` instances throw `invalid_request`). If headers omit `Host`, `session.fetch()` adds the base URL's host (with non-default port); pass `Host` to target another virtual host on the same router. Multiple/empty `Host`, an `Upgrade` header, a path not starting with `/`, or a sealed request over 8 MiB throws `invalid_request` before sending.
 - **Channel binding:** `session.exporter` exposes the 32-byte exporter (also forwarded to backends as `X-C8s-Exporter`) for binding application tokens to the exact attested channel.
-- **Router version:** requires tunnel record layer v2; routers on v1 answer every tunnel request with HTTP 400 (`channel_error`, `details.sealed: false`).
+- **Router version:** requires tunnel record layer v2 (C8s v0.141.0 or later); older routers answer every tunnel request with HTTP 400 (`channel_error`, `details.sealed: false`).
 
 ## Lifetimes and ending
 
