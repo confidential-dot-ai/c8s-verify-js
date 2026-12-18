@@ -1,8 +1,12 @@
 // The Worker example's request path (examples/cloudflare-worker/forward.ts)
-// against a sender of a stub router's key.
+// against a sender of a stub router's key, and its handler (tunnel-worker.ts)
+// against a stub KV.
 
 import { test } from "node:test"
 import assert from "node:assert/strict"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+import { build } from "esbuild"
 
 import {
   DEFAULT_MAX_UPLOAD_BYTES,
@@ -10,7 +14,7 @@ import {
   forward,
   type DigestRefusal,
 } from "../examples/cloudflare-worker/forward.js"
-import { rotateAt, toHex } from "../examples/cloudflare-worker/key-store.js"
+import { KEY_KEY, RETIRED_KEY, rotateAt, toHex } from "../examples/cloudflare-worker/key-store.js"
 import type { Refusal } from "../src/envelope.js"
 import { openSender } from "../src/sender.js"
 import { bytesToBase64Url } from "../src/base64.js"
@@ -401,4 +405,72 @@ test("the refresher replaces a record before it expires", () => {
     }),
     NOW + 3600 - 12 * 60,
   )
+})
+
+/** The Worker's fetch handler, bundled with the sender entry point from the source tree. */
+async function workerFetch(): Promise<
+  (
+    request: Request,
+    env: unknown,
+    ctx: { waitUntil(p: Promise<unknown>): void },
+  ) => Promise<Response>
+> {
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..")
+  const bundle = await build({
+    entryPoints: [join(root, "examples", "cloudflare-worker", "tunnel-worker.ts")],
+    bundle: true,
+    format: "esm",
+    platform: "neutral",
+    alias: {
+      "@confidential.ai/c8s-verify/sender": join(root, "src", "sender.ts"),
+    },
+    write: false,
+  })
+  const source = Buffer.from(bundle.outputFiles[0].text).toString("base64")
+  return (await import(`data:text/javascript;base64,${source}`)).default.fetch
+}
+
+test("the Worker reports a record it cannot open again once a KV write failed", async () => {
+  const fetchHandler = await workerFetch()
+  const kv = new Map<string, string>()
+  kv.set(
+    KEY_KEY,
+    JSON.stringify({
+      version: 1,
+      keyId: "k",
+      routeDigests: ["ab".repeat(32)],
+      routerDigests: [""],
+      expiresAt: NOW + 3600,
+    }),
+  )
+  let failPuts = 1
+  const env = {
+    UPSTREAM_BASE_URL: "https://lb.test",
+    KEYS: {
+      get: (key: string) => Promise.resolve(kv.get(key) ?? null),
+      put: (key: string, value: string) => {
+        if (failPuts-- > 0) {
+          return Promise.reject(new Error("KV unavailable"))
+        }
+        kv.set(key, value)
+        return Promise.resolve()
+      },
+    },
+  }
+  const request = async () => {
+    const pending: Promise<unknown>[] = []
+    const res = await fetchHandler(new Request("https://worker.test/"), env, {
+      waitUntil: (p) => void pending.push(p),
+    })
+    await Promise.allSettled(pending)
+    return errorOf(res)
+  }
+  assert.deepEqual(await request(), [503, "record_invalid"])
+  assert.equal(kv.has(RETIRED_KEY), false)
+  assert.deepEqual(await request(), [503, "record_invalid"])
+  assert.deepEqual(JSON.parse(kv.get(RETIRED_KEY)!), {
+    keyId: "k",
+    expiresAt: NOW + 3600,
+    code: "record_invalid",
+  })
 })

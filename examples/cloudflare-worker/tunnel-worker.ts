@@ -34,10 +34,15 @@ async function sender(env: Env, ctx: ExecutionContext): Promise<{ raw: string; s
     try {
       current.sender = openSender(JSON.parse(raw), { baseUrl: env.UPSTREAM_BASE_URL });
     } catch {
-      ctx.waitUntil(retire(env, raw, "record_invalid"));
+      // Reported below.
     }
   }
-  return current.sender === undefined ? unavailable("record_invalid") : current;
+  if (current.sender === undefined) {
+    // On every request, so a failed KV write is retried; signal() writes only a change.
+    ctx.waitUntil(retire(env, raw, "record_invalid"));
+    return unavailable("record_invalid");
+  }
+  return current;
 }
 
 /** Tell the refresher to replace the record `raw`, when it names one. */
