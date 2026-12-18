@@ -143,10 +143,14 @@ export function parseCertificate(der: Uint8Array, maxBytes = MAX_CERTIFICATE_BYT
   if (cert.tag !== TAG.SEQUENCE) {
     throw new C8sVerifyError("invalid_cert", "certificate is not a SEQUENCE")
   }
-  const [tbs, sigAlg, sigValue] = readChildren(der, cert)
-  if (!tbs || !sigAlg || !sigValue) {
-    throw new C8sVerifyError("invalid_cert", "certificate missing top-level fields")
+  if (cert.end !== der.length) {
+    throw new C8sVerifyError("invalid_cert", "certificate has trailing bytes")
   }
+  const certChildren = readChildren(der, cert)
+  if (certChildren.length !== 3) {
+    throw new C8sVerifyError("invalid_cert", "certificate must have exactly three top-level fields")
+  }
+  const [tbs, sigAlg, sigValue] = certChildren
 
   const tbsChildren = readChildren(der, tbs)
   let i = 0
@@ -187,6 +191,9 @@ export function parseCertificate(der: Uint8Array, maxBytes = MAX_CERTIFICATE_BYT
   const sigAlgOID = sigAlgParts[0] ? decodeOID(sigAlgParts[0].content) : ""
   if (sigValue.tag !== TAG.BIT_STRING) {
     throw new C8sVerifyError("invalid_cert", "signatureValue is not a BIT STRING")
+  }
+  if (sigValue.content.length < 1 || sigValue.content[0] !== 0) {
+    throw new C8sVerifyError("invalid_cert", "signatureValue BIT STRING must have 0 unused bits")
   }
   const signatureDER = sigValue.content.subarray(1)
 
@@ -448,14 +455,11 @@ function permitsCertSign(cert: Certificate): boolean {
  * certificate allowed to have signed it, and that both are within their
  * validity windows at `at`. Throws C8sVerifyError on any failure.
  *
- * A valid signature alone is not a chain. The responder chooses every byte of
- * the served certificate bundle, so without the issuer checks below "signed
- * by" degenerates to "some certificate signed this one": emitting one
- * self-signed certificate twice makes the leaf its own CA, and everything the
- * chain is meant to vouch for — the matched-workload stamp above all — becomes
- * attacker-chosen. Go's `CheckSignatureFrom` enforces the constraint half of
- * this and `Verify` the name half, which is why the c8s server has no such
- * hole; the rules are restated here rather than inherited.
+ * These issuer checks are defence in depth: on a live attestation handshake,
+ * the hardware-bound transcript and the leaf-key proof authenticate the chain.
+ * Enforcing cA=TRUE, keyCertSign, subject/issuer byte equality, and distinct
+ * tbsCertificate bytes mirrors Go's `CheckSignatureFrom` and `Verify` so that
+ * chain verification fails closed even when called standalone.
  */
 export async function verifySignedBy(
   child: Certificate,
@@ -503,7 +507,7 @@ export async function verifySignedBy(
     }
   }
 
-  if (constantTimeEqual(child.der, issuer.der)) {
+  if (constantTimeEqual(child.tbs, issuer.tbs)) {
     throw new C8sVerifyError(
       "cert_chain",
       "leaf and CA are the same certificate: a certificate cannot vouch for itself",
@@ -547,7 +551,8 @@ export async function verifySignedBy(
 }
 
 /**
- * Parse a leaf + CA from DER and verify the chain link.
+ * Parse a leaf + CA from DER and verify the chain link. With no pin,
+ * REPORTDATA authenticates the CA, not this function.
  */
 export async function verifyCertChain(
   leafDer: Uint8Array,

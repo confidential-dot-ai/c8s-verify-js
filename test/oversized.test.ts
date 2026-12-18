@@ -239,17 +239,17 @@ test("an attest-lb or attest-pq answer past 1 MiB is refused without reading the
   }
 })
 
-test("PEM decoding is linear in BEGIN lines that never end", () => {
+test("PEM decoding is linear in BEGIN lines that never end and refuses truncation", () => {
   // The lazy regex this replaced rescanned the rest of the input from every
   // BEGIN line: minutes for this input, which now takes milliseconds.
   const input = "-----BEGIN PUBLIC KEY-----\n".repeat(50_000)
   const started = performance.now()
-  assert.deepEqual(decodePEM(input, "PUBLIC KEY"), [])
+  assert.throws(() => decodePEM(input, "PUBLIC KEY"), code("invalid_cert", /truncated PEM/))
   assert.ok(performance.now() - started < 1000)
-  // A complete block before an unterminated BEGIN still decodes.
+  // An unterminated BEGIN after a complete block is also refused.
   const both =
     "-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n-----BEGIN PUBLIC KEY-----\n"
-  assert.deepEqual(decodePEM(both, "PUBLIC KEY"), [new Uint8Array([0, 0, 0])])
+  assert.throws(() => decodePEM(both, "PUBLIC KEY"), code("invalid_cert", /truncated PEM/))
 })
 
 test("a certificate over 64 KiB from unauthenticated bytes is refused before it is parsed", () => {

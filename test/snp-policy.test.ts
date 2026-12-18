@@ -35,6 +35,7 @@ const base = {
   platform: "snp",
   measurements: DEMO_MEASUREMENTS,
   snpCrl: snpCrl("genoa"),
+  allowUnpinned: true,
 }
 
 // --- minTcb: the floor is enforced against the verified TCB ---
@@ -268,6 +269,7 @@ test("a pinned generation must be the one the VEK chains to", async () => {
   const opts = {
     platform: "snp",
     snpCrl: snpCrl("genoa"),
+    allowUnpinned: true,
   }
   assert.equal(
     (

@@ -57,6 +57,7 @@ test("supplied collateral reports the evaluated TCB status", async (t) => {
     platform: "tdx",
     tdxImage: TDX_IMAGE,
     tdxCollateral: collateral(),
+    allowUnpinned: true,
   })
   assert.deepEqual(r.tdxTcb, {
     status: "UpToDate",
@@ -71,6 +72,7 @@ test("without collateral verification fails with collateral_required", async (t)
     verifyEvidence(await evidence(), {
       platform: "tdx",
       tdxImage: TDX_IMAGE,
+      allowUnpinned: true,
     }),
     (e: unknown) =>
       code("collateral_required")(e) &&
@@ -86,6 +88,7 @@ test("a TCB status outside the accepted set fails with tcb_denied", async (t) =>
       tdxImage: TDX_IMAGE,
       tdxCollateral: collateral(),
       tdxTcbStatuses: ["SWHardeningNeeded", "OutOfDate"],
+      allowUnpinned: true,
     }),
     (e: unknown) => code("tcb_denied")(e) && (e as C8sVerifyError).details.status === "UpToDate",
   )
@@ -97,6 +100,7 @@ test("only an UpToDate TCB is accepted unless the policy lists more", async (t) 
   const opts = {
     platform: "tdx",
     tdxCollateral: tdxCollateral("b0c06f000000"),
+    allowUnpinned: true,
   }
   await assert.rejects(
     verifyEvidence(outOfDate, opts),
@@ -150,6 +154,7 @@ test("expired collateral fails with collateral_denied", async (t) => {
       platform: "tdx",
       tdxImage: TDX_IMAGE,
       tdxCollateral: collateral(),
+      allowUnpinned: true,
     }),
     (e: unknown) =>
       code("collateral_denied")(e) &&
@@ -166,6 +171,7 @@ test("collateral inside attestation-rs's grace window fails with collateral_deni
       platform: "tdx",
       tdxImage: TDX_IMAGE,
       tdxCollateral: collateral(),
+      allowUnpinned: true,
     }),
     (e: unknown) =>
       code("collateral_denied")(e) &&
@@ -196,6 +202,7 @@ test("forged collateral fails as not genuine", async (t) => {
         platform: "tdx",
         tdxImage: TDX_IMAGE,
         tdxCollateral: c,
+        allowUnpinned: true,
       }),
       code("verification_failed"),
     )
@@ -349,6 +356,7 @@ test("verifier answers that cannot be a sound verdict fail closed", async (t) =>
           platform: "tdx",
           tdxImage: TDX_IMAGE,
           tdxCollateral: collateral(),
+          allowUnpinned: true,
         },
       ),
       (e: unknown) => code(c.want)(e) && (e as Error).message.includes(c.message),

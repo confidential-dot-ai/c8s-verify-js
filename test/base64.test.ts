@@ -7,6 +7,7 @@ import {
   base64ToBytes,
   bytesToBase64Url,
   base64UrlToBytes,
+  strictBase64UrlToBytes,
   bytesToHex,
   hexToBytes,
   concatBytes,
@@ -122,6 +123,24 @@ test("hex accepts a 0x prefix and rejects malformed input", () => {
   assert.deepEqual(hexToBytes("0xdeadbeef"), hexToBytes("deadbeef"))
   assert.throws(() => hexToBytes("abc"), /odd length/)
   assert.throws(() => hexToBytes("zz"), /invalid characters/)
+  assert.throws(() => hexToBytes("1g"), /invalid characters/)
+  assert.throws(() => hexToBytes("0z"), /invalid characters/)
+  assert.throws(() => hexToBytes("a "), /invalid characters/)
+})
+
+test("strictBase64UrlToBytes enforces canonical unpadded base64url", () => {
+  for (const [plain, b64] of RFC4648) {
+    const url = b64.replace(/=+$/, "")
+    assert.equal(bytesToUtf8(strictBase64UrlToBytes(url)), plain)
+  }
+  // Reject padding, whitespace, std alphabet, invalid length, and non-zero trailing bits.
+  assert.throws(() => strictBase64UrlToBytes("Zm8="), /invalid character/)
+  assert.throws(() => strictBase64UrlToBytes("Zm9v YmF"), /invalid character/)
+  assert.throws(() => strictBase64UrlToBytes("Zm9v\nYmF"), /invalid character/)
+  assert.throws(() => strictBase64UrlToBytes("ab+/"), /invalid character/)
+  assert.throws(() => strictBase64UrlToBytes("A"), /invalid length/)
+  assert.throws(() => strictBase64UrlToBytes("AB"), /non-zero trailing bits/)
+  assert.throws(() => strictBase64UrlToBytes("AAB"), /non-zero trailing bits/)
 })
 
 test("constantTimeEqual treats two empty arrays as equal", () => {

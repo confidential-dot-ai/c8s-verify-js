@@ -134,3 +134,31 @@ export class C8sVerifyError extends Error {
 export function fail(code: C8sErrorCode, message: string, opts?: C8sErrorOptions): never {
   throw new C8sVerifyError(code, message, opts)
 }
+
+/**
+ * Format an untrusted wire value for an error message: JSON-quoted and
+ * truncated to at most `maxChars` characters so control characters and
+ * oversized strings stay bounded in logs and errors.
+ */
+export function quoteWire(value: unknown, maxChars = 128): string {
+  if (typeof value === "string") {
+    const truncated = value.length > maxChars
+    const quoted = JSON.stringify(truncated ? value.slice(0, maxChars) : value)
+    if (!truncated && quoted.length <= maxChars + 2) {
+      return quoted
+    }
+    let end = Math.min(quoted.length - 1, maxChars)
+    let backslashes = 0
+    for (let i = end - 1; i >= 1 && quoted[i] === "\\"; i--) {
+      backslashes++
+    }
+    if (backslashes % 2 === 1) {
+      end--
+    }
+    return `${quoted.slice(0, end)}…"`
+  }
+  if (value === null || typeof value === "boolean" || typeof value === "number") {
+    return String(value)
+  }
+  return Array.isArray(value) ? "<array>" : `<${typeof value}>`
+}

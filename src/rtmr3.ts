@@ -4,7 +4,7 @@
 
 import { sha384 } from "@noble/hashes/sha2.js"
 import { bytesToHex, hexToBytes, utf8ToBytes } from "./base64.js"
-import { fail } from "./errors.js"
+import { fail, quoteWire } from "./errors.js"
 import { CANONICAL_SHA256_DIGEST } from "./formats.js"
 
 /** The most measured policies a node may report. */
@@ -53,7 +53,7 @@ function requirePolicyDigest(entry: unknown): string {
   if (typeof entry !== "string" || !CANONICAL_SHA256_DIGEST.test(entry)) {
     fail(
       "rtmr3_denied",
-      `measured policy list is malformed: ${JSON.stringify(entry)} is not a canonical sha256:<64 lowercase hex> digest`,
+      `measured policy list is malformed: ${quoteWire(entry)} is not a canonical sha256:<64 lowercase hex> digest`,
     )
   }
   return entry

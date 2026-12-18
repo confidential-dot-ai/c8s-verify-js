@@ -453,3 +453,67 @@ test("a recorded RA-TLS certificate still parses with the stricter rules", async
     assert.ok(haystack.includes(Buffer.from(value)), `extnValue for ${oid} is not verbatim`)
   }
 })
+
+test("parseCertificate rejects trailing bytes, extra outer fields, and non-zero signature unused bits", async () => {
+  const { leafPem, meshCaPem } = await loadFixtures()
+  const leafDer = decodePEM(leafPem)[0]
+  const caDer = decodePEM(meshCaPem)[0]
+
+  // Trailing byte after outer SEQUENCE.
+  const trailing = new Uint8Array(leafDer.length + 1)
+  trailing.set(leafDer)
+  assert.throws(
+    () => parseCertificate(trailing),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_cert",
+  )
+  await assert.rejects(
+    verifyCertChain(new Uint8Array([...caDer, 0x00]), caDer),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_cert",
+  )
+
+  // Outer SEQUENCE with 4 children instead of 3.
+  const name = SEQ()
+  const validity = SEQ(UTC("260101000000Z"), UTC("270101000000Z"))
+  const spki = SEQ(SEQ(T(0x06, [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01])), T(0x03, [0x00, 0x04]))
+  const tbs = SEQ(T(0xa0, INT(2)), INT(1), SEQ(), name, validity, name, spki)
+  const fourChildren = new Uint8Array(SEQ(tbs, SEQ(), T(0x03, [0x00, 0x30, 0x00]), T(0x05)))
+  assert.throws(
+    () => parseCertificate(fourChildren),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "invalid_cert" &&
+      e.message.includes("three top-level fields"),
+  )
+
+  // Non-zero unused-bits octet on signatureValue BIT STRING.
+  const badUnusedBits = new Uint8Array(SEQ(tbs, SEQ(), T(0x03, [0x01, 0x30, 0x00])))
+  assert.throws(
+    () => parseCertificate(badUnusedBits),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "invalid_cert" &&
+      e.message.includes("0 unused bits"),
+  )
+})
+
+test("verifySignedBy rejects distinct DER wrappers that share the same tbsCertificate", async () => {
+  const { meshCaPem } = await loadFixtures()
+  const ca = parseCertificate(decodePEM(meshCaPem)[0])
+  // Construct a synthetic certificate copy whose der differs (different signature bytes)
+  // while tbs is byte-identical to the CA's tbs.
+  const altDer = ca.der.slice()
+  altDer[altDer.length - 1] ^= 0xff
+  const sameTbs = {
+    ...ca,
+    der: altDer,
+  }
+  await assert.rejects(
+    verifySignedBy(sameTbs, ca, {
+      at: new Date("2026-10-14T00:00:00Z"),
+    }),
+    (e: unknown) =>
+      e instanceof C8sVerifyError &&
+      e.code === "cert_chain" &&
+      e.message.includes("cannot vouch for itself"),
+  )
+})

@@ -106,3 +106,14 @@ test("routerDigest refuses a damaged stamp and missing certificates", async () =
   await assert.rejects(routerDigest("", meshCaPem), isError("invalid_cert"))
   await assert.rejects(routerDigest(taCertPem, ""), isError("invalid_cert"))
 })
+
+test("routerDigest refuses a leaf that asserts basicConstraints cA=TRUE", async () => {
+  const { caDer, caKeyPem, meshCaPem } = await loadFixtures()
+  const caLeaf = mintLeaf(caDer, caKeyPem, {
+    extensions: [
+      basicConstraintsExt(true),
+      extension(OID_15_DER, encodeMatchedWorkload("router", "7", DIGEST)),
+    ],
+  })
+  await assert.rejects(routerDigest(caLeaf.leafPem + meshCaPem, meshCaPem), isError("cert_chain"))
+})

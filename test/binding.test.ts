@@ -81,7 +81,7 @@ function code(c: string, failure?: string) {
 }
 
 test("the hardware vector verifies offline at its capture time", async () => {
-  const r = await verifyEvidence(EVIDENCE, BASE)
+  const r = await verifyEvidence(EVIDENCE, PINNED)
   assert.equal(r.reportDataMatch, true)
   assert.equal(r.tdxTcb?.status, "UpToDate")
   assert.equal(r.tdxTcb?.fmspc, "70a06d070000")
@@ -91,7 +91,7 @@ test("the hardware vector verifies offline at its capture time", async () => {
 
 test("the hardware vector's collateral expires: the clock pin is what keeps it current", async (t) => {
   pinClock(new Date("2027-12-04T10:00:00Z"), t)
-  await assert.rejects(verifyEvidence(EVIDENCE, BASE), code("collateral_denied"))
+  await assert.rejects(verifyEvidence(EVIDENCE, PINNED), code("collateral_denied"))
 })
 
 test("an RTMR[3] binding pin holds for the anchor and the quoted digests", async () => {
@@ -378,6 +378,7 @@ test("a HOSTDATA binding pin the report does not commit fails with init_data_den
       verifyEvidence(genoa.evidence, {
         platform: "snp",
         snpCrl: snpCrl("genoa"),
+        allowUnpinned: true,
         hostDataBinding,
       }),
       code("init_data_denied", "host_data_binding_match"),
@@ -397,6 +398,7 @@ test("a HOSTDATA binding pin the verifier reports held verifies", async (t) => {
   const opts: VerifyEvidenceOptions = {
     platform: "snp",
     snpCrl: snpCrl("genoa"),
+    allowUnpinned: true,
   }
   await assert.rejects(
     verifyEvidence(genoa.evidence, {

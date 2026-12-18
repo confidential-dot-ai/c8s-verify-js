@@ -22,9 +22,9 @@ export function decodePEM(pem: string, label = "CERTIFICATE"): Uint8Array[] {
     }
     const body = start + begin.length
     const stop = pem.indexOf(end, body)
-    // No END after this BEGIN is none after any later BEGIN either.
+    // A BEGIN without a matching END is a truncated or damaged PEM input.
     if (stop < 0) {
-      return out
+      throw new C8sVerifyError("invalid_cert", `truncated PEM ${label} block: missing ${end}`)
     }
     try {
       out.push(base64ToBytes(pem.slice(body, stop)))
