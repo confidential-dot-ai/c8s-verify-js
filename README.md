@@ -21,7 +21,7 @@ Browsers cannot inspect custom X.509 extensions for RA-TLS. Instead, `client.con
 An outer TLS terminator can relay traffic, but cannot read or forge it. Identity authentication is classical (ECDSA); recorded-traffic confidentiality is post-quantum (X-Wing: X25519 + ML-KEM-768 via `@noble/post-quantum`).
 
 - **Supported platforms:** `"snp"`, `"az-snp"`, `"tdx"`, `"az-tdx"`.
-- **Revocation collateral is required on every verification:** WASM does no I/O and AMD KDS / Intel PCS omit CORS headers, so callers fetch collateral server-side or through a cache (`snpCrl`/`snpVlekCrl` on SNP, `tdxCollateral` on TDX). Transport needs no trust — the verifier checks vendor roots — and there is **zero grace past `nextUpdate`**.
+- **Revocation collateral is required on every verification:** WASM does no I/O and AMD KDS / Intel PCS omit CORS headers, so callers fetch collateral server-side or through a cache (`snpCrl`/`snpVlekCrl` on SNP, `tdxCollateral` on TDX). Transport needs no trust — the verifier checks vendor roots — and there is **zero grace past `nextUpdate`**, except in the raw `verifyEnvelope`/`evaluateEnvelope`, which keep `attestation-rs`'s 7-day grace (see [Raw WASM entry points](docs/attest-lb-and-evidence.md#raw-wasm-entry-points)).
 
 ## Library
 

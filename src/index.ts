@@ -458,6 +458,10 @@ export class C8sClient {
     // refusing an anchorless client here means the misconfiguration surfaces
     // at construction, not at the first connection.
     const hasPem = typeof opts.meshCaPem === "string" && opts.meshCaPem.trim() !== ""
+    // Dropping it would silently turn the client deployment-class.
+    if (opts.meshCaPem !== undefined && !hasPem) {
+      fail("invalid_request", "meshCaPem is set but empty or not a string")
+    }
     const hasAllowlist = opts.allowlist !== undefined && opts.allowlist.length > 0
     if (!hasPem && !hasAllowlist && this.taImages === undefined) {
       throw new C8sVerifyError(

@@ -407,6 +407,19 @@ test("a null identity_proof is an identity_binding failure on both endpoints", a
   await assert.rejects(client.attestLB(LEAF), code("identity_binding"))
 })
 
+test("a served certificate block that is not base64 is an invalid_cert failure", async () => {
+  const nonce = generateNonce()
+  const { bundle, meshCaPem } = await buildBundle(nonce)
+  const damaged = {
+    ...bundle,
+    ta_cert_pem: bundle.ta_cert_pem.replace(
+      "-----BEGIN CERTIFICATE-----\n",
+      "-----BEGIN CERTIFICATE-----\n\t",
+    ),
+  }
+  await assert.rejects(verifyAttestation(damaged, nonce, policy(meshCaPem)), code("invalid_cert"))
+})
+
 test("an identity_proof field that throws is an identity_binding failure", async () => {
   const nonce = generateNonce()
   const { bundle, meshCaPem } = await buildBundle(nonce)

@@ -102,7 +102,7 @@ async function main() {
     external: ["node:*", "*.wasm"],
     write: false,
   })
-  const genesisPage = await hostileGenesisPage(25_000)
+  const genesisPage = await hostileGenesisPage(11_000)
   const recorded: Record<string, string> = {
     "/log?from=0": await read("log-from-0.json"),
     "/log?from=4": await read("log-from-4.json"),
@@ -113,7 +113,7 @@ async function main() {
   }
   const cases: Case[] = [
     {
-      name: `a ${(genesisPage.length / 2 ** 20).toFixed(1)} MiB genesis of 25000 keys no pinned key signed`,
+      name: `a ${(genesisPage.length / 2 ** 20).toFixed(1)} MiB genesis of 11000 keys no pinned key signed`,
       trust: "published",
       serve: (path, res) =>
         Promise.resolve(plain(res, path === "/log?from=0" ? genesisPage : undefined)),
@@ -121,11 +121,25 @@ async function main() {
       message: /genesis is signed by none of the operator keys you trust/,
     },
     {
+      name: "a log page that redirects",
+      trust: "published",
+      serve: (path, res) =>
+        Promise.resolve(
+          void res
+            .writeHead(302, {
+              location: `https://elsewhere.test${PREFIX}${path}`,
+            })
+            .end(),
+        ),
+      code: "published_denied",
+      message: /log\?from=0 returned HTTP 302/,
+    },
+    {
       name: "a log page that never ends",
       trust: "published",
       serve: async (path, res) => (path === "/log?from=0" ? endless(res) : plain(res, undefined)),
       code: "published_denied",
-      message: /more than 16777216 bytes/,
+      message: /more than 4259840 bytes/,
     },
     {
       name: "CA evidence that never ends",
