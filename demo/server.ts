@@ -364,6 +364,12 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         caDer,
         hexToBytes(DEMO_ROUTE_DIGEST),
         leafKeyPem,
+        body.router_key === true
+          ? {
+              keyId: routerKey.keyId,
+              xwingEk: routerKey.ek,
+            }
+          : undefined,
       )
       const { requestSecret } = await deriveSession(
         sharedSecret,

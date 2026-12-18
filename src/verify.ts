@@ -38,6 +38,12 @@ import {
 } from "./workload.js"
 import { requireTdxImage, type TdxImage } from "./manifest.js"
 import {
+  decodeRouterKey,
+  verifyRouterKey,
+  type RouterKey,
+  type RouterKeyMember,
+} from "./router-key-proof.js"
+import {
   enforceTdxTcb,
   validateTdxTcbPolicy,
   type TdxTcbResult,
@@ -469,6 +475,12 @@ export interface AttestationResult extends EvidenceResult {
   keyAgreementContext: Uint8Array
   /** The decoded, echo-checked key exchange: our ek, the server's ct, the session id. */
   keyExchange: KeyExchangeEcho
+  /**
+   * The router key, when verification asked for it (`{ routerKey: true }`):
+   * committed by report_data and signed by the mesh leaf. `routerDigest` is
+   * the leaf stamp's allowlist digest, empty for an unstamped leaf.
+   */
+  routerKey?: { key: RouterKey; routerDigest: Uint8Array }
   /** The front-door credential model the endpoint committed into the verified transcript. */
   frontDoorMode: string
   /**
@@ -1632,7 +1644,7 @@ function parseIdentityFields(bundle: AttestationBundle, binding: HandshakeBindin
  * digest: the attest-pq key exchange, or the attest-lb serving leaf.
  */
 type HandshakeBinding =
-  | { version: typeof BINDING_ATTEST_PQ; keyExchange: KeyExchangeEcho }
+  | { version: typeof BINDING_ATTEST_PQ; keyExchange: KeyExchangeEcho; routerKey?: RouterKeyMember }
   | { version: typeof BINDING_ATTEST_LB; servingLeafSha256: Uint8Array; frontDoorMode: string }
 
 function transcriptOf(
@@ -1663,6 +1675,7 @@ function transcriptOf(
     leafDer,
     caDer,
     routeDigest,
+    binding.routerKey,
   )
 }
 
@@ -1947,14 +1960,18 @@ async function verifyWorkloadPolicy(
  * @param expectedXwingEk the X-Wing encapsulation key WE sent; the bundle must
  *   echo it exactly. Omit only when re-verifying a saved bundle offline, where
  *   the result is not a freshness or key-binding proof for this caller.
+ * @param options `routerKey: true` when the request asked for the router key:
+ *   the transcript then commits the bundle's `router_key`, report_data must
+ *   match it, and the result carries the key.
  */
 export function verifyAttestation(
   bundle: AttestationBundle,
   nonce: Uint8Array,
   policy: VerifyPolicy,
   expectedXwingEk?: Uint8Array,
+  options?: { routerKey?: boolean },
 ): Promise<AttestationResult> {
-  return verifyAttestationWith(WASM, bundle, nonce, policy, expectedXwingEk)
+  return verifyAttestationWith(WASM, bundle, nonce, policy, expectedXwingEk, options)
 }
 
 /** {@link verifyAttestation} over the given hardware verifiers. */
@@ -1964,33 +1981,50 @@ export async function verifyAttestationWith(
   nonce: Uint8Array,
   policy: VerifyPolicy,
   expectedXwingEk?: Uint8Array,
+  options?: { routerKey?: boolean },
 ): Promise<AttestationResult> {
   let keyExchange!: KeyExchangeEcho
-  const { transcript, verdict } = await verifyBundle(
+  let member: RouterKeyMember | undefined
+  const { transcript, leaf, verdict } = await verifyBundle(
     verifiers,
     bundle,
     nonce,
     policy,
     (sentNonce) => {
       keyExchange = decodeKeyExchange(bundle, sentNonce, expectedXwingEk)
+      // Read once: the transcript commits exactly the key the proof check and the caller see.
+      member =
+        options?.routerKey === true
+          ? decodeRouterKey((bundle as { router_key?: unknown }).router_key)
+          : undefined
       return {
         version: BINDING_ATTEST_PQ,
         keyExchange,
+        routerKey: member,
       }
     },
     expectedXwingEk !== undefined,
   )
+  if (member !== undefined && verdict.reportDataMatch !== true) {
+    fail(
+      "report_data_mismatch",
+      "the router key is committed only by report_data, which this verification did not match",
+    )
+  }
   return {
     ...verdict,
     keyAgreementContext: transcript,
     keyExchange,
+    ...(member !== undefined && {
+      routerKey: await verifyRouterKey(member, transcript, leaf),
+    }),
   }
 }
 
 /** An attest-lb verdict: everything an attest-pq one carries except the key exchange. */
 export interface LBAttestationResult extends Omit<
   AttestationResult,
-  "keyAgreementContext" | "keyExchange"
+  "keyAgreementContext" | "keyExchange" | "routerKey"
 > {
   /**
    * Lowercase hex SHA-256 of the serving TLS leaf the evidence binds. The
@@ -2129,7 +2163,7 @@ function decodeServingLeaf(
   }
 }
 
-type BundleVerdict = Omit<AttestationResult, "keyAgreementContext" | "keyExchange">
+type BundleVerdict = Omit<AttestationResult, "keyAgreementContext" | "keyExchange" | "routerKey">
 
 /**
  * The checks both handshakes share. `bind` decodes the handshake-specific
@@ -2145,7 +2179,7 @@ async function verifyBundle(
   policy: VerifyPolicy,
   bind: (sentNonce: Uint8Array) => HandshakeBinding,
   live: boolean,
-): Promise<{ transcript: Uint8Array; verdict: BundleVerdict }> {
+): Promise<{ transcript: Uint8Array; leaf: Certificate; verdict: BundleVerdict }> {
   const { pins, generation, routeDigests } = validatePolicy(policy)
   const { registers } = pins
   const { rtmr3 } = registers
@@ -2308,6 +2342,7 @@ async function verifyBundle(
   }
   return {
     transcript: identity.transcript,
+    leaf: identity.chain.leaf,
     verdict,
   }
 }
