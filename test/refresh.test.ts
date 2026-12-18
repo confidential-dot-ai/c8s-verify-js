@@ -4,7 +4,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { refresh } from "../examples/cloudflare-worker/refresh.js"
+import { recordSigner, refresh } from "../examples/cloudflare-worker/refresh.js"
 import { bytesToBase64Url } from "../src/base64.js"
 import { signKeyRecord, verifyKeyRecord } from "../src/router-key.js"
 import {
@@ -283,18 +283,16 @@ test("refresh replaces a stored record the record check refuses, and keeps one i
     true,
     ["sign", "verify"],
   )) as CryptoKeyPair
-  const recordKey = new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey))
-  const valid = async (raw: string) => {
-    try {
-      await verifyKeyRecord(JSON.parse(raw), {
-        recordKey,
-        now: () => NOW + 60,
-      })
-      return true
-    } catch {
-      return false
-    }
-  }
+  const signer = await recordSigner(
+    new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey)),
+    verifyKeyRecord,
+    () => NOW + 60,
+  )
+  assert.equal(
+    signer.publicKey,
+    bytesToBase64Url(new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey))),
+  )
+  const { valid } = signer
   const real = (expiresAt: number) => ({
     ...record(),
     version: 1 as const,
@@ -302,7 +300,7 @@ test("refresh replaces a stored record the record check refuses, and keeps one i
     xwingEk: bytesToBase64Url(new Uint8Array(1216).fill(9)),
     expiresAt,
   })
-  const kept = await signKeyRecord(real(NOW + 3600), pair.privateKey)
+  const kept = await signKeyRecord(real(NOW + 3600), signer.signingKey)
   const { r, calls } = refresher(
     {
       [KEY_KEY]: kept,
@@ -322,6 +320,7 @@ test("refresh replaces a stored record the record check refuses, and keeps one i
   for (const [name, value] of [
     ["an over-long record", await signKeyRecord(real(NOW + 10 * 365 * 86400), pair.privateKey)],
     ["an unsigned record", real(NOW + 3600)],
+    ["a value that is not JSON", "{"],
     ["a record signed by another key", await signKeyRecord(real(NOW + 3600), otherKey)],
     [
       "an altered record",

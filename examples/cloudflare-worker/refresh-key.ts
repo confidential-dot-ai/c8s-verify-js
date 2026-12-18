@@ -24,7 +24,7 @@ import {
   type KeyRecord,
 } from "./key-store";
 import { OPERATOR_KEYS_PEM, TA_IMAGES_JSON } from "./pins";
-import { refresh } from "./refresh";
+import { recordSigner, refresh } from "./refresh";
 
 /** How long any one request may take. */
 const TIMEOUT_MS = 15_000;
@@ -65,15 +65,12 @@ const kvUrl = (key: string) =>
   `https://api.cloudflare.com/client/v4/accounts/${accountId}` +
   `/storage/kv/namespaces/${namespaceId}/values/${encodeURIComponent(key)}`;
 const auth = { authorization: `Bearer ${env("CF_API_TOKEN")}` };
-// Extractable only so its JWK yields the public key the stored record is checked with.
-const signingKey = await crypto.subtle.importKey(
-  "pkcs8",
+const now = () => Date.now() / 1000;
+const { signingKey, valid } = await recordSigner(
   decodeOnePEM(env("RECORD_SIGNING_KEY"), "PRIVATE KEY"),
-  { name: "Ed25519" },
-  true,
-  ["sign"],
+  verifyKeyRecord,
+  now,
 );
-const recordKey = (await crypto.subtle.exportKey("jwk", signingKey)).x!;
 
 async function kv(method: "GET" | "DELETE", key: string): Promise<string | undefined> {
   const res = await fetchNoRedirect(kvUrl(key), { method, headers: auth });
@@ -136,13 +133,6 @@ await refresh({
   },
   store,
   handshake,
-  valid: async (raw) => {
-    try {
-      await verifyKeyRecord(JSON.parse(raw), { recordKey });
-      return true;
-    } catch {
-      return false;
-    }
-  },
-  now: () => Date.now() / 1000,
+  valid,
+  now,
 });

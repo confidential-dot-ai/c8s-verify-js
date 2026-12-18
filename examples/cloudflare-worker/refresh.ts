@@ -51,6 +51,38 @@ export async function refresh(r: Refresher): Promise<Outcome> {
   return outcome;
 }
 
+/** The library's verifyKeyRecord, passed in so that this file imports only key-store.ts. */
+type VerifyRecord = (record: unknown, options: { recordKey: string; now: () => number }) => Promise<unknown>;
+
+/**
+ * The refresher's record key from the PKCS8 bytes of RECORD_SIGNING_KEY: the key it signs with,
+ * its public half as RECORD_PUBLIC_KEY takes it, and the {@link Refresher.valid} check of a stored record.
+ */
+export async function recordSigner(
+  pkcs8: Uint8Array,
+  verify: VerifyRecord,
+  now: () => number,
+): Promise<{ signingKey: CryptoKey; publicKey: string; valid: (raw: string) => Promise<boolean> }> {
+  // Extractable only so its JWK yields the public half.
+  const signingKey = await crypto.subtle.importKey("pkcs8", new Uint8Array(pkcs8), { name: "Ed25519" }, true, ["sign"]);
+  const { x } = await crypto.subtle.exportKey("jwk", signingKey);
+  if (x === undefined) {
+    throw new Error("config_invalid: RECORD_SIGNING_KEY has no public key");
+  }
+  return {
+    signingKey,
+    publicKey: x,
+    valid: async (raw) => {
+      try {
+        await verify(JSON.parse(raw), { recordKey: x, now });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+  };
+}
+
 /** `signal` when it is about the stored record; a signal about another record is stale. */
 function aboutRecord(record: KeyRecord | undefined, signal: Signal | undefined): Signal | undefined {
   return record !== undefined && signal?.keyId === record.keyId && signal.expiresAt === record.expiresAt
