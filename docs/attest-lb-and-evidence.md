@@ -21,7 +21,7 @@ const verdict = await client.attestLB(observedLeafSha256); // optional 32-byte U
 ```
 
 - **Mandatory leaf pinning:** the verdict attests a leaf hash, so it can be cached and shared across processes. Every application TLS connection **must** compare its peer certificate against `verdict.servingLeafSha256` and fail closed on mismatch.
-- **Not safe over certificate-blind `fetch()`:** browser and Cloudflare Workers `fetch()` cannot inspect peer certificates. Running `attestLB()` without peer-cert pinning verifies only the returned evidence and does not protect application traffic against a TLS-terminating MITM. Certificate-blind clients needing an attested channel should use `connect()` (`attest-pq`) or a shared-session holder.
+- **Not safe over certificate-blind `fetch()`:** browser and Cloudflare Workers `fetch()` cannot inspect peer certificates. Running `attestLB()` without peer-cert pinning verifies only the returned evidence and does not protect application traffic against a TLS-terminating MITM. Certificate-blind clients needing an attested channel should use `connect()` (`attest-pq`) when they can run the handshake, or a [router key](sessions.md#sending-to-the-router-key) when they cannot: senders seal to it with `openSender` and its record holds public values only. A shared-session holder suits a party that already holds a verified session (see [Session or router key](sessions.md#session-or-router-key)).
 - **Front-door modes:** only `ta` and `acme` are accepted. `webpki` is rejected because the host sees the serving key and could terminate TLS outside the TEE with the same leaf.
 
 ### Cloudflare Workers WASM initialization
