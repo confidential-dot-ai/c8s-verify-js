@@ -15,7 +15,8 @@ for (let r = await reader.read(); !r.done; r = await reader.read()) {
 }
 ```
 
-- **Reading bodies:** `session.fetch()` resolves once status and headers authenticate. Read via `res.body` (`ReadableStream<Uint8Array>`), `await res.bytes()`, or `await res.text()`. Truncated responses error the stream with `channel_error` even after earlier bytes were delivered.
+- **Reading bodies:** `session.fetch()` resolves once status and headers authenticate. Read via `res.body` (`ReadableStream<Uint8Array>`), `await res.bytes()`, or `await res.text()`. Truncated responses error the stream with `channel_error` even after earlier bytes were delivered. Act on a streamed body only after it ends without error.
+- **Traffic shape:** The tunnel hides content, not shape. Request lengths, response frame lengths (one per backend write, so roughly one per streamed token), timing, and the session or key ID are visible to the TLS terminator and the network. Padding is planned.
 - **Cancellation:** pass `{ signal }` to abort the request or an in-progress body read (rejects with `signal.reason`). Cancelling `res.body` cancels the outer response.
 - **Routing and limits:** `path` must start with `/`. Pass `headers` as a plain record or `[name, value][]` (`Headers` instances throw `invalid_request`). If headers omit `Host`, `session.fetch()` adds the base URL's host (with non-default port); pass `Host` to target another virtual host on the same router. Multiple/empty `Host`, an `Upgrade` header, a path not starting with `/`, or a sealed request over 8 MiB throws `invalid_request` before sending.
 - **Channel binding:** `session.exporter` exposes the 32-byte exporter (also forwarded to backends as `X-C8s-Exporter`) for binding application tokens to the exact attested channel.
@@ -24,7 +25,7 @@ for (let r = await reader.read(); !r.done; r = await reader.read()) {
 ## Lifetimes and ending
 
 - `session.idleTtlSeconds`: bundle's `session_idle_ttl` (undefined if absent/non-positive). Enforced only by the router — send a request or reconnect before it lapses.
-- `session.maxAgeSeconds`: minimum of the bundle's `session_max_age` and 5 hours. `Session` erases its request secret on `session.close()`, on first use at/past `maxAgeSeconds`, on 401 `channel_error` (sealed or not), and, on a strict session, on a sealed digest refusal. A `shareable: true` session also erases at that deadline even if unused.
+- `session.maxAgeSeconds`: minimum of the bundle's `session_max_age` and 5 hours. `Session` drops its reference to the non-extractable request key and overwrites the byte arrays it owns (`exporter` and any shareable secret) on `session.close()`, on first use at/past `maxAgeSeconds`, on 401 `channel_error` (sealed or not), and, on a strict session, on a sealed digest refusal. A `shareable: true` session also ends at that deadline even if unused. A session lives up to 5 hours, even if the mesh certificate's `notAfter` or the collateral's `nextUpdate` comes sooner. To tie the session to them, reconnect earlier.
 - `session.ended`: `undefined` while live, or `"closed"`, `"expired"`, `"channel_error"`, or, on a strict session, the code of the digest refusal that ended it. After ending, later requests fail without sending; an in-flight response arriving after end fails with `details.sent: true` (the router may have run it).
 - `now`: client/holder clock option (Unix seconds, default system clock) used for request timestamps and erasure deadlines.
 
@@ -90,8 +91,8 @@ const holder = await openHolder(shared, { baseUrl: "https://lb.example.com" });
 const res = await holder.fetch("/v1/chat", { method: "POST", body: prompt });
 ```
 
-- **API and options:** `holder.fetch`, `holder.prepare`, `holder.expect`, `holder.close()`, `holder.ended`, `holder.maxAgeSeconds`, `holder.idleTtlSeconds`, and `holder.followDigests` match `Session`, except a holder performs no route-manifest admission. A strict holder refuses `expect` and ends with its first sealed digest refusal. `openHolder` options: `baseUrl`, `prefix`, `fetch`, `maxAgeSeconds` (capped at `min(shared.maxAgeSeconds, option, 5h)`), `now`.
-- **Verifying `router_digest_changed`:** holders carry no verifier, and only a holder of a following session names digests, once somebody verified them. In the full client, verify the refusal's `taCertPem` with `routerDigest(err.details.taCertPem, meshCaPem)`, which checks mesh-CA chaining only and returns the stamped allowlist digest (empty if unstamped). Compare it against your accepted allowlist digests before updating `holder.expect`, or reconnect:
+- **API and options:** `holder.fetch`, `holder.prepare`, `holder.expect`, `holder.close()`, `holder.ended`, `holder.maxAgeSeconds`, `holder.idleTtlSeconds`, and `holder.followDigests` match `Session`, except a holder performs no route-manifest admission, so a holder sends any Host and path the caller gives it; restrict them in your handler. A strict holder refuses `expect` and ends with its first sealed digest refusal. `openHolder` options: `baseUrl`, `prefix`, `fetch`, `maxAgeSeconds` (capped at `min(shared.maxAgeSeconds, option, 5h)`), `now`.
+- **Verifying `router_digest_changed`:** holders carry no verifier, and only a holder of a following session names digests, once somebody verified them. In the full client, verify the refusal's `taCertPem` with `routerDigest(err.details.taCertPem, meshCaPem)`, which checks mesh-CA chaining only and returns the stamped allowlist digest (an empty digest names an unstamped leaf; refuse it unless you run one). Compare it against your accepted allowlist digests before updating `holder.expect`, or reconnect:
 
 ```js
 import { routerDigest } from "@confidential.ai/c8s-verify";
@@ -106,7 +107,7 @@ holder.expect = { ...holder.expect, router: [digest] };
 
 - **Security properties:**
   - **Trust:** a holder runs no attestation and has no exporter; it trusts the sharer's verdict.
-  - **Secrecy:** treat `shared` as a key — any holder can read and forge all traffic on the session, including other holders'.
+  - **Secrecy:** One session secret serves every tenant of a shared session. The secret gives no forward secrecy within the session, and storing it in plain form (for example in Workers KV) lets anyone who can read that store and has recorded the traffic decrypt every tenant's requests. Treat `shared` as a key — any holder can read and forge all traffic on the session, including other holders' — and restrict any KV namespace holding it to a dedicated, scoped API token (or prefer the router key below).
   - **Stopping:** each holder stops independently on 401 `channel_error`, a strict session's sealed digest refusal, `holder.close()`, or its deadline (`min(establishedAt, openedAt) + maxAge`). Closing one holder leaves others live.
   - **Clocks:** holders share no counter; clocks must agree within 120 seconds or the laggard gets 400 `request_expired`. `openHolder` rejects `establishedAt > now + 120s` (`invalid_request`) and expired sessions (`channel_error`).
 

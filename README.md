@@ -1,12 +1,14 @@
 # @confidential.ai/c8s-verify
 
-Verify that a C8s router runs the expected code inside a trusted execution environment (TEE) and belongs to your cluster, then send traffic over a post-quantum over-encrypted tunnel (`attest-pq`) or verify its serving TLS leaf (`attest-lb`).
+Verify that a C8s router runs the expected code inside a trusted execution environment (TEE) and belongs to your cluster, then send traffic over a post-quantum over-encrypted tunnel (`attest-pq`) or verify its serving TLS leaf (`attest-lb`). This library verifies the router/LB's TEE, not backend pods behind it: the router forwards plaintext to the backends the route manifest names, including external TLS backends.
 
 Runs in browsers (HTTPS or localhost) and Node `>= 20.19.0`, excluding Node 26 before 26.15.1 (CVE-2026-143945 in `JSON.parse`). The `@confidential.ai/c8s-verify/sender` entry point sends to a verified router key, and `@confidential.ai/c8s-verify/holder` on a verified session, with no WASM or Node built-ins (safe for Cloudflare Workers).
 
 ```sh
 npm install @confidential.ai/c8s-verify
 ```
+
+The unscoped npm name `c8s-verify` is not ours. Install `@confidential.ai/c8s-verify` only.
 
 For projects without npm, each release attaches standalone files with GitHub build provenance — see [NO-NPM-INSTALL.md](examples/cloudflare-worker/NO-NPM-INSTALL.md) (in this repository).
 
@@ -82,20 +84,22 @@ On Intel TDX with `createPinnedClient`, set `platform: "tdx"`, pass `tdxImage: p
 
 ## Trust boundary and defaults
 
-- **Router boundary:** this library verifies the router/LB's TEE, not backend pods behind it. The router forwards per its route manifest (over the in-cluster RA-TLS mesh or TLS to a named CA).
+- **Router boundary:** this library verifies the router/LB's TEE, not backend pods behind it. A verdict identifies a member of the attested cluster, not the router itself. To require the router, pin `workloadName`. The router forwards per its route manifest (over the in-cluster RA-TLS mesh or TLS to a named CA). An address backend is not attested: the router sends the decrypted request and `X-C8s-Exporter` to any host the operator names, under ordinary TLS. A client that needs TEE-only routing pins `routeDigests` of a manifest it has read and that holds workload backends only.
+- **Published trust:** in published trust, the holder of an `operatorKeys` key chooses the node image, the allowlist, and the routes. To set your own pins, use pinned trust (`createPinnedClient`) instead.
 - **GPUs:** no GPU evidence reaches this library, by design, so that verifying a cluster does not grow with its number of GPUs. A worker booted from the C8s measured node image attests its NVIDIA GPUs at boot and powers off if one fails. This library does not attest workers (see the router boundary): the check reaches you through the Trust Authority, which certifies only the node images in its current operator-set node set. With published trust, the chain you verify names that one node image, and comparing it with a release is up to you; with `meshCaPem` or `allowlist` alone, you rely on the operator for it. See [GPU attestation](https://github.com/confidential-dot-ai/confidential-kubernetes/blob/main/docs/gpu-attestation.md) in C8s.
 - **Measurements alone do not prove cluster identity:** node images are open source and reproducible, so anyone can boot the same digest on real silicon. Identify *your* cluster with `operatorKeys` (published trust) or `meshCaPem` (`"specific-cluster"`, rotates on single-TA restart or reinstall; prefer a single PEM block); on TDX, add `operatorPublicKeyPem`/`expectedRtmr3` (survives reinstalls and rebuilds; requires `meshCaPem` or `allowlist`). `allowlist` alone (`"deployment-class"`, exact canonical bytes) proves an instance of the measured deployment, not your cluster vs a genuine clone.
-- **TDX image pins:** `measurements` covers only TDVF firmware (`MRTD`), not kernel or rootfs (`RTMR[1]`/`RTMR[2]`). Pin `tdxImage` (`parseImageManifest`): MRTD-only fails with `measurement_incomplete` without `meshCaPem` and warns with it.
-- **Opt-in checks off by default:** SEV-SNP enforces no TCB floor unless you set `minTcb` (TDX defaults to `["UpToDate"]`). Route manifests are reported as `routePolicy: "unverified"` unless you set `routeDigests`, `routeOperatorKeys`, or use `createPublishedClient`.
+- **TDX image pins:** `measurements` covers only TDVF firmware (`MRTD`), not kernel or rootfs (`RTMR[1]`/`RTMR[2]`). Pin `tdxImage` (`parseImageManifest`): MRTD-only fails with `measurement_incomplete` unless `allowIncompleteTdxImage: true` is set (which adds a warning).
+- **Opt-in checks off by default:** SEV-SNP enforces no TCB floor unless you set `minTcb` (omitting it adds a warning; TDX defaults to `["UpToDate"]`). Route manifests are reported as `routePolicy: "unverified"` (with a warning) unless you set `routeDigests`, `routeOperatorKeys`, or use `createPublishedClient`.
 - **Fail-closed:** any failed verification check throws `C8sVerifyError` before a channel exists; `/log`, `/ca-evidence`, and `/routes` transport errors are wrapped in `C8sVerifyError`, while `attest-pq`/`attest-lb` network and JSON errors propagate unwrapped from `fetch`.
 - **`attestLB()` requires peer-cert pinning:** never rely on `attestLB()` over certificate-blind `fetch()` (browser or Workers); use `connect()` for an attested channel.
 
 ## Documentation
 
-Files under `docs/` and `PROTOCOL.md` ship in the npm package; `TEST.md` and `examples/` live in this repository.
+Files under `docs/`, `PROTOCOL.md`, and `THREAT-MODEL.md` ship in the npm package; `TEST.md` and `examples/` live in this repository.
 
 | Document | Read when… |
 |---|---|
+| [THREAT-MODEL.md](THREAT-MODEL.md) | Reviewing trust modes, attackers in/out of scope, router-key vs shared-session trade-offs, GPU-in-node design, and accepted limits |
 | [docs/verification.md](docs/verification.md) | Configuring published or pinned trust, SNP/TDX pins, revocation collateral, TCB floors, routes, policy history, workload stamps, or verification errors |
 | [docs/sessions.md](docs/sessions.md) | Streaming responses, handling lifetimes, sealed refusals, idempotent retries (`prepare`), mid-session digest updates (`expect`), exporter binding, sharing sessions via `/holder`, or sending to the router key via `/sender` |
 | [docs/attest-lb-and-evidence.md](docs/attest-lb-and-evidence.md) | Using `attestLB()`, Cloudflare Workers `initVerifier()`, bare hardware evidence verifiers, or raw WASM entry points |
