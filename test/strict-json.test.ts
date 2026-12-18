@@ -3,7 +3,7 @@ import { test } from "node:test"
 
 import { readCapped } from "../src/body.js"
 import { utf8ToBytes } from "../src/base64.js"
-import { parseStrictJson } from "../src/strict-json.js"
+import { parseShallowJson, parseStrictJson } from "../src/strict-json.js"
 import { ecdsaDerToRaw } from "../src/x509.js"
 
 const str = (json: string): string => {
@@ -98,4 +98,23 @@ test("an ECDSA signature longer than two integers is refused before it is parsed
     der.set([0x02, 0x01, 0x01], k)
   }
   assert.throws(() => ecdsaDerToRaw(der, 32), /malformed ECDSA signature/)
+})
+
+test("untrusted JSON nested past 64 levels never reaches JSON.parse", () => {
+  const deep = (n: number) => "[".repeat(n) + "]".repeat(n)
+  assert.deepEqual(parseShallowJson(deep(64)), JSON.parse(deep(64)))
+  assert.throws(() => parseShallowJson(deep(65)), /nesting depth 64/)
+  assert.throws(() => parseShallowJson("[".repeat(100_000)), /nesting depth 64/)
+  assert.throws(() => parseShallowJson("]" + "[".repeat(100)), /closes more than it opens/)
+  // Brackets inside strings, escaped quotes included, do not count.
+  assert.deepEqual(
+    parseShallowJson(
+      JSON.stringify({
+        s: '\\"' + "[".repeat(100),
+      }),
+    ),
+    {
+      s: '\\"' + "[".repeat(100),
+    },
+  )
 })

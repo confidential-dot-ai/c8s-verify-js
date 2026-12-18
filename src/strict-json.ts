@@ -62,6 +62,35 @@ function utf8(bytes: Uint8Array): string {
 const isDigit = (b: number | undefined) => b !== undefined && b >= 0x30 && b <= 0x39
 
 /**
+ * JSON.parse after a linear scan refuses nesting past MAX_DEPTH. Node 26
+ * before 26.15.1 mishandles some deeply nested malformed input in JSON.parse
+ * (CVE-2026-143945), so untrusted text reaches it only through here.
+ */
+export function parseShallowJson(
+  text: string,
+  reviver?: (this: unknown, key: string, value: unknown) => unknown,
+): unknown {
+  let depth = 0
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i)
+    if (c === 0x22) {
+      for (i++; i < text.length && text.charCodeAt(i) !== 0x22; i++) {
+        if (text.charCodeAt(i) === 0x5c) {
+          i++
+        }
+      }
+    } else if (c === 0x5b || c === 0x7b) {
+      if (++depth > MAX_DEPTH) {
+        throw new SyntaxError(`JSON exceeds nesting depth ${MAX_DEPTH}`)
+      }
+    } else if ((c === 0x5d || c === 0x7d) && --depth < 0) {
+      throw new SyntaxError("JSON closes more than it opens")
+    }
+  }
+  return JSON.parse(text, reviver) as unknown
+}
+
+/**
  * Parse `bytes` strictly. Throws an Error that never quotes document content.
  *
  * The bytes are parsed as they are: only strings and the source text of
