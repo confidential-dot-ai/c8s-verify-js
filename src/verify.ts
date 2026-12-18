@@ -1722,6 +1722,7 @@ async function prepareIdentity(
   }
   const chain = await verifyCertChain(leafBlocks[0], selectedCA, {
     at: policy.at,
+    pinnedCA: policy.meshCaPem !== undefined,
   })
   const transcript = await transcriptOf(
     binding,
@@ -2342,6 +2343,7 @@ export async function routerDigest(
     try {
       chain = await verifyCertChain(leaf, ca, {
         at: options.at,
+        pinnedCA: true,
       })
     } catch (e) {
       failure = e

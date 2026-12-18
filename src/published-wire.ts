@@ -110,7 +110,9 @@ export const URL_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxy
  * URLEncoding over their Raw forms.
  */
 export function goBase64(src: string, alphabet: string, padded: boolean): Uint8Array | undefined {
-  const out: number[] = []
+  // Sized once: a byte per array element would cost several times the input.
+  const out = new Uint8Array(Math.ceil(src.length / 4) * 3)
+  let o = 0
   const isNewline = (c: string) => c === "\n" || c === "\r"
   let si = 0
   for (;;) {
@@ -120,7 +122,7 @@ export function goBase64(src: string, alphabet: string, padded: boolean): Uint8A
     for (let j = 0; j < 4; j++) {
       if (si === src.length) {
         if (j === 0) {
-          return Uint8Array.from(out)
+          return out.subarray(0, o)
         }
         if (j === 1 || padded) {
           return undefined
@@ -163,16 +165,16 @@ export function goBase64(src: string, alphabet: string, padded: boolean): Uint8A
     }
     const bits = (quantum[0] << 18) | (quantum[1] << 12) | (quantum[2] << 6) | quantum[3]
     if (n >= 2) {
-      out.push((bits >> 16) & 0xff)
+      out[o++] = (bits >> 16) & 0xff
     }
     if (n >= 3) {
-      out.push((bits >> 8) & 0xff)
+      out[o++] = (bits >> 8) & 0xff
     }
     if (n >= 4) {
-      out.push(bits & 0xff)
+      out[o++] = bits & 0xff
     }
     if (last) {
-      return Uint8Array.from(out)
+      return out.subarray(0, o)
     }
   }
 }

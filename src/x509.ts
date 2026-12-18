@@ -107,9 +107,24 @@ function nameCN(buf: Uint8Array, nameNode: DERNode): string | null {
 }
 
 /**
- * Parse a DER-encoded X.509 certificate.
+ * The largest certificate parsed from bytes nothing has authenticated yet. A
+ * node of the parse costs a few hundred bytes, so an unbounded certificate of
+ * tiny elements exhausts the heap; an RA-TLS leaf carrying its evidence is
+ * under 8 KiB.
  */
-export function parseCertificate(der: Uint8Array): Certificate {
+export const MAX_CERTIFICATE_BYTES = 64 << 10
+
+/**
+ * Parse a DER-encoded X.509 certificate. Pass `maxBytes` Infinity only for a
+ * certificate the caller pinned or a signature already covered.
+ */
+export function parseCertificate(der: Uint8Array, maxBytes = MAX_CERTIFICATE_BYTES): Certificate {
+  if (der.length > maxBytes) {
+    throw new C8sVerifyError(
+      "invalid_cert",
+      `certificate is ${der.length} bytes, more than the ${maxBytes} accepted`,
+    )
+  }
   const cert = readTLV(der, 0)
   if (cert.tag !== TAG.SEQUENCE) {
     throw new C8sVerifyError("invalid_cert", "certificate is not a SEQUENCE")
@@ -266,6 +281,11 @@ function parseExtensions(der: Uint8Array, trailing: DERNode[]): Map<string, Uint
  * @param size curve component size in bytes
  */
 export function ecdsaDerToRaw(der: Uint8Array, size: number): Uint8Array {
+  // Two INTEGERs of at most size + 1 bytes under a SEQUENCE header: anything
+  // longer is refused before its children are read.
+  if (der.length > 2 * size + 9) {
+    throw new C8sVerifyError("invalid_cert", "malformed ECDSA signature")
+  }
   const seq = readTLV(der, 0)
   if (seq.tag !== TAG.SEQUENCE || seq.end !== der.length) {
     throw new C8sVerifyError("invalid_cert", "malformed ECDSA signature")
@@ -491,10 +511,10 @@ export async function verifySignedBy(
 export async function verifyCertChain(
   leafDer: Uint8Array,
   caDer: Uint8Array,
-  opts: { at?: Date } = {},
+  opts: { at?: Date; pinnedCA?: boolean } = {},
 ): Promise<ChainResult> {
   const leaf = parseCertificate(leafDer)
-  const ca = parseCertificate(caDer)
+  const ca = parseCertificate(caDer, opts.pinnedCA === true ? Infinity : undefined)
   await verifySignedBy(leaf, ca, opts)
   return {
     leaf,

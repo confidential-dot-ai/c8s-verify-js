@@ -122,6 +122,7 @@ npm test               # unit, crypto, X.509, and end-to-end tests via tsx
 npm run check          # typecheck, eslint, and formatting checks
 npm run build          # compile TypeScript to dist/
 npm run browser-check  # headless-Chromium demo test (needs `npx playwright install chromium`)
+npm run worker-check   # attestLB() in workerd against a hostile router
 ```
 
 ## License

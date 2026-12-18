@@ -114,6 +114,24 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - run: npm run browser-check
 
+  worker:
+    name: Workers runtime check
+    needs: build-wasm
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: wasm
+          path: src/wasm
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # attestLB() in workerd against a hostile router (test/worker/check.ts).
+      - run: npm run worker-check
+
   standalone:
     name: Standalone files (no npm)
     needs: build-wasm

@@ -76,13 +76,18 @@ async function recorded() {
 
 const taImages = async () => parseImages(await read("ta-images.json"), "taImages")
 
-async function derive(f: typeof fetch, at: Date, images?: ReturnType<typeof parseImages>) {
+async function derive(
+  f: typeof fetch,
+  at: Date,
+  images?: ReturnType<typeof parseImages>,
+  operatorKeys?: string,
+) {
   return publishedPolicy(
     verifiersOf({}),
     f,
     PREFIX,
     images ?? (await taImages()),
-    await read("operator-keys.pem"),
+    operatorKeys ?? (await read("operator-keys.pem")),
     RECORDED,
     {},
     at,
@@ -189,7 +194,7 @@ test("a self-signed genesis accepting an unbound Trust Authority image is refuse
       : page,
   )
   await assert.rejects(
-    derive(f, at),
+    derive(f, at, undefined, pem(operator)),
     deniedWith(/entry unbound leaves RTMR\[1\] or RTMR\[2\] unpinned, or binds no launch file/),
   )
 })
@@ -307,6 +312,53 @@ test("a page that does not extend the kept head fails and keeps the chain", asyn
     deniedWith(/entry 1 after .* does not follow head 3/),
   )
   assert.equal(kept.chain, head)
+})
+
+test("a refresh that finishes after a newer one does not roll the kept chain back", async () => {
+  const { at } = await recorded()
+  const real = JSON.parse(await read("log-from-0.json"))
+  const kept: PublishedCache = {}
+  const policy = async (f: typeof fetch) =>
+    publishedPolicy(
+      verifiersOf({}),
+      f,
+      PREFIX,
+      await taImages(),
+      await read("operator-keys.pem"),
+      RECORDED,
+      kept,
+      at,
+    )
+  // The router as it was at entry 1, answering only once the newer check is done.
+  let open: () => void = () => undefined
+  const opened = new Promise<void>((resolve) => (open = resolve))
+  const earlier = await served((name, page) =>
+    name === "log-from-0.json"
+      ? JSON.stringify({
+          entries: real.entries.slice(0, 2),
+          head: real.head,
+        })
+      : page,
+  )
+  const slow = policy(((url: string) =>
+    opened.then(() =>
+      url.endsWith("/log?from=2")
+        ? new Response(
+            JSON.stringify({
+              entries: null,
+              head: real.head,
+            }),
+          )
+        : earlier(url),
+    )) as typeof fetch).catch(() => undefined)
+  await policy(await served())
+  const head = kept.chain
+  assert.equal(head?.state.seq, 3)
+  open()
+  await slow
+  // Compared by identity: a failing deepEqual would diff two whole chains.
+  assert.equal(kept.chain?.state.seq, 3)
+  assert.ok(kept.chain === head)
 })
 
 test("connect judges the evidence's age on the local clock, not on at", async () => {

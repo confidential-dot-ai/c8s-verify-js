@@ -10,6 +10,7 @@
 //   console.log(session.attestation.measurement);
 //   const res = await session.fetch("/v1/chat", { method: "POST", body: "..." });
 
+import { readCapped } from "./body.js"
 import { generateNonce } from "./nonce.js"
 import {
   copyList,
@@ -40,7 +41,7 @@ import {
 } from "./tunnel.js"
 import type { Expect } from "./envelope.js"
 import { SHARED_SESSION_VERSION, type SharedSession } from "./holder.js"
-import { bytesToBase64Url } from "./base64.js"
+import { bytesToBase64Url, bytesToUtf8 } from "./base64.js"
 import { C8sVerifyError, fail } from "./errors.js"
 import type { TdxImage } from "./manifest.js"
 import type { RtmrPins } from "./pins.js"
@@ -651,10 +652,7 @@ export class C8sClient {
         xwing_ek: bytesToBase64Url(keyPair.ek),
       }),
     })
-    if (!res.ok) {
-      fail("verification_failed", `attestation endpoint returned HTTP ${res.status}`)
-    }
-    return (await res.json()) as AttestationBundle
+    return readBundle(res)
   }
 
   /**
@@ -766,10 +764,7 @@ export class C8sClient {
         cache: "no-store",
       },
     )
-    if (!res.ok) {
-      fail("verification_failed", `attestation endpoint returned HTTP ${res.status}`)
-    }
-    return (await res.json()) as AttestationBundle
+    return readBundle(res)
   }
 
   /**
@@ -1057,31 +1052,23 @@ export class Session {
   }
 }
 
-/** Read a response body, or undefined once it exceeds max bytes. */
-async function readCapped(res: Response, max: number): Promise<Uint8Array | undefined> {
-  if (res.body === null) {
-    return new Uint8Array(0)
+/**
+ * The largest attestation bundle read, as c8s verify reads it: the evidence,
+ * its certificates and the router's leaf are tens of KiB.
+ */
+const MAX_ATTESTATION_BYTES = 1 << 20
+
+/** Read an attest-pq or attest-lb answer, capped before it is parsed. */
+async function readBundle(res: Response): Promise<AttestationBundle> {
+  if (!res.ok) {
+    fail("verification_failed", `attestation endpoint returned HTTP ${res.status}`)
   }
-  const reader = res.body.getReader()
-  const chunks: Uint8Array[] = []
-  let length = 0
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) {
-      break
-    }
-    length += value.length
-    if (length > max) {
-      await reader.cancel()
-      return undefined
-    }
-    chunks.push(value)
+  const body = await readCapped(res, MAX_ATTESTATION_BYTES)
+  if (body === undefined) {
+    fail(
+      "verification_failed",
+      `attestation endpoint returned more than ${MAX_ATTESTATION_BYTES} bytes`,
+    )
   }
-  const body = new Uint8Array(length)
-  let offset = 0
-  for (const chunk of chunks) {
-    body.set(chunk, offset)
-    offset += chunk.length
-  }
-  return body
+  return JSON.parse(bytesToUtf8(body)) as AttestationBundle
 }

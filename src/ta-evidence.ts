@@ -37,9 +37,12 @@ export interface CAEvidence {
   evidence: Evidence
 }
 
+/** The evidence and its envelope hold a few fields each; the quote checks it later. */
+const MAX_EVIDENCE_VALUES = 256
+
 export function readEvidence(body: Uint8Array): CAEvidence {
   return decoding("the Trust Authority's evidence", () => {
-    const get = object(parseStrictJson(body), "ca-evidence", [
+    const get = object(parseStrictJson(body, MAX_EVIDENCE_VALUES), "ca-evidence", [
       "cluster",
       "ca_cert",
       "genesis",
@@ -48,10 +51,11 @@ export function readEvidence(body: Uint8Array): CAEvidence {
       "evidence",
     ])
     const head = object(get("head"), "head", ["seq", "hash"])
-    const envelope = object(parseStrictJson(base64(get("evidence"), "evidence")), "evidence", [
-      "platform",
+    const envelope = object(
+      parseStrictJson(base64(get("evidence"), "evidence"), MAX_EVIDENCE_VALUES),
       "evidence",
-    ])
+      ["platform", "evidence"],
+    )
     const evidence = envelope("evidence")
     if (evidence?.kind !== "object") {
       throw new Error("evidence.evidence must be an object")

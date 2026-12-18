@@ -18,6 +18,7 @@ import { subtle } from "./crypto-env.js"
 import { C8sVerifyError, fail } from "./errors.js"
 import { CANONICAL_REGISTER_HEX } from "./formats.js"
 import type { TdxImage } from "./manifest.js"
+import { readCapped } from "./body.js"
 import { encodePEM } from "./pem.js"
 import { launchSeed } from "./pins.js"
 import {
@@ -50,6 +51,17 @@ import { ecdsaDerToRaw } from "./x509.js"
 const REVERIFY_AGE = MAX_AGE - 10 * 60
 /** A page holds at most 32 entries. */
 const MAX_PAGES = 4096
+/**
+ * As c8s verify reads a page. A router's page holds at most 32 entries and,
+ * since c8s #2089, at most 4 MiB of them.
+ */
+const MAX_PAGE_BYTES = 16 << 20
+/** 32 entries of a body and a signature, and the head. */
+const MAX_PAGE_VALUES = 1024
+/** The mesh CA evidence: a quote and a certificate, tens of KiB. */
+const MAX_EVIDENCE_BYTES = 1 << 20
+/** Base64 of the longest DER ECDSA signature, with room for whitespace. */
+const MAX_SIGNATURE_CHARS = 256
 const SIGN_DOMAIN = utf8ToBytes("c8s-cds-chain-sign-v1\0")
 const ENTRY_DOMAIN = utf8ToBytes("c8s-cds-chain-entry-v1\0")
 const LABEL = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/
@@ -245,6 +257,10 @@ interface SignedEntry {
 
 /** Whether one of keys signed the entry's body (operatorauth.VerifyDetached). */
 async function signedBy(keys: Key[], entry: SignedEntry): Promise<boolean> {
+  // A DER ECDSA signature on the largest curve is under 150 bytes.
+  if (entry.sig.length > MAX_SIGNATURE_CHARS) {
+    return false
+  }
   const der = goBase64(entry.sig.trim(), STD_ALPHABET, true)
   if (der === undefined || der.length === 0) {
     return false
@@ -275,6 +291,15 @@ async function signedBy(keys: Key[], entry: SignedEntry): Promise<boolean> {
 
 /** Verify one entry after state (undefined: the genesis) and return the state after it. */
 async function apply(state: State | undefined, entry: SignedEntry): Promise<State> {
+  // An entry after the genesis is decoded only once a key it may be signed by
+  // has signed it; readChain holds the genesis to the pinned keys first.
+  const byOperator = state !== undefined && (await signedBy(state.operatorKeys, entry))
+  if (state !== undefined && !byOperator) {
+    const members = await Promise.all(state.members.map((m) => parseKey(m, "member key")))
+    if (!(await signedBy(members, entry))) {
+      denied(`entry ${state.seq + 1}: signature does not verify`)
+    }
+  }
   const b = decoding("entry body", () => {
     const get = object(parseStrictJson(entry.body), "entry body", [
       "v",
@@ -346,11 +371,8 @@ async function apply(state: State | undefined, entry: SignedEntry): Promise<Stat
   if (b.seq !== state.seq + 1 || b.prev !== head) {
     denied(`entry ${b.seq} after ${b.prev} does not follow head ${state.seq} (${head})`)
   }
-  let signers = state.operatorKeys
-  if (b.type === "member") {
-    signers = [...signers, ...(await Promise.all(state.members.map((m) => parseKey(m, at))))]
-  }
-  if (!(await signedBy(signers, entry))) {
+  // Only a member entry may be signed by a member.
+  if (!byOperator && b.type !== "member") {
     denied(`entry ${b.seq}: signature does not verify`)
   }
   next = {
@@ -537,7 +559,7 @@ function acceptedImages(value: JsonValue | undefined, at: string): TAImage[] {
   return images
 }
 
-async function getBytes(f: typeof fetch, url: string): Promise<Uint8Array> {
+async function getBytes(f: typeof fetch, url: string, max: number): Promise<Uint8Array> {
   let res: Response
   try {
     res = await f(url, {
@@ -554,18 +576,22 @@ async function getBytes(f: typeof fetch, url: string): Promise<Uint8Array> {
   if (res.status !== 200) {
     denied(`GET ${url} returned HTTP ${res.status}`)
   }
+  let body: Uint8Array | undefined
   try {
-    return new Uint8Array(await res.arrayBuffer())
+    body = await readCapped(res, max)
   } catch (e) {
     throw new C8sVerifyError("published_denied", `GET ${url} failed`, {
       cause: e,
     })
   }
+  if (body === undefined) {
+    denied(`GET ${url} returned more than ${max} bytes`)
+  }
+  return body
 }
 
 interface Chain {
   state: State
-  genesis: SignedEntry
   /** The digest of every allowlist of the chain. */
   policies: string[]
 }
@@ -573,17 +599,24 @@ interface Chain {
 /**
  * Read the chain at `url` (the router's /.well-known/c8s prefix) page by page
  * from its genesis, or from the entry after a kept chain's head, and verify
- * it (published.ReadChain, Chain.Extend).
+ * it (published.ReadChain, Chain.Extend, Chain.SignedBy). A new genesis must
+ * be signed by one of `trusted` before any of it is decoded.
  */
-async function readChain(f: typeof fetch, url: string, kept?: Chain): Promise<Chain> {
+async function readChain(
+  f: typeof fetch,
+  url: string,
+  trusted: Key[],
+  kept?: Chain,
+): Promise<Chain> {
   let state = kept?.state
-  let genesis = kept?.genesis
   const policies = [...(kept?.policies ?? [])]
   for (let page = 0; page < MAX_PAGES; page++) {
     const from = state === undefined ? 0 : state.seq + 1
-    const body = await getBytes(f, `${url}/log?from=${from}`)
+    const body = await getBytes(f, `${url}/log?from=${from}`, MAX_PAGE_BYTES)
     const entries = decoding("a log page", () => {
-      const list = object(parseStrictJson(body), "log page", ["entries", "head"])("entries")
+      const list = object(parseStrictJson(body, MAX_PAGE_VALUES), "log page", ["entries", "head"])(
+        "entries",
+      )
       if (list?.kind === "literal" && list.value === null) {
         return []
       }
@@ -599,13 +632,18 @@ async function readChain(f: typeof fetch, url: string, kept?: Chain): Promise<Ch
       })
     })
     if (entries.length === 0) {
-      if (state === undefined || genesis === undefined) {
+      if (state === undefined) {
         denied("the router publishes an empty chain")
       }
-      return { state, policies, genesis }
+      return { state, policies }
     }
     for (const e of entries) {
-      genesis ??= e
+      // A genesis may name any keys, but only their holder can sign it: this
+      // signature ties the chain to your operator. Checked first, so a genesis
+      // no operator key signs costs one signature check, whatever it holds.
+      if (state === undefined && !(await signedBy(trusted, e))) {
+        denied("the chain's genesis is signed by none of the operator keys you trust")
+      }
       state = await apply(state, e)
       if (state.policy !== undefined && state.policySeq === state.seq) {
         policies.push(`sha256:${await allowlistDigestHex(state.policy)}`)
@@ -667,20 +705,18 @@ export async function publishedPolicy(
   kept: PublishedCache = {},
   now = new Date(),
 ): Promise<PublishedPolicy> {
-  const chain = await readChain(f, url, kept.chain)
-  // A genesis may name any keys, but only their holder can sign it: this
-  // signature ties the chain to your operator. A kept chain keeps its genesis.
-  if (kept.chain === undefined) {
-    const keys = await parseKeys(operatorKeys, "operatorKeys")
-    if (!(await signedBy(keys, chain.genesis))) {
-      denied("the chain's genesis is signed by none of the operator keys you trust")
-    }
+  // A kept chain keeps its genesis, so only a new one needs the keys.
+  const trusted = kept.chain === undefined ? await parseKeys(operatorKeys, "operatorKeys") : []
+  const chain = await readChain(f, url, trusted, kept.chain)
+  // A refresh that finishes after a newer one leaves the newer head kept.
+  if (kept.chain === undefined || kept.chain.state.seq < chain.state.seq) {
+    kept.chain = chain
   }
-  const { state, policies } = (kept.chain = chain)
+  const { state, policies } = chain
   // Evidence age is judged on this clock.
   let evidence = kept.evidence
   if (evidence === undefined || now.getTime() / 1000 - evidence.issuedAt > REVERIFY_AGE) {
-    evidence = readEvidence(await getBytes(f, `${url}/ca-evidence`))
+    evidence = readEvidence(await getBytes(f, `${url}/ca-evidence`, MAX_EVIDENCE_BYTES))
     const { reportData } = checkEvidence(state, evidence, now)
     await verifyTAEvidence(verifiers, state, taImages, evidence, reportData, collateral)
     kept.evidence = evidence

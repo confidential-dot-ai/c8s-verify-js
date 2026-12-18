@@ -602,24 +602,25 @@ test("an overlong measured policy list under a pin is refused before any entry i
 test("connect keys the session to the session_id it verified", async () => {
   let verified = ""
   const headers: (string | null)[] = []
-  const fetch: typeof globalThis.fetch = async (input, init) => {
-    if ((input instanceof Request ? input.url : String(input)).endsWith("/tunnel")) {
-      headers.push(new Headers(init?.headers).get("x-c8s-session"))
-      throw new Error("tunnel closed")
-    }
-    const { nonce, xwing_ek } = JSON.parse(init?.body as string)
-    const clientKeyPair = {
-      ek: base64UrlToBytes(xwing_ek),
-    } as XWingKeyPair
-    const { bundle } = await buildBundle(base64UrlToBytes(nonce), { clientKeyPair })
-    verified = bundle.session_id!
-    const changing = shifting(bundle, "session_id", verified, "AAAAAAAAAAAAAAAAAAAAAA")
-    return {
-      ok: true,
-      json: () => Promise.resolve(changing),
-    } as Response
+  const fetch: typeof globalThis.fetch = (_input, init) => {
+    headers.push(new Headers(init?.headers).get("x-c8s-session"))
+    return Promise.reject(new Error("tunnel closed"))
   }
-  const session = await new C8sClient(await clientOptions({ fetch })).connect()
+  // A subclass hands connect a bundle object; one read from the wire is parsed here.
+  class Shifting extends C8sClient {
+    override async fetchAttestation<K extends { readonly ek: Uint8Array }>(
+      nonce: Uint8Array,
+      keyPair: K,
+    ): Promise<AttestationBundle> {
+      const clientKeyPair = {
+        ek: keyPair.ek,
+      } as XWingKeyPair
+      const { bundle } = await buildBundle(nonce, { clientKeyPair })
+      verified = bundle.session_id!
+      return shifting(bundle, "session_id", verified, "AAAAAAAAAAAAAAAAAAAAAA")
+    }
+  }
+  const session = await new Shifting(await clientOptions({ fetch })).connect()
   assert.equal(session.sessionId, verified)
   await assert.rejects(session.fetch("/"), /tunnel closed/)
   assert.deepEqual(headers, [verified])
@@ -633,10 +634,7 @@ test("connect takes the session lifetimes from the bundle, capping the maximum a
         ek: base64UrlToBytes(xwing_ek),
       } as XWingKeyPair
       const { bundle } = await buildBundle(base64UrlToBytes(nonce), { clientKeyPair })
-      return {
-        ok: true,
-        json: () => Promise.resolve({ ...bundle, ...lifetimes }),
-      } as Response
+      return Response.json({ ...bundle, ...lifetimes })
     }
     const session = await new C8sClient(await clientOptions({ fetch })).connect()
     return [session.maxAgeSeconds, session.idleTtlSeconds]
