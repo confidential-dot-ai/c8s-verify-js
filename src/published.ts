@@ -52,10 +52,12 @@ const REVERIFY_AGE = MAX_AGE - 10 * 60
 /** A page holds at most 32 entries. */
 const MAX_PAGES = 4096
 /**
- * As c8s verify reads a page. A router's page holds at most 32 entries and,
- * since c8s #2089, at most 4 MiB of them.
+ * A router's page holds at most 32 entries and, since c8s v0.141.0, at most
+ * 4 MiB of their base64 bodies and signatures; the rest is JSON framing.
  */
-const MAX_PAGE_BYTES = 16 << 20
+const MAX_PAGE_BYTES = (4 << 20) + (64 << 10)
+/** The base64 length of one entry of at most 2 MiB (cdschain.MaxEntryBytes). */
+const MAX_ENTRY_BODY_CHARS = 4 * Math.ceil((2 << 20) / 3)
 /** 32 entries of a body and a signature, and the head. */
 const MAX_PAGE_VALUES = 1024
 /** The mesh CA evidence: a quote and a certificate, tens of KiB. */
@@ -625,8 +627,12 @@ async function readChain(
       }
       return list.items.map((e, i): SignedEntry => {
         const get = object(e, `entries[${i}]`, ["body", "sig"])
+        const body = get("body")
+        if (body?.kind === "string" && body.value.length > MAX_ENTRY_BODY_CHARS) {
+          throw new Error(`body: longer than ${MAX_ENTRY_BODY_CHARS} characters`)
+        }
         return {
-          body: base64(get("body"), "body"),
+          body: base64(body, "body"),
           sig: str(get("sig"), "sig"),
         }
       })
