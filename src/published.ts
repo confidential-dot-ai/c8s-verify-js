@@ -635,6 +635,10 @@ async function readChain(
       if (state === undefined) {
         denied("the router publishes an empty chain")
       }
+      // An empty extension must not invalidate other readers of the same snapshot.
+      if (kept?.state === state) {
+        return kept
+      }
       return { state, policies }
     }
     for (const e of entries) {
@@ -719,6 +723,14 @@ async function refresh(
   if (committed) {
     kept.chain = chain
     kept.evidence = evidence
+  } else if (kept.chain !== undefined) {
+    // An empty retry page cannot show a fork at or before the committed head.
+    // Compare the two verified histories while we still have both.
+    const current = kept.chain.state
+    const common = Math.min(current.seq, chain.state.seq)
+    if (chain.state.hashes[common] !== current.hashes[common]) {
+      denied(`the published chain diverges from the kept chain at or before entry ${common}`)
+    }
   }
   return { chain, ca, committed }
 }

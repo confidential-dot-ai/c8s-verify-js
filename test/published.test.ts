@@ -1103,54 +1103,87 @@ test(
   },
 )
 
-test(
-  "a divergent parallel log read leaves the established chain usable",
-  {
-    timeout: 10000,
-  },
-  async (t) => {
-    pinClock(OCT_2026, t)
-    const first = await syntheticCluster()
-    const other = await syntheticCluster()
-    for (const c of [first, other]) {
-      c.add("nodes", {
-        nodes: c.image({
-          launch_file_digest: NODE_LAUNCH,
-        }),
-      })
-      c.routes("revision 1")
-    }
-    other.routes("revision 2")
-    const kept: PublishedCache = {}
-    const keys = first.operatorPem + other.operatorPem
-    const derive = (f: typeof fetch) =>
-      publishedPolicy(
-        first.verifiers,
-        f,
-        PREFIX,
-        parseImages(first.image({}), "t"),
-        keys,
-        SYNTHETIC,
-        kept,
-      )
-    let unblock!: () => void
-    let signal!: () => void
-    const gate = new Promise<void>((resolve) => (unblock = resolve))
-    const ready = new Promise<void>((resolve) => (signal = resolve))
-    const delayed = derive(async (input, init) => {
-      if ((input instanceof Request ? input.url : String(input)).endsWith("/log?from=0")) {
-        signal()
-        await gate
+for (const extra of [0, 1]) {
+  test(
+    `a divergent parallel log with ${extra} extra entries leaves the established chain usable`,
+    {
+      timeout: 10000,
+    },
+    async (t) => {
+      pinClock(OCT_2026, t)
+      const first = await syntheticCluster()
+      const other = await syntheticCluster()
+      for (const c of [first, other]) {
+        c.add("nodes", {
+          nodes: c.image({
+            launch_file_digest: NODE_LAUNCH,
+          }),
+        })
+        c.routes("revision 1")
       }
-      return other.fetch(input, init)
-    })
-    await ready
-    const accepted = await derive(first.fetch)
-    unblock()
-    await assert.rejects(
-      delayed,
-      (e: unknown) => e instanceof C8sVerifyError && e.code === "published_denied",
-    )
-    assert.deepEqual((await derive(first.fetch)).routeDigests, accepted.routeDigests)
-  },
-)
+      if (extra === 1) {
+        other.routes("revision 2")
+      }
+      const kept: PublishedCache = {}
+      const keys = first.operatorPem + other.operatorPem
+      const derive = (f: typeof fetch) =>
+        publishedPolicy(
+          first.verifiers,
+          f,
+          PREFIX,
+          parseImages(first.image({}), "t"),
+          keys,
+          SYNTHETIC,
+          kept,
+        )
+      let unblock!: () => void
+      let signal!: () => void
+      const gate = new Promise<void>((resolve) => (unblock = resolve))
+      const ready = new Promise<void>((resolve) => (signal = resolve))
+      const delayed = derive(async (input, init) => {
+        if ((input instanceof Request ? input.url : String(input)).endsWith("/log?from=0")) {
+          signal()
+          await gate
+        }
+        return other.fetch(input, init)
+      })
+      await ready
+      const accepted = await derive(first.fetch)
+      unblock()
+      await assert.rejects(
+        delayed,
+        (e: unknown) => e instanceof C8sVerifyError && e.code === "published_denied",
+      )
+      assert.deepEqual((await derive(first.fetch)).routeDigests, accepted.routeDigests)
+    },
+  )
+}
+
+test("parallel checks of an unchanged warm chain do not invalidate each other", async () => {
+  const { at } = await recorded()
+  const f = await served()
+  const images = await taImages()
+  const keys = await read("operator-keys.pem")
+  const kept: PublishedCache = {}
+  const check = (get: typeof fetch) =>
+    publishedPolicy(verifiersOf({}), get, PREFIX, images, keys, RECORDED, kept, at)
+  const expected = await check(f)
+  let reads = 0
+  const count: typeof fetch = (input, init) => {
+    reads++
+    return f(input, init)
+  }
+  const parallel = 16
+  const results = await Promise.all(
+    Array.from(
+      {
+        length: parallel,
+      },
+      () => check(count),
+    ),
+  )
+  for (const result of results) {
+    assert.deepEqual(result.routeDigests, expected.routeDigests)
+  }
+  assert.ok(reads <= parallel, `${parallel} checks made ${reads} requests`)
+})
