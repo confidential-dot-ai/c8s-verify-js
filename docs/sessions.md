@@ -75,7 +75,7 @@ const session = await client.connect({ followDigests: true });
 A sender that cannot run the handshake (such as a Cloudflare Worker) can send through a session verified elsewhere:
 
 ```js
-// Verifier (e.g. Node):
+// Verifier (e.g. Node), with a client that pins the router's workloadName:
 const session = await client.connect({ shareable: true });
 const shared = session.share(); // plain JSON secret; never contains session.exporter; carries followDigests: true for a following session
 ```
@@ -116,7 +116,7 @@ holder.expect = { ...holder.expect, router: [digest] };
 Stateless senders that cannot run the handshake, such as Workers, can send without holding any secret. The verifier asks for the router key, the X-Wing key of the replica it attested, and publishes a key record of public values; each sender seals every request to that key with a fresh encapsulation.
 
 ```js
-// Verifier (e.g. Node):
+// Verifier (e.g. Node), with a client that pins the router's workloadName:
 const session = await client.connect({ routerKey: true });
 const record = session.keyRecord(); // plain JSON, no secret; expires one hour after the handshake
 session.close();
@@ -129,7 +129,7 @@ const sender = openSender(record, { baseUrl: "https://lb.example.com" });
 const res = await sender.fetch("/v1/chat", { method: "POST", body: prompt });
 ```
 
-- **Verifying:** `connect({ routerKey: true })` verifies the key's proof with the mesh leaf over this handshake's transcript, or fails with `key_binding`. `session.routerKey` holds the key. `session.keyRecord({ lifetimeSeconds })` names the route and router digests the handshake verified; it throws `invalid_request` on a session connected without `routerKey`.
+- **Verifying:** `connect({ routerKey: true })` commits the key in the transcript, so the report data must match it (`report_data_mismatch`), and verifies the key's proof with the mesh leaf (`key_binding`). `session.routerKey` holds the key. `session.keyRecord({ lifetimeSeconds })` names the route and router digests the handshake verified; it throws `invalid_request` on a session connected without `routerKey`, or without a `workloadName` pin unless `{ allowUnpinnedWorkload: true }`, which publishes the key of whichever mesh member answered.
 - **Sender API:** `sender.fetch`, `sender.prepare`, `sender.close()` and `sender.ended` behave as on a holder, without route admission or `expect` (`invalid_request`): every request names the record's digests. `openSender` validates the record strictly and refuses an expired one with `channel_error`. Options: `baseUrl`, `prefix`, `fetch`, `now`. `openSender` is also exported from the main entry point. The sender entry point needs `fetch`, WebCrypto, streams and the X-Wing code, but no WASM or Node built-ins.
 - **Stopping:** a sender ends on 401 `channel_error` (sealed or not: the replica stopped, or someone on the path forged it), `sender.close()`, or the record's `expiresAt`. A digest refusal leaves it live; the router refuses every request until a record with the new digest is published. Publish a new record after a new handshake; never delete one on an unsealed 401.
 - **Retries:** a prepared request may be sent until a send gets a response or a final sealed refusal, or until 120 seconds after it was sealed, when the router's replay window has passed it; a later `send()` fails locally. `clock_skew` and `tunnel_busy` keep it. A send awaiting its answer keeps the secret it needs. The sender drops the secrets of stale prepared requests at its next `prepare` or `send`; call `sender.close()` to drop those of requests you abandon.
@@ -143,6 +143,6 @@ Keep a session when the client runs the handshake itself, such as a browser: its
 
 - **Record integrity:** the record needs integrity, not secrecy. Anyone who can change it can substitute their own key, then read and answer the senders' requests.
 - **Sender identity:** the router does not authenticate senders. Anyone can send key requests, so a backend authenticates its callers itself, for example with a credential inside the sealed request. Anyone can also fill the key's replay window, which costs liveness (`tunnel_busy`), never a replay.
-- **Upgrade order:** a router without router keys ignores `router_key` and `connect` fails with `key_binding`. Upgrade the router before the verifier.
+- **Upgrade order:** a router without router keys ignores `router_key` and `connect` fails with `key_binding`. A router that does not commit the key in its report data, or a client that does not expect it to, fails the handshake. Upgrade the router before the verifier.
 
 See [examples/cloudflare-worker/](../examples/cloudflare-worker/) *(repo)* for a complete Node refresher + KV + Worker sender setup, and [PROTOCOL.md](../PROTOCOL.md#router-key) for the wire format.

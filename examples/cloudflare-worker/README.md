@@ -70,12 +70,12 @@ router digests the handshake verified, and an expiry.
 3. Next to `pins.ts`, run `refresh-key.ts` once a minute from a scheduler of
    yours (cron, a systemd timer) on Node 20.19 or later, with
    `UPSTREAM_BASE_URL` (must be `https:`), `FMSPC` (12 hex characters),
-   `PCK_CA` (`platform` or `processor`), `CF_ACCOUNT_ID`, `KV_NAMESPACE_ID`
-   and `CF_API_TOKEN` (a token allowed to read and write that namespace) set.
-   Set `ROUTER_WORKLOAD_NAME` (recommended) to pin the router's matched-workload
-   name on its mesh leaf; without it, any member of the attested cluster's mesh
-   passes as the router. Run one scheduler instance so overlapping runs do not
-   race.
+   `PCK_CA` (`platform` or `processor`), `CF_ACCOUNT_ID`, `KV_NAMESPACE_ID`,
+   `CF_API_TOKEN` (a token allowed to read and write that namespace) and
+   `ROUTER_WORKLOAD_NAME` set. `ROUTER_WORKLOAD_NAME` pins the router's
+   matched-workload name on its mesh leaf, so only the router's key is
+   published; the refresher fails before any request without it. Run one
+   scheduler instance so overlapping runs do not race.
 4. Check that `npx wrangler kv key get c8s:key --namespace-id <id> --remote`
    shows `{"version":1,"keyId":"...",...}`, and that requests through the
    Worker return `200` and stream.
@@ -204,9 +204,17 @@ authenticated: anything on the path to the router could have sent it.
   digest change or a router restart, and up to 60 seconds of `record_missing`
   after the first refresh. Each isolate that still holds an ended sender
   answers one 502 before it answers `sender_ended`.
-- **Upgrade order.** Upgrade the router first: a router without router keys
-  leaves `router_key` out of the bundle, and the refresher's `connect` fails
-  with `key_binding`. Then deploy the Worker, then the refresher.
+- **Upgrade order.** On first setup, upgrade the router first: a router
+  without router keys leaves `router_key` out of the bundle, and the
+  refresher's `connect` fails with `key_binding`. Then deploy the Worker, then
+  the refresher.
+- **Migrating live senders.** The report data commits the router key, so a
+  refresher and a router fail every handshake when only one of them follows
+  that rule. Until both do, the refresher cannot replace the record, and a
+  router restart ends the stored key: senders answer `sender_ended` until a
+  new record lands. Upgrade the router and the refresher together, run the
+  refresher once, and check that a sealed request returns `200` before you
+  send traffic again.
 
 ## Liveness gate only
 
@@ -256,7 +264,7 @@ Without npm, import `./vendor/attestation_wasm_bg.wasm` and
 | `VERDICT_TTL_SECONDS` | text, optional | how old a verdict may be before requests are refused; default `300`, max `3600` |
 | `FMSPC` | text, optional | the cluster's Intel TDX FMSPC (12 hex characters); default `70a06d070000`, the platform of `api.confidential.ai` |
 | `PCK_CA` | text, optional | `platform` or `processor`, the CA of the hosts' PCK certificates; default `platform` |
-| `ROUTER_WORKLOAD_NAME` | text, optional | recommended: pins the router's matched-workload name on its mesh leaf |
+| `ROUTER_WORKLOAD_NAME` | text | pins the router's matched-workload name on its mesh leaf; the cron fails without it |
 
 Plus a Cron Trigger `* * * * *`,
 `compatibility_flags = ["nodejs_compat", "enable_request_signal"]`,
@@ -275,7 +283,8 @@ above the Free plan's 10 ms.
   "triggers": { "crons": ["* * * * *"] },
   "vars": {
     "UPSTREAM_BASE_URL": "https://api.example.com",
-    "VERDICT_TTL_SECONDS": "300"
+    "VERDICT_TTL_SECONDS": "300",
+    "ROUTER_WORKLOAD_NAME": "<router-workload-name>"
   },
   "kv_namespaces": [{ "binding": "VERDICTS", "id": "<your-kv-namespace-id>" }]
 }

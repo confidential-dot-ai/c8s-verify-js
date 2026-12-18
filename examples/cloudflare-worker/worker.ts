@@ -22,7 +22,7 @@ export interface Env {
   VERDICT_TTL_SECONDS?: string;  // e.g. "300"; absent means 300, max 3600
   FMSPC?: string;                // default DEFAULT_FMSPC
   PCK_CA?: string;               // "platform" or "processor"; default "platform"
-  ROUTER_WORKLOAD_NAME?: string; // optional workload name pin on the router's mesh leaf
+  ROUTER_WORKLOAD_NAME: string;  // workload name pin on the router's mesh leaf
 }
 
 const KV_KEY = "c8s:verdict";
@@ -40,7 +40,7 @@ let wasmReady: Promise<void> | undefined;
 let cachedClient:
   | {
       baseUrl: string;
-      workloadName: string | undefined;
+      workloadName: string;
       collateral: TdxCollateral;
       client: C8sClient;
     }
@@ -74,13 +74,10 @@ function sameCollateral(a: TdxCollateral, b: TdxCollateral): boolean {
   );
 }
 
-function readWorkloadName(raw: string | undefined): string | undefined {
-  if (raw === undefined) {
-    return undefined;
-  }
-  const trimmed = raw.trim();
+function readWorkloadName(raw: string | undefined): string {
+  const trimmed = raw?.trim() ?? "";
   if (trimmed === "") {
-    throw new Error("config_invalid: ROUTER_WORKLOAD_NAME must not be blank when set");
+    throw new Error("config_invalid: ROUTER_WORKLOAD_NAME must be set");
   }
   return trimmed;
 }
@@ -133,7 +130,7 @@ export default {
             taImages: TA_IMAGES_JSON,
             operatorKeys: OPERATOR_KEYS_PEM,
             tdxCollateral,
-            ...(workloadName !== undefined && { workloadName }),
+            workloadName,
             ...(chainFloor !== undefined && { chainFloor }),
             // Follows no redirect (a 3xx fails) and gives up after TIMEOUT_MS.
             fetch: (input, init) =>

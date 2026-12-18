@@ -397,13 +397,29 @@ test("end-to-end: a router key, its record and senders", async () => {
     assert.equal(sent[0].router_key, true)
     assert.ok(session.routerKey)
     assert.equal(session.routerKey.xwingEk.length, 1216)
-    // The demo leaf is unstamped, so keyRecord() refuses unless opted in.
+    // Without a workloadName pin, and with the demo's unstamped leaf,
+    // keyRecord() refuses unless opted out of both.
     assert.throws(
-      () => session.keyRecord(),
-      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+      () =>
+        session.keyRecord({
+          allowUnstampedRouter: true,
+        }),
+      (e: unknown) =>
+        e instanceof C8sVerifyError &&
+        e.code === "invalid_request" &&
+        e.message.includes("workloadName"),
+    )
+    assert.throws(
+      () =>
+        session.keyRecord({
+          allowUnpinnedWorkload: true,
+        }),
+      (e: unknown) =>
+        e instanceof C8sVerifyError && e.code === "invalid_request" && e.message.includes("stamp"),
     )
     const record = session.keyRecord({
       allowUnstampedRouter: true,
+      allowUnpinnedWorkload: true,
     })
     assert.deepEqual(record.routeDigests, [DEMO_ROUTE_DIGEST])
     assert.deepEqual(record.routerDigests, [""], "the demo leaf is unstamped")
@@ -414,6 +430,7 @@ test("end-to-end: a router key, its record and senders", async () => {
       session.keyRecord({
         lifetimeSeconds: 60,
         allowUnstampedRouter: true,
+        allowUnpinnedWorkload: true,
       }).expiresAt,
       record.expiresAt - 3540,
     )
@@ -423,6 +440,7 @@ test("end-to-end: a router key, its record and senders", async () => {
           session.keyRecord({
             lifetimeSeconds,
             allowUnstampedRouter: true,
+            allowUnpinnedWorkload: true,
           }),
         /lifetimeSeconds/,
       )
@@ -442,6 +460,7 @@ test("end-to-end: a router key, its record and senders", async () => {
       () =>
         unverifiedRouteSession.keyRecord({
           allowUnstampedRouter: true,
+          allowUnpinnedWorkload: true,
         }),
       (e: unknown) =>
         e instanceof C8sVerifyError &&
@@ -544,16 +563,23 @@ test("end-to-end: a router key, its record and senders", async () => {
         e.details.code === "channel_error",
     )
 
-    // A session that did not ask has no key, even when a host adds the member.
-    const unasked = await client({
-      request: (body) => (body.router_key = true),
-    }).connect()
+    // A session that did not ask has no key.
+    const unasked = await client().connect()
     assert.equal(unasked.routerKey, undefined)
     assert.throws(() => unasked.keyRecord(), /connect with \{ routerKey: true \}/)
 
-    // A host that removes the member, or forges the key or its proof, fails the handshake.
+    // A host that adds or removes the request member, or forges the key or
+    // its proof, fails the handshake.
     const keyBinding = (message: RegExp) => (e: unknown) =>
       e instanceof C8sVerifyError && e.code === "key_binding" && message.test(e.message)
+    const identityBinding = (e: unknown) =>
+      e instanceof C8sVerifyError && e.code === "identity_binding"
+    await assert.rejects(
+      client({
+        request: (body) => (body.router_key = true),
+      }).connect(),
+      identityBinding,
+    )
     await assert.rejects(
       client({
         request: (body) => delete body.router_key,
@@ -571,8 +597,8 @@ test("end-to-end: a router key, its record and senders", async () => {
     const stranger = generateKeyPairSync("ec", {
       namedCurve: "P-256",
     }).privateKey
-    const forged: [string, (key: Record<string, unknown>) => void][] = [
-      ["a proof over another transcript", (key) => (key.proof = earlier!.proof)],
+    // The transcript commits the key, so another key fails the identity proof.
+    const swapped: [string, (key: Record<string, unknown>) => void][] = [
       [
         "another key",
         (key) => {
@@ -582,6 +608,20 @@ test("end-to-end: a router key, its record and senders", async () => {
         },
       ],
       ["another key ID", (key) => (key.key_id = bytesToBase64Url(new Uint8Array(16)))],
+    ]
+    for (const [name, swap] of swapped) {
+      await assert.rejects(
+        client({
+          bundle: (bundle) => swap(bundle.router_key as Record<string, unknown>),
+        }).connect({
+          routerKey: true,
+        }),
+        identityBinding,
+        name,
+      )
+    }
+    const forged: [string, (key: Record<string, unknown>) => void][] = [
+      ["a proof over another transcript", (key) => (key.proof = earlier!.proof)],
       [
         "a proof by another key",
         (key) =>
@@ -605,47 +645,6 @@ test("end-to-end: a router key, its record and senders", async () => {
       )
     }
 
-    // A bundle that shows another leaf once the handshake verified one fails.
-    class Shifting extends C8sClient {
-      reads = 0
-      shiftAfter = Infinity
-      override async fetchAttestation<K extends { readonly ek: Uint8Array }>(
-        nonce: Uint8Array,
-        keyPair: K,
-        followDigests?: boolean,
-        routerKey?: boolean,
-      ) {
-        const bundle = await super.fetchAttestation(nonce, keyPair, followDigests, routerKey)
-        const pem = bundle.ta_cert_pem
-        const ca = pem.slice(pem.indexOf("-----BEGIN", 1))
-        Object.defineProperty(bundle, "ta_cert_pem", {
-          enumerable: true,
-          get: () => (++this.reads > this.shiftAfter ? ca : pem),
-        })
-        return bundle
-      }
-    }
-    const shiftingClient = () =>
-      new Shifting({
-        baseUrl,
-        measurements: DEMO_MEASUREMENTS,
-        meshCaPem,
-        routeDigests: [DEMO_ROUTE_DIGEST],
-        now,
-      })
-    const counting = shiftingClient()
-    await counting.connect({
-      routerKey: true,
-    })
-    const shifted = shiftingClient()
-    // The router key's check reads the leaf last.
-    shifted.shiftAfter = counting.reads - 1
-    await assert.rejects(
-      shifted.connect({
-        routerKey: true,
-      }),
-      keyBinding(/not the one the handshake verified/),
-    )
     for (const [name, value] of [
       [
         "a short key",
