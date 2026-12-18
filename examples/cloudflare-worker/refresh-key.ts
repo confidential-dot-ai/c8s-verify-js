@@ -36,28 +36,20 @@ function env(name: string): string {
   return value;
 }
 
-function optionalEnv(name: string): string | undefined {
-  const value = process.env[name];
-  if (value === undefined) {
-    return undefined;
-  }
-  const trimmed = value.trim();
-  if (trimmed === "") {
-    throw new Error(`config_invalid: ${name} must not be blank when set`);
-  }
-  return trimmed;
-}
-
 /** fetch that follows no redirect and gives up after TIMEOUT_MS unless the caller passes a signal. */
 const fetchNoRedirect: typeof fetch = (input, init) =>
   fetch(input, { ...init, redirect: "error", signal: init?.signal ?? AbortSignal.timeout(TIMEOUT_MS) });
 
+// The router's workload pin: without it, any mesh member's key would pass as the router's.
+const workloadName = env("ROUTER_WORKLOAD_NAME").trim();
+if (workloadName === "") {
+  throw new Error("config_invalid: ROUTER_WORKLOAD_NAME must not be blank");
+}
 const upstreamUrl = parseHttpsBaseUrl(env("UPSTREAM_BASE_URL"));
 if (upstreamUrl === undefined) {
   throw new Error("config_invalid: UPSTREAM_BASE_URL must be an https: URL");
 }
 const upstream = upstreamUrl.toString();
-const workloadName = optionalEnv("ROUTER_WORKLOAD_NAME");
 const accountId = encodeURIComponent(env("CF_ACCOUNT_ID"));
 const namespaceId = encodeURIComponent(env("KV_NAMESPACE_ID"));
 const kvUrl = (key: string) =>
@@ -102,7 +94,7 @@ async function handshake(): Promise<KeyRecord> {
     taImages: TA_IMAGES_JSON,
     operatorKeys: OPERATOR_KEYS_PEM,
     tdxCollateral,
-    ...(workloadName !== undefined && { workloadName }),
+    workloadName,
     ...(chainFloor !== undefined && { chainFloor }),
     fetch: fetchNoRedirect,
   });

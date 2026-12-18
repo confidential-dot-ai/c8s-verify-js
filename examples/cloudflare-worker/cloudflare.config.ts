@@ -15,6 +15,7 @@ export default defineConfig({
     env: {
       UPSTREAM_BASE_URL: bindings.text("https://api.confidential.ai"),
       VERDICT_TTL_SECONDS: bindings.text("300"),
+      ROUTER_WORKLOAD_NAME: bindings.text("<router-workload-name>"),
       VERDICTS: bindings.kv({
         id: "<your-kv-namespace-id>",
       }),

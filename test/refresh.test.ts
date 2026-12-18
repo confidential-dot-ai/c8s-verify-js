@@ -3,6 +3,9 @@
 
 import { test } from "node:test"
 import assert from "node:assert/strict"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+import { build } from "esbuild"
 
 import { refresh } from "../examples/cloudflare-worker/refresh.js"
 import {
@@ -267,4 +270,122 @@ test("key-store helpers validate https URLs and persisted chain floors", () => {
   ]) {
     assert.throws(() => parseChainFloor(bad), /invalid chain floor/, bad)
   }
+})
+
+/**
+ * Run refresh-key.ts with its verifier, pins and collateral stubbed: what it
+ * threw, and how many fetches and clients it made.
+ */
+async function runRefreshKey(
+  env: Record<string, string | undefined>,
+  run: number,
+): Promise<{ error: unknown; fetches: number; clients: number }> {
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..")
+  const stubs: Record<string, string> = {
+    "@confidential.ai/c8s-verify":
+      "export function createPublishedClient() { globalThis.__refreshKeyClients++; throw new Error('no client in this test'); }",
+    "./pins": 'export const TA_IMAGES_JSON = "{}"; export const OPERATOR_KEYS_PEM = "pem";',
+    "./collateral": "export async function fetchIntelTdxCollateral() { return {}; }",
+  }
+  const bundle = await build({
+    entryPoints: [join(root, "examples", "cloudflare-worker", "refresh-key.ts")],
+    bundle: true,
+    format: "esm",
+    platform: "node",
+    plugins: [
+      {
+        name: "refresh-key-stubs",
+        setup(b) {
+          b.onResolve(
+            {
+              filter: /^(@confidential\.ai\/c8s-verify|\.\/pins|\.\/collateral)$/,
+            },
+            (args) => ({
+              path: args.path,
+              namespace: "stub",
+            }),
+          )
+          b.onLoad(
+            {
+              filter: /.*/,
+              namespace: "stub",
+            },
+            (args) => ({
+              contents: stubs[args.path],
+            }),
+          )
+        },
+      },
+    ],
+    write: false,
+  })
+  // A distinct URL per run: the module cache would replay the first run.
+  const source = Buffer.from(`${bundle.outputFiles[0].text}\n// run ${run}`).toString("base64")
+  const saved = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]))
+  const savedFetch = globalThis.fetch
+  const counts = {
+    error: undefined as unknown,
+    fetches: 0,
+    clients: 0,
+  }
+  const g = globalThis as Record<string, unknown>
+  g.__refreshKeyClients = 0
+  globalThis.fetch = () => {
+    counts.fetches++
+    return Promise.reject(new Error("no network in this test"))
+  }
+  const apply = (values: Record<string, string | undefined>) => {
+    for (const [name, value] of Object.entries(values)) {
+      if (value === undefined) {
+        delete process.env[name]
+      } else {
+        process.env[name] = value
+      }
+    }
+  }
+  apply(env)
+  try {
+    await import(`data:text/javascript;base64,${source}`)
+  } catch (e) {
+    counts.error = e
+  } finally {
+    apply(saved)
+    globalThis.fetch = savedFetch
+    counts.clients = g.__refreshKeyClients as number
+    delete g.__refreshKeyClients
+  }
+  return counts
+}
+
+test("refresh-key.ts requires ROUTER_WORKLOAD_NAME before any request", async () => {
+  const env = {
+    UPSTREAM_BASE_URL: "https://api.example.com",
+    FMSPC: "70a06d070000",
+    CF_ACCOUNT_ID: "account",
+    KV_NAMESPACE_ID: "namespace",
+    CF_API_TOKEN: "token",
+  }
+  let run = 0
+  for (const workloadName of [undefined, "", "  "]) {
+    const { error, fetches, clients } = await runRefreshKey(
+      {
+        ...env,
+        ROUTER_WORKLOAD_NAME: workloadName,
+      },
+      run++,
+    )
+    assert.match(String(error), /ROUTER_WORKLOAD_NAME/, JSON.stringify(workloadName))
+    assert.equal(fetches, 0)
+    assert.equal(clients, 0)
+  }
+  // With the pin set, the run gets as far as KV.
+  const pinned = await runRefreshKey(
+    {
+      ...env,
+      ROUTER_WORKLOAD_NAME: "c8s-router",
+    },
+    run++,
+  )
+  assert.doesNotMatch(String(pinned.error), /ROUTER_WORKLOAD_NAME/)
+  assert.ok(pinned.fetches > 0)
 })

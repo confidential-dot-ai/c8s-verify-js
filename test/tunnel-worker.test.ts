@@ -686,6 +686,7 @@ async function livenessWorker(stubModule: string): Promise<{
             },
             () => ({
               contents: `export async function fetchIntelTdxCollateral() {
+              globalThis.__workerTestState.collateralFetches++;
               return {
                 tcbInfo: "tcb",
                 tcbInfoIssuerChain: "chain",
@@ -723,6 +724,7 @@ test("worker.ts enforces https upstream, strips privacy/credential headers, adds
   const stubState = {
     failVerify: false,
     clientsCreated: 0,
+    collateralFetches: 0,
     lastOpts: undefined as Record<string, unknown> | undefined,
     chainFloor: {
       genesis,
@@ -793,13 +795,31 @@ test("worker.ts enforces https upstream, strips privacy/credential headers, adds
   assert.deepEqual(await errorOf(badRes), [500, "config_invalid"])
 
   // Scheduled run writes verdict (with upstream + expirationTtl) and chainFloor, and passes workloadName.
-  const runCron = async () => {
+  const runCron = async (cronEnv: object = env) => {
     const pending: Promise<unknown>[] = []
-    await w.scheduled({}, env, {
+    await w.scheduled({}, cronEnv, {
       waitUntil: (p) => void pending.push(p),
     })
     await Promise.all(pending)
   }
+
+  // Without the workload pin, the cron fails before any request.
+  const logged = t.mock.method(console, "error", () => undefined)
+  for (const ROUTER_WORKLOAD_NAME of [undefined, " "]) {
+    await runCron({
+      ...env,
+      ROUTER_WORKLOAD_NAME,
+    })
+  }
+  assert.equal(logged.mock.callCount(), 2)
+  for (const call of logged.mock.calls) {
+    assert.match(String(call.arguments[1]), /config_invalid: ROUTER_WORKLOAD_NAME/)
+  }
+  logged.mock.restore()
+  assert.equal(stubState.collateralFetches, 0)
+  assert.equal(stubState.clientsCreated, 0)
+  assert.equal(kv.size, 0)
+
   await runCron()
   assert.equal(stubState.clientsCreated, 1)
   assert.equal(stubState.lastOpts?.workloadName, "c8s-router")
