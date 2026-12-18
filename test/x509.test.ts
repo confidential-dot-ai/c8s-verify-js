@@ -15,10 +15,12 @@ import { loadFixtures } from "./helpers.js"
 import {
   OID_15_DER,
   basicConstraintsExt,
+  extension,
   keyUsageExt,
   mintLeaf,
   mintSelfSigned,
   nameDer,
+  tlv,
 } from "./mint-cert.js"
 import { readFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
@@ -144,6 +146,65 @@ test("rejects a leaf whose issuer name is not the CA's subject name", async () =
   const { leafDer } = mintLeaf(ca.leafDer, ca.leafKeyPem, {
     issuerDer: new Uint8Array(nameDer("other-ca.c8s.local")),
   })
+  await assert.rejects(
+    () => verifyCertChain(leafDer, ca.leafDer),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "cert_chain",
+  )
+})
+
+// An extension OID under 1.2.3 that no verifier knows, marked critical.
+const unknownCriticalExt = (): number[] =>
+  SEQ([0x06, 0x02, 0x2a, 0x03], tlv(0x01, [0xff]), OCT([0x05, 0x00]))
+
+test("rejects a chain that carries a critical extension the verifier does not process", async () => {
+  const caExts = [basicConstraintsExt(true), keyUsageExt(true)]
+  const badCa = mintSelfSigned({
+    subjectCN: "critical-ca.c8s.local",
+    extensions: [...caExts, unknownCriticalExt()],
+  })
+  const goodCa = mintSelfSigned({
+    subjectCN: "real-ca.c8s.local",
+    extensions: caExts,
+  })
+  for (const [label, ca, leafExts] of [
+    ["CA", badCa, []],
+    ["leaf", goodCa, [unknownCriticalExt()]],
+  ] as const) {
+    const { leafDer } = mintLeaf(ca.leafDer, ca.leafKeyPem, {
+      extensions: [...leafExts],
+    })
+    await assert.rejects(
+      () => verifyCertChain(leafDer, ca.leafDer),
+      (e: unknown) =>
+        e instanceof C8sVerifyError &&
+        e.code === "cert_chain" &&
+        e.message.includes("critical extension 1.2.3"),
+      label,
+    )
+  }
+})
+
+test("a non-critical unknown extension and a critical subjectAltName still verify", async () => {
+  const ca = mintSelfSigned({
+    subjectCN: "real-ca.c8s.local",
+    extensions: [basicConstraintsExt(true), keyUsageExt(true)],
+  })
+  const san = SEQ([0x06, 0x03, 0x55, 0x1d, 0x11], tlv(0x01, [0xff]), OCT(SEQ(tlv(0x82, [0x61]))))
+  const { leafDer } = mintLeaf(ca.leafDer, ca.leafKeyPem, {
+    extensions: [extension([0x06, 0x02, 0x2a, 0x03], [0x05, 0x00]), san],
+  })
+  await assert.doesNotReject(() => verifyCertChain(leafDer, ca.leafDer))
+})
+
+test("rejects a CA whose cA BOOLEAN is not DER TRUE", async () => {
+  const ca = mintSelfSigned({
+    subjectCN: "lax-ca.c8s.local",
+    extensions: [
+      SEQ([0x06, 0x03, 0x55, 0x1d, 0x13], tlv(0x01, [0xff]), OCT(SEQ(tlv(0x01, [0x01])))),
+      keyUsageExt(true),
+    ],
+  })
+  const { leafDer } = mintLeaf(ca.leafDer, ca.leafKeyPem)
   await assert.rejects(
     () => verifyCertChain(leafDer, ca.leafDer),
     (e: unknown) => e instanceof C8sVerifyError && e.code === "cert_chain",
