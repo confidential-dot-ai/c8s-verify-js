@@ -76,6 +76,9 @@ router digests the handshake verified, and an expiry.
 | `UPSTREAM_BASE_URL` | text | the cluster's public URL, e.g. `https://api.example.com` |
 | `MAX_UPLOAD_BYTES` | text, optional | the largest request body the Worker seals; default 1 MiB, at most 7.75 MiB |
 
+Plus `compatibility_flags = ["enable_request_signal"]`, so a client that
+disconnects aborts its sealed request; `tunnel.config.ts` sets it.
+
 Each request costs one X-Wing encapsulation: 4 to 7 ms of Worker CPU in
 local workerd runs, close to the Free plan's 10 ms limit. Plan on
 **Workers Paid**.
@@ -200,7 +203,8 @@ Without npm, import `./vendor/attestation_wasm_bg.wasm` and
 | `FMSPC` | text, optional | the cluster's Intel TDX FMSPC; default `70a06d070000`, the platform of `api.confidential.ai` |
 | `PCK_CA` | text, optional | `platform` or `processor`, the CA of the hosts' PCK certificates; default `platform` |
 
-Plus a Cron Trigger `* * * * *`, `compatibility_flags = ["nodejs_compat"]`,
+Plus a Cron Trigger `* * * * *`,
+`compatibility_flags = ["nodejs_compat", "enable_request_signal"]`,
 and a **Workers Paid** plan: one `attestLB()` run uses about 1-2 s of CPU,
 above the Free plan's 10 ms.
 
@@ -212,7 +216,7 @@ above the Free plan's 10 ms.
   "name": "my-worker",
   "main": "worker.ts",
   "compatibility_date": "2025-12-01",
-  "compatibility_flags": ["nodejs_compat"],
+  "compatibility_flags": ["nodejs_compat", "enable_request_signal"],
   "triggers": { "crons": ["* * * * *"] },
   "vars": {
     "UPSTREAM_BASE_URL": "https://api.example.com",

@@ -71,6 +71,7 @@ async function main() {
         },
       ],
       compatibilityDate: "2025-12-01",
+      compatibilityFlags: ["enable_request_signal"],
       kvNamespaces: ["KEYS"],
       bindings: {
         UPSTREAM_BASE_URL: "https://router.test",
