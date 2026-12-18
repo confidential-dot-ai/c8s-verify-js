@@ -3,8 +3,13 @@
 
 import { test } from "node:test"
 import assert from "node:assert/strict"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+import { build } from "esbuild"
 
-import { refresh } from "../examples/cloudflare-worker/refresh.js"
+import { recordSigner, refresh } from "../examples/cloudflare-worker/refresh.js"
+import { bytesToBase64Url } from "../src/base64.js"
+import { signKeyRecord, verifyKeyRecord } from "../src/router-key.js"
 import {
   KEY_KEY,
   RETIRED_KEY,
@@ -36,8 +41,11 @@ const fresh = (): KeyRecord => ({
   expiresAt: NOW + 7200,
 })
 
-/** A refresher over KV holding `values`. */
-function refresher(values: Record<string, unknown>) {
+/** A refresher over KV holding `values`; `valid` checks a stored record, every one by default. */
+function refresher(
+  values: Record<string, unknown>,
+  valid: (raw: string) => Promise<boolean> = () => Promise.resolve(true),
+) {
   const kv = new Map(
     Object.entries(values).map(([k, v]) => [k, typeof v === "string" ? v : JSON.stringify(v)]),
   )
@@ -58,6 +66,7 @@ function refresher(values: Record<string, unknown>) {
       calls.handshakes++
       return Promise.resolve(fresh())
     },
+    valid,
     now: () => NOW + 60,
   }
   const stored = () => JSON.parse(kv.get(KEY_KEY) ?? "null") as KeyRecord | null
@@ -266,5 +275,205 @@ test("key-store helpers validate https URLs and persisted chain floors", () => {
     }),
   ]) {
     assert.throws(() => parseChainFloor(bad), /invalid chain floor/, bad)
+  }
+})
+
+/**
+ * Run refresh-key.ts with its verifier, pins and collateral stubbed: what it
+ * threw, and how many fetches and clients it made.
+ */
+async function runRefreshKey(
+  env: Record<string, string | undefined>,
+  run: number,
+): Promise<{ error: unknown; fetches: number; clients: number }> {
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..")
+  const stubs: Record<string, string> = {
+    "@confidential.ai/c8s-verify":
+      "export function createPublishedClient() { globalThis.__refreshKeyClients++; throw new Error('no client in this test'); }\n" +
+      'export { decodeOnePEM } from "./src/pem.ts"; export { signKeyRecord, verifyKeyRecord } from "./src/router-key.ts";',
+    "./pins": 'export const TA_IMAGES_JSON = "{}"; export const OPERATOR_KEYS_PEM = "pem";',
+    "./collateral": "export async function fetchIntelTdxCollateral() { return {}; }",
+  }
+  const bundle = await build({
+    entryPoints: [join(root, "examples", "cloudflare-worker", "refresh-key.ts")],
+    bundle: true,
+    format: "esm",
+    platform: "node",
+    plugins: [
+      {
+        name: "refresh-key-stubs",
+        setup(b) {
+          b.onResolve(
+            {
+              filter: /^(@confidential\.ai\/c8s-verify|\.\/pins|\.\/collateral)$/,
+            },
+            (args) => ({
+              path: args.path,
+              namespace: "stub",
+            }),
+          )
+          b.onLoad(
+            {
+              filter: /.*/,
+              namespace: "stub",
+            },
+            (args) => ({
+              contents: stubs[args.path],
+              resolveDir: root,
+            }),
+          )
+        },
+      },
+    ],
+    write: false,
+  })
+  // A distinct URL per run: the module cache would replay the first run.
+  const source = Buffer.from(`${bundle.outputFiles[0].text}\n// run ${run}`).toString("base64")
+  const saved = Object.fromEntries(Object.keys(env).map((name) => [name, process.env[name]]))
+  const savedFetch = globalThis.fetch
+  const counts = {
+    error: undefined as unknown,
+    fetches: 0,
+    clients: 0,
+  }
+  const g = globalThis as Record<string, unknown>
+  g.__refreshKeyClients = 0
+  globalThis.fetch = () => {
+    counts.fetches++
+    return Promise.reject(new Error("no network in this test"))
+  }
+  const apply = (values: Record<string, string | undefined>) => {
+    for (const [name, value] of Object.entries(values)) {
+      if (value === undefined) {
+        delete process.env[name]
+      } else {
+        process.env[name] = value
+      }
+    }
+  }
+  apply(env)
+  try {
+    await import(`data:text/javascript;base64,${source}`)
+  } catch (e) {
+    counts.error = e
+  } finally {
+    apply(saved)
+    globalThis.fetch = savedFetch
+    counts.clients = g.__refreshKeyClients as number
+    delete g.__refreshKeyClients
+  }
+  return counts
+}
+
+async function recordSigningPem(): Promise<string> {
+  const { privateKey } = (await crypto.subtle.generateKey(
+    {
+      name: "Ed25519",
+    },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair
+  const der = Buffer.from(await crypto.subtle.exportKey("pkcs8", privateKey)).toString("base64")
+  return `-----BEGIN PRIVATE KEY-----\n${der}\n-----END PRIVATE KEY-----\n`
+}
+
+test("refresh-key.ts requires ROUTER_WORKLOAD_NAME before any request", async () => {
+  const env = {
+    UPSTREAM_BASE_URL: "https://api.example.com",
+    FMSPC: "70a06d070000",
+    CF_ACCOUNT_ID: "account",
+    KV_NAMESPACE_ID: "namespace",
+    CF_API_TOKEN: "token",
+    RECORD_SIGNING_KEY: await recordSigningPem(),
+  }
+  let run = 0
+  for (const workloadName of [undefined, "", "  "]) {
+    const { error, fetches, clients } = await runRefreshKey(
+      {
+        ...env,
+        ROUTER_WORKLOAD_NAME: workloadName,
+      },
+      run++,
+    )
+    assert.match(String(error), /ROUTER_WORKLOAD_NAME/, JSON.stringify(workloadName))
+    assert.equal(fetches, 0)
+    assert.equal(clients, 0)
+  }
+  // With the pin set, the run gets as far as KV.
+  const pinned = await runRefreshKey(
+    {
+      ...env,
+      ROUTER_WORKLOAD_NAME: "c8s-router",
+    },
+    run++,
+  )
+  assert.doesNotMatch(String(pinned.error), /ROUTER_WORKLOAD_NAME/)
+  assert.ok(pinned.fetches > 0)
+})
+
+test("refresh replaces a stored record the record check refuses, and keeps one it accepts", async () => {
+  const pair = (await crypto.subtle.generateKey(
+    {
+      name: "Ed25519",
+    },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair
+  const signer = await recordSigner(
+    new Uint8Array(await crypto.subtle.exportKey("pkcs8", pair.privateKey)),
+    verifyKeyRecord,
+    () => NOW + 60,
+  )
+  assert.equal(
+    signer.publicKey,
+    bytesToBase64Url(new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey))),
+  )
+  const { valid } = signer
+  const real = (expiresAt: number) => ({
+    ...record(),
+    version: 1 as const,
+    keyId: bytesToBase64Url(new Uint8Array(16).fill(7)),
+    xwingEk: bytesToBase64Url(new Uint8Array(1216).fill(9)),
+    expiresAt,
+  })
+  const kept = await signKeyRecord(real(NOW + 3600), signer.signingKey)
+  const { r, calls } = refresher(
+    {
+      [KEY_KEY]: kept,
+    },
+    valid,
+  )
+  assert.equal(await refresh(r), "kept")
+  assert.equal(calls.handshakes, 0)
+
+  const { privateKey: otherKey } = (await crypto.subtle.generateKey(
+    {
+      name: "Ed25519",
+    },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair
+  for (const [name, value] of [
+    ["an over-long record", await signKeyRecord(real(NOW + 10 * 365 * 86400), pair.privateKey)],
+    ["an unsigned record", real(NOW + 3600)],
+    ["a value that is not JSON", "{"],
+    ["a record signed by another key", await signKeyRecord(real(NOW + 3600), otherKey)],
+    [
+      "an altered record",
+      {
+        ...kept,
+        expiresAt: NOW + 3000,
+      },
+    ],
+  ] as const) {
+    const { r, calls, stored } = refresher(
+      {
+        [KEY_KEY]: value,
+      },
+      valid,
+    )
+    assert.equal(await refresh(r), "handshake", name)
+    assert.equal(calls.handshakes, 1, name)
+    assert.deepEqual(stored(), fresh(), name)
   }
 })

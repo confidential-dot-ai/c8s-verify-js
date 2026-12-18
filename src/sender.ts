@@ -11,9 +11,11 @@ import { bytesToBase64Url, concatBytes } from "./base64.js"
 import { C8sVerifyError, fail } from "./errors.js"
 import {
   KEY_CT_BYTES,
-  KEY_RECORD_VERSION,
+  checkKeyRecord,
   deriveKeyRequestSecrets,
   parseKeyRecord,
+  verifyRecordSignature,
+  type ParsedKeyRecord,
 } from "./router-key.js"
 import {
   DEFAULT_PREFIX,
@@ -29,8 +31,8 @@ import { xwingEncapsulate } from "./xwing.js"
 export { C8sVerifyError } from "./errors.js"
 export type { C8sErrorCode } from "./errors.js"
 export type { PreparedRequest, TunnelResponse } from "./tunnel.js"
-export type { KeyRecord } from "./router-key.js"
-export { KEY_RECORD_VERSION }
+export type { KeyRecord, VerifyKeyRecordOptions } from "./router-key.js"
+export { KEY_RECORD_VERSION, signKeyRecord, verifyKeyRecord } from "./router-key.js"
 
 /** How long after its timestamp the router still accepts a key request: its replay window. */
 const RESEND_SECONDS = 120
@@ -51,16 +53,26 @@ export interface SenderOptions {
    * Default false: unstamped leaves are refused unless explicitly opted in.
    */
   allowUnstampedRouter?: boolean
+  /**
+   * The Ed25519 public key the record must be signed with ({@link signKeyRecord}):
+   * 32 raw bytes, or their unpadded base64url. Without it, whoever can write
+   * the record is trusted.
+   */
+  recordKey?: Uint8Array | string
 }
 
 /**
  * Open a sender on a key record, as `Session.keyRecord()` returns it. The
- * record is validated strictly, and one past its `expiresAt` is refused with
- * `channel_error`.
+ * record is validated strictly, one past its `expiresAt` is refused with
+ * `channel_error`, and one that expires more than an hour (plus a clock
+ * allowance) from now, or on a clock that is not finite, with
+ * `key_record_denied`. With `recordKey`, an unsigned record is refused here,
+ * and one whose signature does not verify fails every request with
+ * `key_record_denied` before sealing it.
  *
  * A sender runs no attestation: it relies on whoever wrote the record. The
- * record holds no secret, but anyone who can change it can point senders at
- * a key they hold.
+ * record holds no secret, but without `recordKey` anyone who can change it
+ * can point senders at a key they hold.
  */
 export function openSender(record: unknown, options: SenderOptions): Sender {
   if (options === null || typeof options !== "object") {
@@ -70,13 +82,10 @@ export function openSender(record: unknown, options: SenderOptions): Sender {
     allowUnstampedRouter: options.allowUnstampedRouter === true,
   })
   const now = options.now ?? (() => Date.now() / 1000)
-  if (now() >= parsed.expiresAt) {
-    fail("channel_error", "the key record expired: verify the router again", {
-      details: {
-        ended: "expired",
-      },
-    })
-  }
+  checkKeyRecord(parsed, {
+    now,
+    recordKey: options.recordKey,
+  })
   const f = options.fetch ?? globalThis.fetch?.bind(globalThis)
   if (!f) {
     fail("invalid_request", "no fetch implementation available")
@@ -85,7 +94,7 @@ export function openSender(record: unknown, options: SenderOptions): Sender {
   while (typeof baseUrl === "string" && baseUrl.endsWith("/")) {
     baseUrl = baseUrl.slice(0, -1)
   }
-  return new Sender(parsed, baseUrl, options.prefix ?? DEFAULT_PREFIX, f, now)
+  return new Sender(parsed, baseUrl, options.prefix ?? DEFAULT_PREFIX, f, now, options.recordKey)
 }
 
 /** A prepared request's secret, held while its caller may still send it or a send awaits its answer. */
@@ -117,14 +126,17 @@ export class Sender {
   readonly expiresAt: number
   private readonly tunnel: Tunnel
   private readonly slots = new Map<string, Slot>()
+  /** Settles once the record's signature verified; a rejection refuses every request. */
+  private signatureChecked?: Promise<void>
 
   /** @internal Use {@link openSender}. */
   constructor(
-    record: ReturnType<typeof parseKeyRecord>,
+    private readonly record: ParsedKeyRecord,
     baseUrl: string,
     prefix: string,
     f: typeof fetch,
     private readonly now: () => number,
+    private readonly recordKey?: Uint8Array | string,
   ) {
     const { keyId, xwingEk } = record
     this.expiresAt = record.expiresAt
@@ -233,6 +245,11 @@ export class Sender {
         "a sender names the digests of its key record: open a record that holds the digest",
       )
     }
+    this.checkClock()
+    if (this.recordKey !== undefined) {
+      this.signatureChecked ??= verifyRecordSignature(this.record, this.recordKey)
+      await this.signatureChecked
+    }
     this.dropStale()
     const prepared = await this.tunnel.prepare(path, init)
     const id = prepared.requestId
@@ -240,6 +257,7 @@ export class Sender {
       requestId: id,
       timestamp: prepared.timestamp,
       send: async (options) => {
+        this.checkClock()
         this.dropStale()
         const slot = this.slots.get(id)
         if ((slot === undefined || slot.done) && this.tunnel.ended === undefined) {
@@ -267,6 +285,17 @@ export class Sender {
           }
         }
       },
+    }
+  }
+
+  /** Fail closed on a clock no expiry or replay window can be judged by. */
+  private checkClock(): void {
+    if (!Number.isFinite(this.now())) {
+      fail("key_record_denied", "the clock is not a finite number of seconds", {
+        details: {
+          reason: "clock",
+        },
+      })
     }
   }
 

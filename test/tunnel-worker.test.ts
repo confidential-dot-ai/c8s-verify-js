@@ -22,6 +22,7 @@ import {
   rotateAt,
   toHex,
 } from "../examples/cloudflare-worker/key-store.js"
+import { signKeyRecord, type KeyRecord } from "../src/router-key.js"
 import { C8sVerifyError } from "../src/errors.js"
 import type { Refusal } from "../src/envelope.js"
 import { openSender } from "../src/sender.js"
@@ -537,6 +538,7 @@ test("the Worker reports a record it cannot open again once a KV write failed", 
   let failPuts = 1
   const env = {
     UPSTREAM_BASE_URL: "https://lb.test",
+    RECORD_PUBLIC_KEY: bytesToBase64Url(new Uint8Array(32)),
     KEYS: {
       get: (key: string) => Promise.resolve(kv.get(key) ?? null),
       put: (key: string, value: string) => {
@@ -571,6 +573,7 @@ test("tunnel-worker refuses a non-https UPSTREAM_BASE_URL with 500 config_invali
   const kv = new Map<string, string>()
   const env = {
     UPSTREAM_BASE_URL: "http://lb.test",
+    RECORD_PUBLIC_KEY: bytesToBase64Url(new Uint8Array(32)),
     KEYS: {
       get: (key: string) => Promise.resolve(kv.get(key) ?? null),
       put: (key: string, value: string) => {
@@ -586,6 +589,94 @@ test("tunnel-worker refuses a non-https UPSTREAM_BASE_URL with 500 config_invali
   await Promise.allSettled(pending)
   assert.deepEqual(await errorOf(res), [500, "config_invalid"])
   assert.equal(kv.size, 0)
+})
+
+test("tunnel-worker fails closed without a well-formed RECORD_PUBLIC_KEY, before reading KV", async () => {
+  const fetchHandler = await workerFetch()
+  for (const recordKey of [
+    undefined,
+    "",
+    "  ",
+    "not a key",
+    bytesToBase64Url(new Uint8Array(31)),
+    "A".repeat(42) + "B",
+  ]) {
+    let reads = 0
+    const env = {
+      UPSTREAM_BASE_URL: "https://lb.test",
+      ...(recordKey !== undefined && {
+        RECORD_PUBLIC_KEY: recordKey,
+      }),
+      KEYS: {
+        get: () => {
+          reads++
+          return Promise.resolve(null)
+        },
+        put: () => Promise.reject(new Error("no write expected")),
+      },
+    }
+    const res = await fetchHandler(new Request("https://worker.test/"), env, {
+      waitUntil: () => undefined,
+    })
+    assert.deepEqual(await errorOf(res), [500, "config_invalid"], String(recordKey))
+    assert.equal(reads, 0)
+  }
+})
+
+test("tunnel-worker uses only a record signed with RECORD_PUBLIC_KEY, and retires any other", async () => {
+  const fetchHandler = await workerFetch()
+  const pair = (await crypto.subtle.generateKey(
+    {
+      name: "Ed25519",
+    },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair
+  const server = await RouterKeyServer.fromSeed(
+    crypto.getRandomValues(new Uint8Array(16)),
+    crypto.getRandomValues(new Uint8Array(32)),
+  )
+  const unsigned: KeyRecord = {
+    version: 1,
+    keyId: bytesToBase64Url(server.keyId),
+    xwingEk: bytesToBase64Url(server.ek),
+    routeDigests: ["ab".repeat(32)],
+    routerDigests: ["cd".repeat(32)],
+    expiresAt: Math.floor(Date.now() / 1000) + 3600,
+  }
+  const signed = await signKeyRecord(unsigned, pair.privateKey)
+  for (const [name, rec] of [
+    ["unsigned", unsigned],
+    [
+      "altered",
+      {
+        ...signed,
+        routeDigests: ["01".repeat(32)],
+      },
+    ],
+  ] as const) {
+    const kv = new Map([[KEY_KEY, JSON.stringify(rec)]])
+    const env = {
+      UPSTREAM_BASE_URL: "https://lb.test",
+      RECORD_PUBLIC_KEY: bytesToBase64Url(
+        new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey)),
+      ),
+      KEYS: {
+        get: (key: string) => Promise.resolve(kv.get(key) ?? null),
+        put: (key: string, value: string) => {
+          kv.set(key, value)
+          return Promise.resolve()
+        },
+      },
+    }
+    const pending: Promise<unknown>[] = []
+    const res = await fetchHandler(new Request("https://worker.test/"), env, {
+      waitUntil: (p) => void pending.push(p),
+    })
+    await Promise.allSettled(pending)
+    assert.deepEqual(await errorOf(res), [503, "record_invalid"], name)
+    assert.equal(JSON.parse(kv.get(RETIRED_KEY)!).code, "record_invalid", name)
+  }
 })
 
 test("collateral validates fmspc and PCK_CA before issuing fetches", async () => {
@@ -686,6 +777,7 @@ async function livenessWorker(stubModule: string): Promise<{
             },
             () => ({
               contents: `export async function fetchIntelTdxCollateral() {
+              globalThis.__workerTestState.collateralFetches++;
               return {
                 tcbInfo: "tcb",
                 tcbInfoIssuerChain: "chain",
@@ -723,6 +815,7 @@ test("worker.ts enforces https upstream, strips privacy/credential headers, adds
   const stubState = {
     failVerify: false,
     clientsCreated: 0,
+    collateralFetches: 0,
     lastOpts: undefined as Record<string, unknown> | undefined,
     chainFloor: {
       genesis,
@@ -793,13 +886,31 @@ test("worker.ts enforces https upstream, strips privacy/credential headers, adds
   assert.deepEqual(await errorOf(badRes), [500, "config_invalid"])
 
   // Scheduled run writes verdict (with upstream + expirationTtl) and chainFloor, and passes workloadName.
-  const runCron = async () => {
+  const runCron = async (cronEnv: object = env) => {
     const pending: Promise<unknown>[] = []
-    await w.scheduled({}, env, {
+    await w.scheduled({}, cronEnv, {
       waitUntil: (p) => void pending.push(p),
     })
     await Promise.all(pending)
   }
+
+  // Without the workload pin, the cron fails before any request.
+  const logged = t.mock.method(console, "error", () => undefined)
+  for (const ROUTER_WORKLOAD_NAME of [undefined, " "]) {
+    await runCron({
+      ...env,
+      ROUTER_WORKLOAD_NAME,
+    })
+  }
+  assert.equal(logged.mock.callCount(), 2)
+  for (const call of logged.mock.calls) {
+    assert.match(String(call.arguments[1]), /config_invalid: ROUTER_WORKLOAD_NAME/)
+  }
+  logged.mock.restore()
+  assert.equal(stubState.collateralFetches, 0)
+  assert.equal(stubState.clientsCreated, 0)
+  assert.equal(kv.size, 0)
+
   await runCron()
   assert.equal(stubState.clientsCreated, 1)
   assert.equal(stubState.lastOpts?.workloadName, "c8s-router")

@@ -33,7 +33,8 @@ export interface MintedIdentityProof {
 /**
  * Compute the transcript for a session and sign it with the mesh leaf key,
  * exactly as a real LB does. `bundleFields` is the ready-to-assign response
- * stamp, so the mock LB and test fixtures cannot drift apart.
+ * stamp, so the mock LB and test fixtures cannot drift apart. `routerKey` is
+ * the router key a handshake that asks for it commits.
  */
 export async function mintIdentityProof(
   frontDoorMode: string,
@@ -45,6 +46,7 @@ export async function mintIdentityProof(
   caDer: Uint8Array,
   routeDigest: Uint8Array,
   leafKeyPem: string,
+  routerKey?: { keyId: Uint8Array; xwingEk: Uint8Array },
 ): Promise<MintedIdentityProof> {
   const transcript = await identityTranscriptHash(
     frontDoorMode,
@@ -55,6 +57,7 @@ export async function mintIdentityProof(
     leafDer,
     caDer,
     routeDigest,
+    routerKey,
   )
   const proof: MeshIdentityProof = {
     algorithm: IDENTITY_PROOF_ALGORITHM,

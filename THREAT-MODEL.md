@@ -57,6 +57,7 @@ Low-level functions are building blocks for offline verification or custom trans
 
 - Live `C8sClient` connections always enforce freshness (`requireFreshness: false` is refused at construction) and judge certificate validity at the current clock (`at` is refused by `connect()`). Offline `verifyAttestation` retains `requireFreshness: false` (only with `meshCaPem`) and `at` for recorded bundles.
 - `verifyAttestation` allows omitting `expectedXwingEk` for offline re-verification of saved bundles, which proves nothing about key binding for the caller.
+- A caller that asks the router for its key passes `{ routerKey: true }` to `verifyAttestation`: the transcript then commits the bundle's `router_key`, and the result carries the key only once report data matched.
 - `verifyEvidence`, `verifySnpEvidence`, and `verifyTdxEvidence` check bare hardware evidence without cluster identity and require both a measurement pin (`measurements` or `tdxImage`) and a non-empty `Uint8Array` `expectedReportData` unless `allowUnpinned: true` is set.
 - Raw WASM entry points (`verifyEnvelope`, `evaluateEnvelope`) keep `attestation-rs`'s 7-day grace window past `nextUpdate`; higher-level APIs enforce 0-day grace.
 
@@ -69,7 +70,7 @@ Low-level functions are building blocks for offline verification or custom trans
 | Router key (`openSender`) | Per-request ephemeral encapsulation only; dropped after answer | Router decapsulation key lives until replica restart | Integrity only (public values) | Router does not authenticate senders |
 
 - **Shared session trade-off:** one session secret serves every tenant of a shared session. The secret gives no forward secrecy within the session, and storing it in plain form (for example in Workers KV) allows anyone who can read that store and has recorded the traffic to decrypt every tenant's requests. This is accepted when the Worker operator already sees plaintext; restrict the KV namespace to a dedicated, scoped API token, or prefer the router key.
-- **Router-key trade-off:** the key record holds only public values, so readers of the store cannot decrypt traffic. However, anyone who can *modify* the record can substitute their own key and intercept traffic, and whoever obtains a router replica's decapsulation key can decrypt every request and response sealed to it since that replica started. Because the router does not authenticate key-request senders, backends must authenticate callers inside the sealed request.
+- **Router-key trade-off:** the key record holds only public values, so readers of the store cannot decrypt traffic. However, unless senders require a record signed with the verifier's Ed25519 key (`recordKey`), anyone who can *modify* the record can substitute their own key and intercept traffic; a sender refuses a record that expires more than one hour (plus 120 seconds) ahead either way, and whoever obtains a router replica's decapsulation key can decrypt every request and response sealed to it since that replica started. Because the router does not authenticate key-request senders, backends must authenticate callers inside the sealed request.
 
 ## Not proved in any mode
 

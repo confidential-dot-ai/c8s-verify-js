@@ -33,7 +33,7 @@ Choose the entry point for your flow (existing `new C8sClient(options)` calls al
 |---|---|---|---|
 | Verify from what the router publishes (TA log + CA evidence) | `createPublishedClient` | `"tdx"` (TDX-only) | [docs/verification.md](docs/verification.md#published-trust) |
 | Verify with out-of-band pins (mesh CA and/or allowlist) | `createPinnedClient` | `"snp"` | [docs/verification.md](docs/verification.md#pinned-trust) |
-| Send to a verified router key, holding no secret (no WASM; Cloudflare Workers) | `openSender` (`@confidential.ai/c8s-verify/sender`) | — | [docs/sessions.md](docs/sessions.md#sending-to-the-router-key) |
+| Send to a verified router key, holding no secret (no WASM; Cloudflare Workers) | `openSender` (`@confidential.ai/c8s-verify/sender`); `signKeyRecord` and the `recordKey` option to sign the key record and require its signature | — | [docs/sessions.md](docs/sessions.md#sending-to-the-router-key) |
 | Send on a shared session (no WASM; Cloudflare Workers) | `openHolder` (`@confidential.ai/c8s-verify/holder`) | — | [docs/sessions.md](docs/sessions.md#sharing-a-session-with-holders) |
 | Verify a serving TLS leaf (raw TLS transports only) | `client.attestLB()` | client's | [docs/attest-lb-and-evidence.md](docs/attest-lb-and-evidence.md#attesting-a-tls-connection-attest-lb) |
 | Verify bare hardware evidence or raw WASM envelopes | `verifySnpEvidence`, `verifyTdxEvidence`, `verifyEvidence` | explicit (`verifyEvidence`: `"snp"`) | [docs/attest-lb-and-evidence.md](docs/attest-lb-and-evidence.md#verifying-bare-evidence) |

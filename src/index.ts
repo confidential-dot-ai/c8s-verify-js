@@ -43,7 +43,7 @@ import type { Expect } from "./envelope.js"
 import { SHARED_SESSION_VERSION, type SharedSession } from "./holder.js"
 import { bytesToBase64Url, bytesToHex, bytesToUtf8 } from "./base64.js"
 import { KEY_RECORD_LIFETIME_SECONDS, KEY_RECORD_VERSION, type KeyRecord } from "./router-key.js"
-import { verifyRouterKey, type RouterKey } from "./router-key-proof.js"
+import type { RouterKey } from "./router-key-proof.js"
 import { C8sVerifyError, fail, quoteWire } from "./errors.js"
 import type { TdxImage } from "./manifest.js"
 import type { RtmrPins } from "./pins.js"
@@ -145,9 +145,9 @@ export type { Evidence, SnpEvidence, TdxEvidence } from "./evidence-types.js"
 export type { PreparedRequest, RequestInit, TunnelResponse } from "./tunnel.js"
 export type { Expect } from "./envelope.js"
 export type { SharedSession } from "./holder.js"
-export type { KeyRecord, ParseKeyRecordOptions } from "./router-key.js"
+export type { KeyRecord, ParseKeyRecordOptions, VerifyKeyRecordOptions } from "./router-key.js"
 // The sender entry point's API, for a bundle that has only this entry point.
-export { openSender, Sender } from "./sender.js"
+export { openSender, Sender, signKeyRecord, verifyKeyRecord } from "./sender.js"
 export type { SenderOptions, SenderRequestInit } from "./sender.js"
 export type { RouterKey } from "./router-key-proof.js"
 
@@ -394,8 +394,11 @@ interface SessionOptions {
   shareableSecret?: Uint8Array
   /** Whether the handshake asked for a following session; default strict. */
   followDigests?: boolean
-  /** The router key the handshake verified, and the router digest of its leaf. */
-  routerKey?: { key: RouterKey; routerDigest: Uint8Array }
+  /**
+   * The router key the handshake verified, the router digest of its leaf, and
+   * whether the handshake's policy pinned `workloadName`.
+   */
+  routerKey?: { key: RouterKey; routerDigest: Uint8Array; workloadPinned: boolean }
 }
 
 export interface ConnectOptions {
@@ -807,23 +810,27 @@ export class C8sClient {
     routes?: PublishedRoutes
     bundle?: AttestationBundle
     sharedSecret: Uint8Array
-    routerKey?: { key: RouterKey; routerDigest: Uint8Array }
+    routerKey?: SessionOptions["routerKey"]
   }> {
     const keyPair = await generateXWingKeyPair()
     try {
       let bundle: AttestationBundle | undefined
+      let workloadPinned = false
       const { attestation, routes } = await this.attestOnce(
         async (nonce) =>
           (bundle = await this.fetchAttestation(nonce, keyPair, followDigests, askRouterKey)),
-        (bundle, nonce, policy) =>
-          verifyAttestationWith(verifiersOf(this), bundle, nonce, policy, keyPair.ek),
+        (bundle, nonce, policy) => {
+          workloadPinned = policy.workloadName !== undefined
+          return verifyAttestationWith(verifiersOf(this), bundle, nonce, policy, keyPair.ek, {
+            routerKey: askRouterKey,
+          })
+        },
       )
       checkSessionKind(bundle, followDigests)
-      // A router_key the handshake did not ask for is not used.
       const routerKey =
-        askRouterKey && bundle !== undefined
-          ? await verifyRouterKey(bundle, attestation.keyAgreementContext, attestation.cert.sha256)
-          : undefined
+        attestation.routerKey === undefined
+          ? undefined
+          : { ...attestation.routerKey, workloadPinned }
       const sharedSecret = await xwingDecapsulate(keyPair, attestation.keyExchange.xwingCt)
       return {
         attestation,
@@ -1052,6 +1059,7 @@ export class Session {
    */
   readonly routerKey?: RouterKey
   private readonly routerDigest?: Uint8Array
+  private readonly workloadPinned: boolean
   private readonly tunnel: Tunnel
   private readonly establishedAt: number
   private readonly shareable: boolean
@@ -1073,6 +1081,7 @@ export class Session {
     this.followDigests = o.followDigests === true
     this.routerKey = o.routerKey?.key
     this.routerDigest = o.routerKey?.routerDigest
+    this.workloadPinned = o.routerKey?.workloadPinned === true
     this.exporter = o.exporter
     this.tunnel = new Tunnel({
       baseUrl: o.baseUrl,
@@ -1216,10 +1225,19 @@ export class Session {
    * Throws `invalid_request` unless the session was connected with
    * `{ routerKey: true }`, the handshake verified the route policy
    * (`routeDigests`, `routeOperatorKeys`, or `taImages`), `lifetimeSeconds` is
-   * in `1..KEY_RECORD_LIFETIME_SECONDS`, and the router leaf carried a
-   * matched-workload stamp (unless `{ allowUnstampedRouter: true }` is set).
+   * in `1..KEY_RECORD_LIFETIME_SECONDS`, the router leaf carried a
+   * matched-workload stamp (unless `{ allowUnstampedRouter: true }` is set),
+   * and the handshake pinned `workloadName`, so the key is the router
+   * workload's. `{ allowUnpinnedWorkload: true }` publishes the key of
+   * whichever mesh member answered the handshake.
    */
-  keyRecord(options: { lifetimeSeconds?: number; allowUnstampedRouter?: boolean } = {}): KeyRecord {
+  keyRecord(
+    options: {
+      lifetimeSeconds?: number
+      allowUnstampedRouter?: boolean
+      allowUnpinnedWorkload?: boolean
+    } = {},
+  ): KeyRecord {
     if (this.routerKey === undefined || this.routerDigest === undefined) {
       fail("invalid_request", "the session has no router key: connect with { routerKey: true }")
     }
@@ -1227,6 +1245,12 @@ export class Session {
       fail(
         "invalid_request",
         "cannot build a key record without a verified route policy: pin routeDigests, routeOperatorKeys, or taImages",
+      )
+    }
+    if (!this.workloadPinned && options?.allowUnpinnedWorkload !== true) {
+      fail(
+        "invalid_request",
+        "cannot build a key record without a workloadName pin: pin the router's workload, or pass { allowUnpinnedWorkload: true }",
       )
     }
     if (this.routerDigest.length === 0 && options?.allowUnstampedRouter !== true) {
