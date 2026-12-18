@@ -49,8 +49,13 @@
     "LICENSE-APACHE",
     "LICENSE-MIT",
     "PROTOCOL.md",
-    "README.md"
+    "README.md",
+    "THREAT-MODEL.md"
   ],
+  "publishConfig": {
+    "access": "public",
+    "provenance": true
+  },
   "scripts": {
     "build:wasm": "bash scripts/build-wasm.sh",
     "build": "tsc -p tsconfig.build.json && node scripts/copy-assets.mjs",
@@ -70,9 +75,9 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@noble/hashes": "^2.4.0",
+    "@noble/hashes": "2.5.0",
     "@noble/post-quantum": "0.8.0",
-    "yaml": "^2.9.1",
+    "yaml": "2.9.1",
     "zod": "4.6.7"
   },
   "engines": {

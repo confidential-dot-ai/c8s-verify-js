@@ -6,14 +6,17 @@ name: Release
 #   git tag v1.2.3-rc1   # preview → npm dist-tag `next`, GitHub prerelease
 #   git push origin <tag>
 #
-# The tag must match the version in package.json (and package-lock.json) — the
-# version-guard job fails the release otherwise. Tests run via test.yml, and the
-# published package embeds the exact WASM verifier artifact the tests ran against.
+# The tag must point to a commit reachable from origin/main and match the
+# version in package.json (and package-lock.json) — the version-guard job fails
+# the release otherwise. Tests run via test.yml, the read-only build job packs
+# the tarball and standalone files using the exact WASM verifier artifact the
+# tests ran against, and the publish job publishes that tarball with
+# `--ignore-scripts` and no dev dependencies installed.
 #
-# Publishing needs the `NPM_TOKEN` repository secret: an npm granular access
-# token with read/write on the @confidential.ai/c8s-verify package. `--provenance` additionally
-# requires this repository to be public and `repository.url` in package.json to
-# point at it.
+# Publishing uses npm trusted publishing (OIDC via `id-token: write` inside the
+# `npm-release` GitHub environment, with no long-lived NPM_TOKEN secret).
+# `--provenance` requires this repository to be public and `repository.url` in
+# package.json to point at it.
 
 on:
   push:
@@ -27,15 +30,24 @@ permissions:
 
 jobs:
   version-guard:
-    name: Tag matches package version
+    name: Tag matches package version and origin/main
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
-      - name: Check tag is semver and equals package.json/package-lock.json version
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check tag is semver, on origin/main, and equals package version
         run: |
           semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?(\+[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
           if ! printf '%s\n' "$GITHUB_REF_NAME" | grep -qE "$semver"; then
             echo "::error::tag '$GITHUB_REF_NAME' is not a v-prefixed semver version (expected e.g. v1.2.3 or v1.2.3-rc1)"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::tag '$GITHUB_REF_NAME' ($(git rev-parse HEAD)) is not reachable from origin/main"
             exit 1
           fi
           pkg="$(node -p 'require("./package.json").version')"
@@ -50,18 +62,18 @@ jobs:
     needs: version-guard
     uses: ./.github/workflows/test.yml
 
-  publish:
-    name: Publish npm package & GitHub release
+  build:
+    name: Build release artifacts
     needs: [version-guard, test]
     runs-on: ubuntu-latest
     permissions:
-      contents: write # create the GitHub release
-      id-token: write # npm --provenance attestation and the standalone files' attestation
-      attestations: write # attest the standalone files
+      contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       # The WASM verifier built and tested in the test workflow (same run) —
-      # publish those exact bytes rather than rebuilding.
+      # package those exact bytes rather than rebuilding.
       - uses: actions/download-artifact@v4
         with:
           name: wasm
@@ -69,8 +81,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-          cache: npm
-          registry-url: https://registry.npmjs.org
       - run: npm ci
       - run: npm run build
       - name: Pack release tarball
@@ -78,14 +88,39 @@ jobs:
       # The same build as one module plus the .wasm, for users who cannot take
       # an npm dependency (examples/cloudflare-worker/NO-NPM-INSTALL.md).
       - run: npm run build:standalone
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-artifacts
+          path: |
+            confidential.ai-c8s-verify-*.tgz
+            standalone/c8s-verify-*.mjs
+            standalone/attestation_wasm_bg.wasm
+            standalone/SHA256SUMS
+          if-no-files-found: error
+
+  publish:
+    name: Publish npm package & GitHub release
+    needs: [version-guard, test, build]
+    runs-on: ubuntu-latest
+    environment: npm-release
+    permissions:
+      contents: write # create the GitHub release
+      id-token: write # npm trusted publishing + provenance and standalone attestation
+      attestations: write # attest the standalone files
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-artifacts
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
       - uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
             standalone/c8s-verify-*.mjs
             standalone/attestation_wasm_bg.wasm
       - name: Publish to npm
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           version="${GITHUB_REF_NAME#v}"
           # Pre-releases (any `-` suffix) publish under the `next` dist-tag so
@@ -95,13 +130,13 @@ jobs:
             *) dist_tag=latest ;;
           esac
           echo "publishing @confidential.ai/c8s-verify@$version with dist-tag '$dist_tag'"
-          npm publish --provenance --access public --tag "$dist_tag"
+          npm publish "confidential.ai-c8s-verify-$version.tgz" --provenance --access public --ignore-scripts --tag "$dist_tag"
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          args=(--verify-tag --title "c8s-verify $GITHUB_REF_NAME" --generate-notes)
+          args=(--repo "$GITHUB_REPOSITORY" --verify-tag --title "c8s-verify $GITHUB_REF_NAME" --generate-notes)
           case "$version" in
             *-*) args+=(--prerelease) ;;
           esac

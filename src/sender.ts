@@ -46,6 +46,11 @@ export interface SenderOptions {
   fetch?: typeof fetch
   /** The clock, in Unix seconds: request timestamps and the record's expiry. */
   now?: () => number
+  /**
+   * Accept `""` in `routerDigests`, which names an unstamped router leaf.
+   * Default false: unstamped leaves are refused unless explicitly opted in.
+   */
+  allowUnstampedRouter?: boolean
 }
 
 /**
@@ -58,10 +63,12 @@ export interface SenderOptions {
  * a key they hold.
  */
 export function openSender(record: unknown, options: SenderOptions): Sender {
-  const parsed = parseKeyRecord(record)
   if (options === null || typeof options !== "object") {
     fail("invalid_request", "sender options must be an object")
   }
+  const parsed = parseKeyRecord(record, {
+    allowUnstampedRouter: options.allowUnstampedRouter === true,
+  })
   const now = options.now ?? (() => Date.now() / 1000)
   if (now() >= parsed.expiresAt) {
     fail("channel_error", "the key record expired: verify the router again", {
@@ -137,10 +144,12 @@ export class Sender {
       seal: async (plaintext, requestId, timestamp) => {
         const { ct, sharedSecret } = await xwingEncapsulate(xwingEk)
         let requestSecret: Uint8Array
+        let exporter: Uint8Array | undefined
         try {
-          ;({ requestSecret } = await deriveKeyRequestSecrets(sharedSecret, keyId, ct))
+          ;({ requestSecret, exporter } = await deriveKeyRequestSecrets(sharedSecret, keyId, ct))
         } finally {
           sharedSecret.fill(0)
+          exporter?.fill(0)
         }
         let key: CryptoKey
         try {

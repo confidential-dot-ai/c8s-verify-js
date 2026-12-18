@@ -80,6 +80,7 @@ test("each option reaches the verifier under its platform's param", async () => 
       name: "snp HOSTDATA binding",
       options: {
         ...SNP,
+        allowUnpinned: true,
         hostDataBinding: {
           anchorDigest: HEX32("ee"),
         },
@@ -117,6 +118,7 @@ test("each option reaches the verifier under its platform's param", async () => 
         ...TDX,
         platform: "tdx",
         tdxImage: IMAGE,
+        allowUnpinned: true,
         rtmr3Binding: {
           anchorDigest: HEX48("05"),
           extends: [DIGEST],
@@ -136,6 +138,7 @@ test("each option reaches the verifier under its platform's param", async () => 
         ...TDX,
         platform: "tdx",
         tdxImage: IMAGE,
+        allowUnpinned: true,
         rtmr3Binding: {
           anchorDigest: HEX48("05"),
           journal: [DIGEST],
@@ -321,6 +324,7 @@ test("each verifier answer maps to its c8s-verify error code", async () => {
         ...TDX,
         platform: "tdx",
         tdxImage: IMAGE,
+        allowUnpinned: true,
       }),
       (e: unknown) => {
         assert.ok(e instanceof C8sVerifyError, c.name)
@@ -413,6 +417,7 @@ test("a passing verdict without current collateral fails closed", async () => {
       ...TDX,
       platform: "tdx",
       tdxImage: IMAGE,
+      allowUnpinned: true,
     })
     if (c.want === undefined) {
       assert.equal((await run).ok, true, c.name)
@@ -472,6 +477,7 @@ test("a held RTMR[3] binding without a well-formed RTMR[3] fails closed", async 
         ...TDX,
         platform: "tdx",
         tdxImage: IMAGE,
+        allowUnpinned: true,
         rtmr3Binding: {
           anchorDigest: HEX48("05"),
         },

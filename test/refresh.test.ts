@@ -1,59 +1,50 @@
 // The Worker example's refresher decisions (examples/cloudflare-worker/refresh.ts)
-// against in-memory KV and a stub router.
+// against in-memory KV.
 
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
-import { MAX_PUBLICATION_BYTES, refresh } from "../examples/cloudflare-worker/refresh.js"
+import { refresh } from "../examples/cloudflare-worker/refresh.js"
 import {
   KEY_KEY,
   RETIRED_KEY,
   SIGNAL_KEY,
+  parseChainFloor,
+  parseHttpsBaseUrl,
   type KeyRecord,
 } from "../examples/cloudflare-worker/key-store.js"
 
 const NOW = 1_800_000_000
 const DIGEST = "ab".repeat(32)
 const OLD = "01".repeat(32)
+const ROUTER = "cd".repeat(32)
 
 const record = (): KeyRecord => ({
   version: 1,
   keyId: "k1",
   xwingEk: "ek",
   routeDigests: [OLD],
-  routerDigests: [""],
+  routerDigests: [ROUTER],
   expiresAt: NOW + 3600,
 })
 
-/** The record a handshake verifies. */
+/** The record a handshake verifies: carries only the single active route digest. */
 const fresh = (): KeyRecord => ({
   ...record(),
   keyId: "k2",
+  routeDigests: [DIGEST],
   expiresAt: NOW + 7200,
 })
 
-/** A refresher over KV holding `values`, whose router publishes `publication`. */
-function refresher(values: Record<string, unknown>, publication?: () => Response) {
+/** A refresher over KV holding `values`. */
+function refresher(values: Record<string, unknown>) {
   const kv = new Map(
     Object.entries(values).map(([k, v]) => [k, typeof v === "string" ? v : JSON.stringify(v)]),
   )
   const calls = {
     handshakes: 0,
-    fetched: [] as string[],
-    inits: [] as (RequestInit | undefined)[],
   }
   const r = {
-    upstream: "https://lb.test/",
-    fetch: ((input: string, init?: RequestInit) => {
-      calls.fetched.push(input)
-      calls.inits.push(init)
-      return Promise.resolve(
-        publication?.() ??
-          new Response(null, {
-            status: 404,
-          }),
-      )
-    }) as typeof fetch,
     get: (key: string) => Promise.resolve(kv.get(key)),
     delete: (key: string) => {
       kv.delete(key)
@@ -67,10 +58,6 @@ function refresher(values: Record<string, unknown>, publication?: () => Response
       calls.handshakes++
       return Promise.resolve(fresh())
     },
-    verifyRoutes: (publication: Uint8Array) =>
-      Promise.resolve({
-        routeDigest: new TextDecoder().decode(publication),
-      }),
     now: () => NOW + 60,
   }
   const stored = () => JSON.parse(kv.get(KEY_KEY) ?? "null") as KeyRecord | null
@@ -88,92 +75,29 @@ const routeSignal = () =>
     routeDigest: DIGEST,
   })
 
-test("refresh adds a verified route digest to the record without a handshake", async () => {
-  const { r, kv, calls, stored } = refresher(
-    {
-      [KEY_KEY]: record(),
-      [SIGNAL_KEY]: routeSignal(),
-    },
-    () => new Response(DIGEST),
-  )
-  assert.equal(await refresh(r), "updated")
-  assert.deepEqual(stored(), {
-    ...record(),
-    routeDigests: [OLD, DIGEST],
+test("refresh runs a full handshake on route_digest_changed and replaces the route digest cleanly", async () => {
+  const { r, kv, calls, stored } = refresher({
+    [KEY_KEY]: record(),
+    [SIGNAL_KEY]: routeSignal(),
   })
-  assert.equal(calls.handshakes, 0)
-  assert.deepEqual(calls.fetched, ["https://lb.test/.well-known/c8s/routes"])
-  assert.equal(calls.inits[0]?.redirect, "manual")
-  assert.ok(calls.inits[0]?.signal instanceof AbortSignal)
-  assert.equal(kv.has(SIGNAL_KEY), false)
-})
-
-test("refresh keeps the newest route digests a record can hold", async () => {
-  const full = Array.from(
-    {
-      length: 8,
-    },
-    (_, i) => i.toString(16).padStart(64, "0"),
-  )
-  const { r, stored } = refresher(
-    {
-      [KEY_KEY]: {
-        ...record(),
-        routeDigests: full,
-      },
-      [SIGNAL_KEY]: routeSignal(),
-    },
-    () => new Response(DIGEST),
-  )
-  assert.equal(await refresh(r), "updated")
-  assert.deepEqual(stored()?.routeDigests, [...full.slice(1), DIGEST])
-})
-
-test("refresh runs a handshake for a route digest the publication does not carry", async () => {
-  const { r, calls, stored } = refresher(
-    {
-      [KEY_KEY]: record(),
-      [SIGNAL_KEY]: routeSignal(),
-    },
-    () => new Response("cd".repeat(32)),
-  )
   assert.equal(await refresh(r), "handshake")
   assert.equal(calls.handshakes, 1)
   assert.deepEqual(stored(), fresh())
-})
-
-test("refresh stops reading a publication over the limit", async () => {
-  let pulled = 0
-  const chunk = new Uint8Array(1 << 20)
-  const { r, stored } = refresher(
-    {
-      [KEY_KEY]: record(),
-      [SIGNAL_KEY]: routeSignal(),
-    },
-    () =>
-      new Response(
-        new ReadableStream<Uint8Array>({
-          pull: (c) => {
-            pulled++
-            c.enqueue(chunk)
-          },
-        }),
-      ),
-  )
-  assert.equal(await refresh(r), "handshake")
-  assert.ok(pulled <= MAX_PUBLICATION_BYTES / chunk.length + 2, `${pulled} chunks read`)
-  assert.deepEqual(stored(), fresh())
+  assert.deepEqual(stored()?.routeDigests, [DIGEST])
+  assert.equal(kv.has(SIGNAL_KEY), false)
 })
 
 test("refresh runs a handshake on a router digest change", async () => {
-  const { r, calls } = refresher({
+  const { r, kv, calls, stored } = refresher({
     [KEY_KEY]: record(),
     [SIGNAL_KEY]: signal("router_digest_changed", {
       taCertPem: "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n",
     }),
   })
   assert.equal(await refresh(r), "handshake")
-  assert.deepEqual(calls.fetched, [])
+  assert.equal(calls.handshakes, 1)
+  assert.deepEqual(stored(), fresh())
+  assert.equal(kv.has(SIGNAL_KEY), false)
 })
 
 test("refresh replaces an unreadable record with a handshake", async () => {
@@ -267,17 +191,80 @@ test("a retired record stays, with its signal, when the new handshake fails", as
 })
 
 test("a retired record gets a handshake even with a route digest signal pending", async () => {
-  const { r, kv, calls, stored } = refresher(
-    {
-      [KEY_KEY]: record(),
-      [RETIRED_KEY]: signal("sender_ended"),
-      [SIGNAL_KEY]: routeSignal(),
-    },
-    () => new Response(DIGEST),
-  )
+  const { r, kv, stored } = refresher({
+    [KEY_KEY]: record(),
+    [RETIRED_KEY]: signal("sender_ended"),
+    [SIGNAL_KEY]: routeSignal(),
+  })
   assert.equal(await refresh(r), "handshake")
-  assert.deepEqual(calls.fetched, [])
   assert.deepEqual(stored(), fresh())
   assert.equal(kv.has(RETIRED_KEY), false)
   assert.equal(kv.has(SIGNAL_KEY), false)
+})
+
+test("two overlapping refresh runs keep the newer record and do not delete a newer signal", async () => {
+  const { r, kv, stored } = refresher({
+    [KEY_KEY]: record(),
+    [SIGNAL_KEY]: routeSignal(),
+  })
+  const newer: KeyRecord = {
+    ...fresh(),
+    keyId: "k-newer",
+    expiresAt: NOW + 9000,
+  }
+  const newerSignal = JSON.stringify({
+    keyId: "k-newer",
+    expiresAt: NOW + 9000,
+    code: "route_digest_changed",
+  })
+  r.handshake = () => {
+    // Simulate another run finishing and a new signal arriving before this run commits.
+    kv.set(KEY_KEY, JSON.stringify(newer))
+    kv.set(SIGNAL_KEY, newerSignal)
+    return Promise.resolve(fresh())
+  }
+  assert.equal(await refresh(r), "handshake")
+  assert.deepEqual(stored(), newer)
+  assert.equal(kv.get(SIGNAL_KEY), newerSignal)
+})
+
+test("key-store helpers validate https URLs and persisted chain floors", () => {
+  assert.equal(parseHttpsBaseUrl("https://api.example.com")?.origin, "https://api.example.com")
+  for (const bad of [
+    undefined,
+    "",
+    "http://api.example.com",
+    "ftp://api.example.com",
+    "not-a-url",
+  ]) {
+    assert.equal(parseHttpsBaseUrl(bad), undefined, String(bad))
+  }
+  assert.equal(parseChainFloor(undefined), undefined)
+  assert.equal(parseChainFloor(null), undefined)
+  const valid = {
+    genesis: "01".repeat(32),
+    seq: 3,
+    hash: "02".repeat(32),
+  }
+  assert.deepEqual(parseChainFloor(JSON.stringify(valid)), valid)
+  for (const bad of [
+    "{not json",
+    "null",
+    "[]",
+    JSON.stringify({
+      ...valid,
+      seq: -1,
+    }),
+    JSON.stringify({
+      ...valid,
+      genesis: "bad",
+    }),
+    JSON.stringify({
+      genesis: "01".repeat(32),
+      seq: 0,
+      hash: "02".repeat(32),
+    }),
+  ]) {
+    assert.throws(() => parseChainFloor(bad), /invalid chain floor/, bad)
+  }
 })

@@ -2,7 +2,12 @@ import { fail } from "./errors.js"
 import type { SnpEvidence, TdxEvidence } from "./evidence-types.js"
 import { verifyEvidence, type EvidenceResult, type VerifyEvidenceOptions } from "./verify.js"
 
-const IMAGE_AND_REPORT = ["measurements", "expectedReportData", "initDataHash"] as const
+const IMAGE_AND_REPORT = [
+  "measurements",
+  "expectedReportData",
+  "initDataHash",
+  "allowUnpinned",
+] as const
 const SNP = [
   ...IMAGE_AND_REPORT,
   "minTcb",
@@ -53,11 +58,13 @@ function platformOptions(
     }
   }
   const selected = { ...options, platform }
-  if (
-    selected.expectedReportData !== undefined &&
-    !(selected.expectedReportData instanceof Uint8Array)
-  ) {
-    fail("invalid_request", "expectedReportData must be a Uint8Array")
+  if (selected.expectedReportData !== undefined) {
+    if (!(selected.expectedReportData instanceof Uint8Array)) {
+      fail("invalid_request", "expectedReportData must be a Uint8Array")
+    }
+    if (selected.expectedReportData.length === 0) {
+      fail("invalid_request", "expectedReportData must not be empty")
+    }
   }
   return selected
 }

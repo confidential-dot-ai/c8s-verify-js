@@ -10,14 +10,16 @@ import { generateKeyPairSync, sign } from "node:crypto"
 import { openHolder } from "../src/holder.js"
 import { openSender } from "../src/sender.js"
 import { base64UrlToBytes, bytesToBase64Url, hexToBytes } from "../src/base64.js"
-import { DEMO_MEASUREMENTS, DEMO_REQUIRE_FRESHNESS, DEMO_ROUTE_DIGEST } from "../demo/config.js"
-import { loadFixtures } from "./helpers.js"
+import { DEMO_MEASUREMENTS, DEMO_ROUTE_DIGEST } from "../demo/config.js"
+import { injectVerifiers } from "../src/verify.js"
+import { acceptingFreshness, loadFixtures } from "./helpers.js"
 import { fixtureCollateral, OCT_2026, pinClock } from "./collateral.js"
 
-/** C8sClient with the recorded collateral of its fixture. */
+/** C8sClient with the recorded collateral of its fixture and freshness stand-in for the mock's recorded SNP report. */
 class C8sClient extends Client {
   constructor(o: C8sClientOptions) {
     super({ ...fixtureCollateral(o.platform), ...o })
+    injectVerifiers(this, acceptingFreshness())
   }
 }
 
@@ -59,7 +61,6 @@ test("end-to-end: identity-bound attestation and transcript-keyed channel", asyn
     const client = new C8sClient({
       baseUrl: `http://localhost:${port}`,
       measurements: DEMO_MEASUREMENTS,
-      requireFreshness: DEMO_REQUIRE_FRESHNESS,
       meshCaPem,
       routeDigests: [DEMO_ROUTE_DIGEST],
     })
@@ -70,7 +71,7 @@ test("end-to-end: identity-bound attestation and transcript-keyed channel", asyn
     assert.equal(session.followDigests, true)
     assert.equal(session.attestation.platform, "snp")
     assert.equal(session.attestation.measurement, DEMO_MEASUREMENTS[0])
-    assert.equal(session.attestation.identityBound, false) // recorded evidence
+    assert.equal(session.attestation.identityBound, true)
     assert.equal(session.attestation.keyAgreementContext.length, 48)
     assert.equal(session.attestation.cert.subjectCN, "lb.demo.c8s.local")
     assert.equal(session.attestation.trustClass, "specific-cluster") // meshCaPem pinned
@@ -126,7 +127,6 @@ test("end-to-end: identity-bound attestation and transcript-keyed channel", asyn
     const shareable = await new C8sClient({
       baseUrl: `http://localhost:${port}`,
       measurements: DEMO_MEASUREMENTS,
-      requireFreshness: DEMO_REQUIRE_FRESHNESS,
       meshCaPem,
       routeDigests: [DEMO_ROUTE_DIGEST],
     }).connect({
@@ -166,7 +166,6 @@ test("end-to-end: identity-bound attestation and transcript-keyed channel", asyn
     const clocked = await new C8sClient({
       baseUrl: `http://localhost:${port}`,
       measurements: DEMO_MEASUREMENTS,
-      requireFreshness: DEMO_REQUIRE_FRESHNESS,
       meshCaPem,
       routeDigests: [DEMO_ROUTE_DIGEST],
       now: () => now,
@@ -230,7 +229,6 @@ test("end-to-end: strict and following sessions, and a host that flips the kind"
       new C8sClient({
         baseUrl: `http://localhost:${port}`,
         measurements: DEMO_MEASUREMENTS,
-        requireFreshness: DEMO_REQUIRE_FRESHNESS,
         meshCaPem,
         routeDigests: [DEMO_ROUTE_DIGEST],
         fetch: rewriting(rewrite),
@@ -318,7 +316,9 @@ test("end-to-end: strict and following sessions, and a host that flips the kind"
       client({
         request: (body) => (body.follow_digests = true),
       }).connect(),
-      bundleCheck(/carries follow_digests true, but the handshake asked for a strict session/),
+      bundleCheck(
+        /carries follow_digests \(type boolean\), but the handshake asked for a strict session/,
+      ),
     )
     await assert.rejects(
       client({
@@ -326,13 +326,13 @@ test("end-to-end: strict and following sessions, and a host that flips the kind"
       }).connect({
         followDigests: true,
       }),
-      bundleCheck(/follow_digests is "true", want true/),
+      bundleCheck(/follow_digests has type string, want true/),
     )
     await assert.rejects(
       client({
         bundle: (bundle) => (bundle.follow_digests = false),
       }).connect(),
-      bundleCheck(/carries follow_digests false/),
+      bundleCheck(/carries follow_digests \(type boolean\)/),
     )
 
     // One that forges the bundle as well connects, but no request authenticates.
@@ -383,7 +383,6 @@ test("end-to-end: a router key, its record and senders", async () => {
       new C8sClient({
         baseUrl,
         measurements: DEMO_MEASUREMENTS,
-        requireFreshness: DEMO_REQUIRE_FRESHNESS,
         meshCaPem,
         routeDigests: [DEMO_ROUTE_DIGEST],
         fetch: rewriting(rewrite),
@@ -398,7 +397,14 @@ test("end-to-end: a router key, its record and senders", async () => {
     assert.equal(sent[0].router_key, true)
     assert.ok(session.routerKey)
     assert.equal(session.routerKey.xwingEk.length, 1216)
-    const record = session.keyRecord()
+    // The demo leaf is unstamped, so keyRecord() refuses unless opted in.
+    assert.throws(
+      () => session.keyRecord(),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+    )
+    const record = session.keyRecord({
+      allowUnstampedRouter: true,
+    })
     assert.deepEqual(record.routeDigests, [DEMO_ROUTE_DIGEST])
     assert.deepEqual(record.routerDigests, [""], "the demo leaf is unstamped")
     assert.equal(record.keyId, session.routerKey.keyId)
@@ -407,16 +413,61 @@ test("end-to-end: a router key, its record and senders", async () => {
     assert.equal(
       session.keyRecord({
         lifetimeSeconds: 60,
+        allowUnstampedRouter: true,
       }).expiresAt,
       record.expiresAt - 3540,
     )
-    for (const lifetimeSeconds of [0, -1, 1.5, Infinity]) {
-      assert.throws(() => session.keyRecord({ lifetimeSeconds }), /lifetimeSeconds/)
+    for (const lifetimeSeconds of [0, -1, 1.5, 3601, Infinity]) {
+      assert.throws(
+        () =>
+          session.keyRecord({
+            lifetimeSeconds,
+            allowUnstampedRouter: true,
+          }),
+        /lifetimeSeconds/,
+      )
     }
+
+    // A session without a verified route policy cannot mint a key record.
+    const unverifiedRouteSession = await new C8sClient({
+      baseUrl,
+      measurements: DEMO_MEASUREMENTS,
+      meshCaPem,
+      now,
+    }).connect({
+      routerKey: true,
+    })
+    assert.equal(unverifiedRouteSession.attestation.routePolicy, "unverified")
+    assert.throws(
+      () =>
+        unverifiedRouteSession.keyRecord({
+          allowUnstampedRouter: true,
+        }),
+      (e: unknown) =>
+        e instanceof C8sVerifyError &&
+        e.code === "invalid_request" &&
+        e.message.includes("verified route policy"),
+    )
+    unverifiedRouteSession.close()
 
     // Two senders from one record, and the session, against the same router.
     const stored = JSON.parse(JSON.stringify(record)) as unknown
-    const [a, b] = [openSender(stored, { baseUrl, now }), openSender(stored, { baseUrl, now })]
+    assert.throws(
+      () => openSender(stored, { baseUrl, now }),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+    )
+    const [a, b] = [
+      openSender(stored, {
+        baseUrl,
+        now,
+        allowUnstampedRouter: true,
+      }),
+      openSender(stored, {
+        baseUrl,
+        now,
+        allowUnstampedRouter: true,
+      }),
+    ]
     const res = await a.fetch("/v1/echo", {
       method: "POST",
       body: "sealed to the key",
@@ -447,7 +498,11 @@ test("end-to-end: a router key, its record and senders", async () => {
           ...record,
           routeDigests: ["01".repeat(32)],
         },
-        { baseUrl, now },
+        {
+          baseUrl,
+          now,
+          allowUnstampedRouter: true,
+        },
       ).fetch("/v1/echo"),
       refusedWith("route_digest_changed"),
     )
@@ -476,7 +531,11 @@ test("end-to-end: a router key, its record and senders", async () => {
           ...record,
           xwingEk: bytesToBase64Url(ek),
         },
-        { baseUrl, now },
+        {
+          baseUrl,
+          now,
+          allowUnstampedRouter: true,
+        },
       ).fetch("/v1/echo"),
       (e: unknown) =>
         e instanceof C8sVerifyError &&
@@ -570,7 +629,6 @@ test("end-to-end: a router key, its record and senders", async () => {
       new Shifting({
         baseUrl,
         measurements: DEMO_MEASUREMENTS,
-        requireFreshness: DEMO_REQUIRE_FRESHNESS,
         meshCaPem,
         routeDigests: [DEMO_ROUTE_DIGEST],
         now,

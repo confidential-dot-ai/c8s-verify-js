@@ -21,7 +21,8 @@ import { decodePEM, encodePEM } from "../src/pem.js"
 import type { XWingKeyPair } from "../src/keyagreement.js"
 import type { AttestationBundle } from "../src/verify.js"
 import { DEMO_MEASUREMENTS } from "../demo/config.js"
-import { buildBundle, loadFixtures } from "./helpers.js"
+import { injectVerifiers } from "../src/verify.js"
+import { acceptingFreshness, buildBundle, loadFixtures } from "./helpers.js"
 import { fixtureCollateral, OCT_2026, pinClock } from "./collateral.js"
 
 /** C8sClient with the recorded collateral of its fixture. */
@@ -362,15 +363,17 @@ function routeServer(
 }
 
 async function routeClient(fetchFn: typeof fetch, keys: string, routeFloor?: RouteFloor) {
-  return new C8sClient({
-    baseUrl: "https://app.example",
-    measurements: DEMO_MEASUREMENTS,
-    requireFreshness: false,
-    meshCaPem: (await loadFixtures()).meshCaPem,
-    routeOperatorKeys: keys,
-    routeFloor,
-    fetch: fetchFn,
-  })
+  return injectVerifiers(
+    new C8sClient({
+      baseUrl: "https://app.example",
+      measurements: DEMO_MEASUREMENTS,
+      meshCaPem: (await loadFixtures()).meshCaPem,
+      routeOperatorKeys: keys,
+      routeFloor,
+      fetch: fetchFn,
+    }),
+    acceptingFreshness(),
+  )
 }
 
 const ok = (body: string): Publication => ({
@@ -835,4 +838,28 @@ test("routeOperatorKeys options are validated at construction", async () => {
     revision: 3,
     digest,
   })
+})
+
+test("publishedRoutes sets redirect manual, credentials omit, referrerPolicy no-referrer, and refuses 302", async () => {
+  const v = await shared()
+  const [r12] = v.valid
+  let routesInit: RequestInit | undefined
+  const baseFetch = routeServer(r12.route_digest, [
+    {
+      status: 302,
+      body: "",
+    },
+  ]).fetch
+  const spy: typeof fetch = (input, init) => {
+    const url = input instanceof Request ? input.url : String(input)
+    if (url.endsWith("/routes")) {
+      routesInit = init
+    }
+    return baseFetch(input, init)
+  }
+  const client = await routeClient(spy, v.operator_public_key_pem)
+  await assert.rejects(client.connect(), hasCode("route_manifest_unavailable"))
+  assert.equal(routesInit?.redirect, "manual")
+  assert.equal(routesInit?.credentials, "omit")
+  assert.equal(routesInit?.referrerPolicy, "no-referrer")
 })

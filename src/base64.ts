@@ -80,6 +80,37 @@ export const bytesToBase64Url = (b: Uint8Array): string => encode(b, URL_CODES, 
 export const base64ToBytes = (s: string): Uint8Array => decode(s, STD_DEC)
 export const base64UrlToBytes = (s: string): Uint8Array => decode(s, URL_DEC)
 
+/**
+ * Decode strict unpadded base64url (RFC 4648 §5): URL alphabet only, no
+ * padding or whitespace, valid length, and zero unused trailing bits.
+ */
+export function strictBase64UrlToBytes(str: string): Uint8Array {
+  if (str.length % 4 === 1) {
+    throw new Error("base64url: invalid length")
+  }
+  const out = new Uint8Array(Math.floor((str.length * 6) / 8))
+  let buf = 0
+  let bits = 0
+  let o = 0
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i)
+    const v = code < 128 ? URL_DEC[code] : -1
+    if (v < 0) {
+      throw new Error(`base64url: invalid character ${JSON.stringify(str[i])}`)
+    }
+    buf = (buf << 6) | v
+    bits += 6
+    if (bits >= 8) {
+      bits -= 8
+      out[o++] = (buf >> bits) & 0xff
+    }
+  }
+  if (bits !== 0 && (buf & ((1 << bits) - 1)) !== 0) {
+    throw new Error("base64url: non-zero trailing bits")
+  }
+  return out
+}
+
 export function bytesToHex(b: Uint8Array): string {
   let s = ""
   for (const byte of b) {
@@ -93,13 +124,12 @@ export function hexToBytes(hex: string): Uint8Array {
   if (clean.length % 2 !== 0) {
     throw new Error("hex: odd length")
   }
+  if (!/^[0-9a-fA-F]*$/.test(clean)) {
+    throw new Error("hex: invalid characters")
+  }
   const out = new Uint8Array(clean.length / 2)
   for (let i = 0; i < out.length; i++) {
-    const byte = parseInt(clean.substr(i * 2, 2), 16)
-    if (Number.isNaN(byte)) {
-      throw new Error("hex: invalid characters")
-    }
-    out[i] = byte
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16)
   }
   return out
 }

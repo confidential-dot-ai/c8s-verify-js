@@ -249,3 +249,30 @@ export function quoting(q: Quoted): Verifiers {
     },
   }
 }
+
+/**
+ * Real WASM hardware verifier that checks signature, endorsement chain,
+ * collateral, measurements, TCB, and bindings while standing in for the live
+ * report_data check against recorded fixtures.
+ */
+export function acceptingFreshness(): Verifiers {
+  return {
+    collateralNeeded,
+    async verify(envelope, policiesJson, collateral) {
+      const policies = JSON.parse(policiesJson) as Record<string, Record<string, unknown>>
+      const [platform] = Object.keys(policies)
+      const { report_data, ...params } = policies[platform]
+      const out = JSON.parse(
+        await verifyEnvelope(
+          envelope,
+          JSON.stringify({
+            [platform]: params,
+          }),
+          collateral,
+        ),
+      )
+      out.report_data_match = report_data === undefined ? null : true
+      return JSON.stringify(out)
+    },
+  }
+}

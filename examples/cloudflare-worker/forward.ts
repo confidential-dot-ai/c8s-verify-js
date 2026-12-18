@@ -75,15 +75,35 @@ function failedBeforeResponse(e: unknown): Response {
   return endedBeforeSending(e) ? unavailable("sender_ended") : tunnelFailed(refusalOf(e));
 }
 
+/** Options for {@link forward}. */
+export interface ForwardOptions {
+  /** Largest upload body to buffer, in bytes; default {@link DEFAULT_MAX_UPLOAD_BYTES}. */
+  maxUpload?: number;
+  /**
+   * Authorization header value for the backend (for example `"Bearer ..."`),
+   * replacing any caller-supplied `Authorization` header. End-user
+   * `Authorization` headers are dropped by default.
+   */
+  providerAuthorization?: string;
+  /**
+   * Forward the caller's `Authorization` header as is when no
+   * `providerAuthorization` is set. Default false.
+   */
+  forwardAuthorization?: boolean;
+}
+
 /**
- * Whether the backend gets the client's header `name`: not Host, nor a claim
- * about the client's address or proxies, nor what Cloudflare adds about the
- * client (`CF-Connecting-IP`, `CF-IPCountry`, `True-Client-IP`, ...).
+ * Whether the backend gets the client's header `name`: not Host, nor cookies,
+ * nor caller Authorization (unless opted in), nor a claim about the client's
+ * address or proxies, nor what Cloudflare adds about the client
+ * (`CF-Connecting-IP`, `CF-IPCountry`, `True-Client-IP`, ...).
  */
-function passesToBackend(name: string): boolean {
+export function passesToBackend(name: string, forwardAuthorization = false): boolean {
   const lower = name.toLowerCase();
   return (
     lower !== "host" &&
+    lower !== "cookie" &&
+    (forwardAuthorization || lower !== "authorization") &&
     lower !== "forwarded" &&
     lower !== "x-real-ip" &&
     lower !== "true-client-ip" &&
@@ -138,8 +158,10 @@ export async function forward(
   request: Request,
   sender: Sender,
   onRefusal?: (refusal: DigestRefusal) => void,
-  maxUpload = DEFAULT_MAX_UPLOAD_BYTES,
+  options: number | ForwardOptions = DEFAULT_MAX_UPLOAD_BYTES,
 ): Promise<Response> {
+  const opts = typeof options === "number" ? { maxUpload: options } : options;
+  const maxUpload = opts.maxUpload ?? DEFAULT_MAX_UPLOAD_BYTES;
   let body: Uint8Array | undefined;
   if (request.method !== "GET" && request.method !== "HEAD") {
     body = await readUpload(request, Math.min(maxUpload, MAX_UPLOAD_BYTES));
@@ -148,7 +170,11 @@ export async function forward(
     }
   }
   const url = new URL(request.url);
-  const headers = [...request.headers].filter(([name]) => passesToBackend(name));
+  const forwardAuth = opts.providerAuthorization === undefined && opts.forwardAuthorization === true;
+  const headers = [...request.headers].filter(([name]) => passesToBackend(name, forwardAuth));
+  if (opts.providerAuthorization !== undefined) {
+    headers.push(["authorization", opts.providerAuthorization]);
+  }
   let res;
   try {
     res = await sender.fetch(url.pathname + url.search, { method: request.method, headers, body, signal: request.signal });
@@ -160,8 +186,13 @@ export async function forward(
     onRefusal?.(refusal);
     return unavailable(refusal.code);
   }
+  const responseHeaders: [string, string][] = res.headersList.some(
+    ([name]) => name.toLowerCase() === "cache-control",
+  )
+    ? res.headersList
+    : [...res.headersList, ["cache-control", "no-store"]];
   // The body keeps the backend's Content-Encoding: send it as is, not encoded again.
-  const init = { status: res.status, headers: res.headersList, encodeBody: "manual" };
+  const init = { status: res.status, headers: responseHeaders, encodeBody: "manual" };
   if (!NULL_BODY.includes(res.status)) {
     try {
       // A response cut short errors this stream, which aborts the client's response.
@@ -175,8 +206,10 @@ export async function forward(
   // No body to forward, but the response must still end with its final frame.
   try {
     const reader = res.body.getReader();
-    while (!(await reader.read()).done) {
-      // Discarded.
+    const first = await reader.read();
+    if (!first.done) {
+      await reader.cancel().catch(() => undefined);
+      return tunnelFailed();
     }
     return new Response(null, init);
   } catch {
