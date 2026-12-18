@@ -154,7 +154,7 @@ authenticated: anything on the path to the router could have sent it.
   only the sender entry point, which needs nothing but `fetch`, WebCrypto and
   streams. `connect()` also runs in a Worker, with the WASM verifier loaded
   as in `worker.ts`: a Cron Trigger can call `refresh()` with the Worker's KV
-  binding instead. A handshake uses about 0.3 s of CPU.
+  binding instead.
 - **Rate limits.** The router limits requests per client address and answers
   those past the limit with an unsealed 429, which the Worker returns as 502
   with `refused.status` 429. Cloudflare sends the Worker's requests from
