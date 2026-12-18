@@ -211,7 +211,12 @@ test("a sender passes the request's signal to fetch", async () => {
 
 test("a sender follows no redirect: a 3xx fails unsealed", async () => {
   const r = await router()
-  r.next = new Response(null, { status: 307, headers: { location: "https://elsewhere.test/" } })
+  r.next = new Response(null, {
+    status: 307,
+    headers: {
+      location: "https://elsewhere.test/",
+    },
+  })
   await assert.rejects(
     sender(r).fetch("/"),
     (e: unknown) =>

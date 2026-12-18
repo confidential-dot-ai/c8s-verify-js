@@ -65,7 +65,7 @@
     "demo": "node --import tsx demo/server.ts",
     "build:demo": "tsc -p tsconfig.demo.json && node scripts/copy-assets.mjs dist-demo/src",
     "browser-check": "npm run build:demo && node --import tsx demo/browser-check.ts",
-    "worker-check": "node --import tsx test/worker/check.ts",
+    "worker-check": "node --import tsx test/worker/check.ts && node --import tsx test/worker/sender-check.ts",
     "gen-fixtures": "bash demo/gen-fixtures.sh",
     "prepublishOnly": "npm run build"
   },
