@@ -1012,7 +1012,7 @@ SHA-384( LP("c8s/router-key/v1") || LP(key_id) || LP(xwing_ek) || LP(transcript_
 where `LP(x)` is `be32(len(x)) || x` and `transcript_hash` is the handshake's
 48-byte transcript hash. After every check of the bundle passes, the client
 checks the member's sizes, recomputes the statement from the transcript it
-verified, and verifies `proof` (ECDSA P-384 over SHA-384, DER as in
+verified, and verifies `proof` (ECDSA over SHA-384, DER as in
 `identity_proof`) with the mesh leaf it verified `identity_proof` with. Any
 failure is `key_binding`. A client uses `router_key` only when it asked for
 one, and ignores one it did not ask for.
