@@ -40,17 +40,20 @@ test("strict JSON strings refuse what c8s refuses", () => {
 })
 
 test("readCapped assembles small chunks and stops at the cap", async () => {
-  const chunks = (n: number) =>
-    new Response(
+  const chunks = (n: number) => {
+    let sent = 0
+    return new Response(
       new ReadableStream<Uint8Array>({
-        start(c) {
-          for (let k = 0; k < n; k++) {
-            c.enqueue(new Uint8Array([k & 0xff]))
+        pull(c) {
+          if (sent === n) {
+            c.close()
+          } else {
+            c.enqueue(new Uint8Array([sent++ & 0xff]))
           }
-          c.close()
         },
       }),
     )
+  }
   const body = await readCapped(chunks(200_000), 200_000)
   assert.equal(body?.length, 200_000)
   assert.ok(body?.every((b, k) => b === (k & 0xff)))
