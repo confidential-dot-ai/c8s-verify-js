@@ -1,115 +1,103 @@
-// Sends every request through the shared attest-pq session that
-// refresh-session.ts stores in KV. It imports only the holder entry point: no
-// WASM, so it runs on Workers.
+// Seals every request to the router key of the record refresh-key.ts stores
+// in KV. It imports only the sender entry point: no WASM, so it runs on
+// Workers.
 
-import { openHolder, type Holder } from "@confidential.ai/c8s-verify/holder";
-import { forward, unavailable } from "./forward";
+import { openSender, type Sender } from "@confidential.ai/c8s-verify/sender";
+import { MAX_UPLOAD_BYTES, forward, unavailable } from "./forward";
+import { KEY_KEY, RETIRED_KEY, SIGNAL_KEY, toHex, type Signal } from "./key-store";
 import { parseRecord } from "./refresh";
-import {
-  RETIRED_KEY,
-  SESSION_KEY,
-  SIGNAL_KEY,
-  expectOf,
-  toHex,
-  type SessionRecord,
-  type Signal,
-} from "./session-record";
 
 export interface Env {
-  // Holds the shared session: a secret that decrypts the session's traffic.
-  SESSIONS: KVNamespace;
+  // Holds the key record: no secret, but whoever writes it picks the key requests are sealed to.
+  KEYS: KVNamespace;
   UPSTREAM_BASE_URL: string; // e.g. "https://api.confidential.ai"
+  MAX_UPLOAD_BYTES?: string; // default 1 MiB
 }
 
-// The holder of this isolate and the KV value it was opened from. A replaced
-// holder is dropped, not closed, so requests still in flight on it finish.
-let current: { raw: string; holder: Promise<Holder> } | undefined;
+// The sender of this isolate and the KV value it was opened from. A replaced
+// sender is dropped, not closed, so requests still in flight on it finish.
+let current: { raw: string; sender?: Sender } | undefined;
 
-/** The holder of the session in KV, or the 503 to answer while there is none. */
-async function holder(env: Env, ctx: ExecutionContext): Promise<Holder | Response> {
+/** The sender of the record in KV and that record, or the 503 to answer while there is none. */
+async function sender(env: Env, ctx: ExecutionContext): Promise<{ raw: string; sender?: Sender } | Response> {
   let raw: string | null;
   try {
-    raw = await env.SESSIONS.get(SESSION_KEY);
+    raw = await env.KEYS.get(KEY_KEY);
   } catch {
-    return unavailable("session_unavailable");
+    return unavailable("record_unavailable");
   }
   if (raw === null) {
-    return unavailable("session_missing");
+    return unavailable("record_missing");
   }
   if (current?.raw !== raw) {
-    const value = raw;
-    current = {
-      raw,
-      holder: Promise.resolve().then(async () => {
-        const record = JSON.parse(value) as SessionRecord;
-        const h = await openHolder(record.session, { baseUrl: env.UPSTREAM_BASE_URL });
-        // The digests the refresher verified since the handshake; a strict session names none.
-        if (h.followDigests) {
-          h.expect = expectOf(record);
-        }
-        return h;
-      }),
-    };
+    current = { raw };
+    try {
+      current.sender = openSender(JSON.parse(raw), { baseUrl: env.UPSTREAM_BASE_URL });
+    } catch {
+      ctx.waitUntil(retire(env, raw, "record_invalid"));
+    }
   }
-  try {
-    return await current.holder;
-  } catch {
-    ctx.waitUntil(signalInvalid(env, raw));
-    return unavailable("session_invalid");
+  return current.sender === undefined ? unavailable("record_invalid") : current;
+}
+
+/** Tell the refresher to replace the record `raw`, when it names one. */
+async function retire(env: Env, raw: string, code: string): Promise<void> {
+  const record = parseRecord(raw);
+  if (record !== undefined) {
+    await signal(env, RETIRED_KEY, { keyId: record.keyId, expiresAt: record.expiresAt, code });
   }
 }
 
-/** Tell the refresher that this Worker cannot open the stored session, when the record names one. */
-async function signalInvalid(env: Env, raw: string): Promise<void> {
-  const sessionId = parseRecord(raw)?.session.sessionId;
-  if (sessionId !== undefined) {
-    await signal(env, RETIRED_KEY, {
-      sessionId,
-      code: "session_invalid",
-    });
-  }
-}
-
-/** Tell the refresher what the session needs under `key`, writing KV only when that changes. */
+/** Tell the refresher what the record needs under `key`, writing KV only when that changes. */
 async function signal(env: Env, key: string, s: Signal): Promise<void> {
   const value = JSON.stringify(s);
-  if ((await env.SESSIONS.get(key)) !== value) {
-    await env.SESSIONS.put(key, value, {
+  if ((await env.KEYS.get(key)) !== value) {
+    await env.KEYS.put(key, value, {
       expirationTtl: 60 * 60,
     });
   }
 }
 
 export default {
-  // Seal the request into the shared session, so the TLS leg to the router
-  // carries only ciphertext. Without a live session, answer 503.
+  // Seal the request to the router key, so the TLS leg to the router carries
+  // only ciphertext. Without a live sender, answer 503.
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const h = await holder(env, ctx);
-    if (h instanceof Response) {
-      return h;
+    const opened = await sender(env, ctx);
+    if (opened instanceof Response) {
+      return opened;
     }
-    // An ended session stays refused until the refresher stores a new one.
+    const { raw } = opened;
+    const s = opened.sender!;
+    // openSender accepted it, so it parses.
+    const record = parseRecord(raw)!;
+    const maxUpload = env.MAX_UPLOAD_BYTES === undefined ? undefined : Number(env.MAX_UPLOAD_BYTES);
+    if (maxUpload !== undefined && !(maxUpload > 0 && maxUpload <= MAX_UPLOAD_BYTES)) {
+      return Response.json({ error: "config_invalid" }, { status: 500 });
+    }
+    // An ended sender stays refused until the refresher stores a new record.
     const res =
-      h.ended === undefined
-        ? await forward(request, h, (refusal) =>
-            ctx.waitUntil(
-              signal(env, SIGNAL_KEY, {
-                sessionId: h.sessionId,
-                code: refusal.code,
-                ...(refusal.routeDigest !== undefined && { routeDigest: toHex(refusal.routeDigest) }),
-                ...(refusal.taCertPem !== undefined && { taCertPem: refusal.taCertPem }),
-              }),
-            ),
+      s.ended === undefined
+        ? await forward(
+            request,
+            s,
+            (refusal) =>
+              ctx.waitUntil(
+                signal(env, SIGNAL_KEY, {
+                  keyId: record.keyId,
+                  expiresAt: record.expiresAt,
+                  code: refusal.code,
+                  ...(refusal.routeDigest !== undefined && { routeDigest: toHex(refusal.routeDigest) }),
+                  ...(refusal.taCertPem !== undefined && { taCertPem: refusal.taCertPem }),
+                }),
+              ),
+            maxUpload,
           )
-        : unavailable("session_ended");
-    // The router retired the session, or a digest refusal ended a strict one: the refresher runs a new handshake.
-    if (h.ended === "channel_error" || h.ended === "route_digest_changed" || h.ended === "router_digest_changed") {
-      ctx.waitUntil(
-        signal(env, RETIRED_KEY, {
-          sessionId: h.sessionId,
-          code: "session_ended",
-        }),
-      );
+        : unavailable("sender_ended");
+    // The router no longer knows the key (HTTP 401, which anyone on the path
+    // can forge), or the record expired: the refresher runs a handshake and
+    // stores a new record only once one verified. Nothing is deleted.
+    if (s.ended === "channel_error" || s.ended === "expired") {
+      ctx.waitUntil(retire(env, raw, "sender_ended"));
     }
     return res;
   },

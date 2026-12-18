@@ -1,21 +1,21 @@
-// The shared-session Worker's request path (examples/cloudflare-worker/forward.ts)
-// against a holder of a stub router.
+// The Worker example's request path (examples/cloudflare-worker/forward.ts)
+// against a sender of a stub router's key.
 
 import { test } from "node:test"
 import assert from "node:assert/strict"
 
 import {
+  DEFAULT_MAX_UPLOAD_BYTES,
   MAX_UPLOAD_BYTES,
   forward,
   type DigestRefusal,
 } from "../examples/cloudflare-worker/forward.js"
-import { expectOf, fromHex, rotateAt, toHex } from "../examples/cloudflare-worker/session-record.js"
+import { rotateAt, toHex } from "../examples/cloudflare-worker/key-store.js"
 import type { Refusal } from "../src/envelope.js"
-import { openHolder } from "../src/holder.js"
+import { openSender } from "../src/sender.js"
 import { bytesToBase64Url } from "../src/base64.js"
-import { cborDecode, cborEncode } from "../src/cbor.js"
-import { deriveSession } from "../src/keyagreement.js"
-import { TunnelServer } from "../src/tunnel-server.js"
+import { cborEncode } from "../src/cbor.js"
+import { RouterKeyServer } from "../src/tunnel-server.js"
 
 const NOW = 1_800_000_000
 
@@ -34,51 +34,54 @@ interface Stub {
   bodies: Uint8Array[]
   /** Headers of the requests the router opened, in order. */
   headers: [string, string][][]
+  /** The signal of every POST. */
+  signals: (AbortSignal | null | undefined)[]
   /** Set once the Worker cancelled the outer response. */
   cancelled: boolean
 }
 
-/** A holder on `clock` whose router answers every request with `backend`. */
-async function holder(
+/** A sender on `clock` whose router answers every request with `backend`. */
+async function sender(
   backend: Backend,
   clock = {
     now: NOW,
   },
-  followDigests?: boolean,
 ) {
-  const sessionId = crypto.getRandomValues(new Uint8Array(16))
-  const { requestSecret, rawRequestSecret } = await deriveSession(
+  const server = await RouterKeyServer.fromSeed(
+    crypto.getRandomValues(new Uint8Array(16)),
     crypto.getRandomValues(new Uint8Array(32)),
-    new Uint8Array(48).fill(0x33),
-    true,
+    {
+      now: () => clock.now,
+    },
   )
-  const server = new TunnelServer(sessionId, requestSecret)
   const stub: Stub = {
     bodies: [],
     headers: [],
+    signals: [],
     cancelled: false,
   }
-  const h = await openHolder(
+  const h = openSender(
     {
       version: 1,
-      sessionId: bytesToBase64Url(sessionId),
-      requestSecret: bytesToBase64Url(rawRequestSecret!),
-      establishedAt: NOW,
-      followDigests,
+      keyId: bytesToBase64Url(server.keyId),
+      xwingEk: bytesToBase64Url(server.ek),
+      routeDigests: ["ab".repeat(32)],
+      routerDigests: [""],
+      expiresAt: NOW + 3600,
     },
     {
       baseUrl: "https://lb.test",
       now: () => clock.now,
       fetch: async (_input, init) => {
-        const opened = await server.openRequest(init?.body as Uint8Array)
-        const sealed = cborDecode(opened.plaintext) as {
-          headers?: [string, string][]
-          body: Uint8Array
+        stub.signals.push(init?.signal)
+        const admission = await server.accept(init?.body as Uint8Array)
+        if (!("writer" in admission)) {
+          throw new Error("the stub router refused the request")
         }
-        stub.bodies.push(sealed.body)
-        stub.headers.push(sealed.headers ?? [])
+        stub.bodies.push(admission.request.body)
+        stub.headers.push(admission.request.headers)
         backend.onOpen?.()
-        const writer = await server.respond(opened)
+        const writer = admission.writer
         if (backend.refuse !== undefined) {
           return new Response(await writer.refuse(backend.refuse))
         }
@@ -118,7 +121,7 @@ async function errorOf(res: Response): Promise<[number, string]> {
 }
 
 test("forward streams the backend's response", async () => {
-  const { h } = await holder({
+  const { h } = await sender({
     status: 201,
     headers: [["x-a", "1"]],
     body: new Uint8Array([1, 2]),
@@ -131,7 +134,7 @@ test("forward streams the backend's response", async () => {
 
 test("forward sends an encoded body as is", async (t) => {
   const gzip = new Uint8Array([0x1f, 0x8b, 0x08, 0x00])
-  const { h } = await holder({
+  const { h } = await sender({
     status: 200,
     headers: [["content-encoding", "gzip"]],
     body: gzip,
@@ -155,7 +158,7 @@ test("forward sends an encoded body as is", async (t) => {
 
 for (const status of [101, 103, 600, 999]) {
   test(`forward answers 502 for a backend status ${status} and cancels the tunnel`, async () => {
-    const { h, stub } = await holder({
+    const { h, stub } = await sender({
       status,
       body: new Uint8Array([1]),
     })
@@ -165,8 +168,20 @@ for (const status of [101, 103, 600, 999]) {
   })
 }
 
-test("forward seals an upload at the limit with large headers", async () => {
-  const { h, stub } = await holder({
+test("forward seals an upload at the default limit", async () => {
+  const { h, stub } = await sender({
+    status: 204,
+  })
+  const request = new Request("https://worker.test/", {
+    method: "POST",
+    body: new Uint8Array(DEFAULT_MAX_UPLOAD_BYTES).fill(7),
+  })
+  assert.equal((await forward(request, h)).status, 204)
+  assert.equal(stub.bodies[0].length, DEFAULT_MAX_UPLOAD_BYTES)
+})
+
+test("forward seals an upload at the largest limit with large headers", async () => {
+  const { h, stub } = await sender({
     status: 204,
   })
   const upload = new Uint8Array(MAX_UPLOAD_BYTES).fill(7)
@@ -177,13 +192,38 @@ test("forward seals an upload at the limit with large headers", async () => {
     },
     body: upload,
   })
-  const res = await forward(request, h)
+  const res = await forward(request, h, undefined, MAX_UPLOAD_BYTES)
   assert.equal(res.status, 204)
   assert.equal(stub.bodies[0].length, MAX_UPLOAD_BYTES)
 })
 
+test("forward reads an upload without a length into one growing buffer", async () => {
+  const { h, stub } = await sender({
+    status: 204,
+  })
+  const chunks = [new Uint8Array(100 << 10).fill(1), new Uint8Array(3).fill(2)]
+  const request = new Request("https://worker.test/", {
+    method: "POST",
+    body: new ReadableStream<Uint8Array>({
+      pull: (c) => {
+        const chunk = chunks.shift()
+        if (chunk === undefined) {
+          c.close()
+        } else {
+          c.enqueue(chunk)
+        }
+      },
+    }),
+    duplex: "half",
+  } as RequestInit)
+  assert.equal(request.headers.get("content-length"), null)
+  assert.equal((await forward(request, h)).status, 204)
+  assert.equal(stub.bodies[0].length, (100 << 10) + 3)
+  assert.deepEqual(stub.bodies[0].subarray(-4), new Uint8Array([1, 2, 2, 2]))
+})
+
 test("forward drops the client's forwarding headers", async () => {
-  const { h, stub } = await holder({
+  const { h, stub } = await sender({
     status: 204,
   })
   const request = new Request("https://worker.test/", {
@@ -203,15 +243,52 @@ test("forward drops the client's forwarding headers", async () => {
 })
 
 test("forward answers 413 for an upload over the limit without sending it", async () => {
-  const { h, stub } = await holder({
+  const { h, stub } = await sender({
     status: 204,
   })
   const request = new Request("https://worker.test/", {
     method: "POST",
-    body: new Uint8Array(MAX_UPLOAD_BYTES + 1),
+    body: new Uint8Array(DEFAULT_MAX_UPLOAD_BYTES + 1),
   })
   assert.deepEqual(await errorOf(await forward(request, h)), [413, "upload_too_large"])
   assert.equal(stub.bodies.length, 0)
+})
+
+test("forward refuses a declared length over the limit before reading the upload", async () => {
+  const { h, stub } = await sender({
+    status: 204,
+  })
+  let pulled = false
+  const request = new Request("https://worker.test/", {
+    method: "POST",
+    headers: {
+      "content-length": String(DEFAULT_MAX_UPLOAD_BYTES + 1),
+    },
+    body: new ReadableStream<Uint8Array>(
+      {
+        pull: () => {
+          pulled = true
+        },
+      },
+      // Pulled only when read.
+      {
+        highWaterMark: 0,
+      },
+    ),
+    duplex: "half",
+  } as RequestInit)
+  assert.deepEqual(await errorOf(await forward(request, h)), [413, "upload_too_large"])
+  assert.equal(pulled, false)
+  assert.equal(stub.bodies.length, 0)
+})
+
+test("forward passes the client's signal to the sender", async () => {
+  const { h, stub } = await sender({
+    status: 204,
+  })
+  const request = new Request("https://worker.test/")
+  assert.equal((await forward(request, h)).status, 204)
+  assert.equal(stub.signals[0], request.signal)
 })
 
 for (const refusal of [
@@ -226,18 +303,12 @@ for (const refusal of [
     taCertPem: "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n",
   },
 ]) {
-  test(`forward answers 503 on ${refusal.code} and keeps a following session`, async () => {
+  test(`forward answers 503 on ${refusal.code} and the sender stays live`, async () => {
     const backend: Backend = {
       status: 200,
       refuse: refusal,
     }
-    const { h } = await holder(
-      backend,
-      {
-        now: NOW,
-      },
-      true,
-    )
+    const { h } = await sender(backend)
     const reported: DigestRefusal[] = []
     const res = await forward(new Request("https://worker.test/"), h, (r) => reported.push(r))
     assert.deepEqual(await errorOf(res), [503, refusal.code])
@@ -258,43 +329,8 @@ for (const refusal of [
   })
 }
 
-for (const refusal of [
-  {
-    status: 503,
-    code: "route_digest_changed",
-    routeDigest: new Uint8Array(32).fill(0xab),
-  },
-  {
-    status: 503,
-    code: "router_digest_changed",
-    taCertPem: "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n",
-  },
-]) {
-  test(`forward answers 503 on ${refusal.code} and a strict session ends`, async () => {
-    const backend: Backend = {
-      status: 200,
-      refuse: refusal,
-    }
-    const { h, stub } = await holder(backend)
-    const reported: DigestRefusal[] = []
-    const res = await forward(new Request("https://worker.test/"), h, (r) => reported.push(r))
-    assert.deepEqual(await errorOf(res), [503, refusal.code])
-    assert.equal(h.ended, refusal.code)
-    assert.deepEqual(
-      reported.map((r) => r.code),
-      [refusal.code],
-    )
-    backend.refuse = undefined
-    assert.deepEqual(await errorOf(await forward(new Request("https://worker.test/"), h)), [
-      503,
-      "session_ended",
-    ])
-    assert.equal(stub.bodies.length, 1)
-  })
-}
-
 test("forward answers 502 on other sealed refusals and reports nothing", async () => {
-  const { h } = await holder({
+  const { h } = await sender({
     status: 200,
     refuse: {
       status: 503,
@@ -307,15 +343,15 @@ test("forward answers 502 on other sealed refusals and reports nothing", async (
   assert.deepEqual(reported, [])
 })
 
-test("forward answers 502 for a request in flight when the session ends, and 503 after", async () => {
+test("forward answers 502 for a request in flight when the record expires, and 503 after", async () => {
   const clock = {
     now: NOW,
   }
-  const { h } = await holder(
+  const { h } = await sender(
     {
       status: 204,
       onOpen: () => {
-        clock.now = NOW + 5 * 60 * 60
+        clock.now = NOW + 3600
       },
     },
     clock,
@@ -327,19 +363,19 @@ test("forward answers 502 for a request in flight when the session ends, and 503
   assert.equal(h.ended, "expired")
   assert.deepEqual(await errorOf(await forward(new Request("https://worker.test/"), h)), [
     503,
-    "session_ended",
+    "sender_ended",
   ])
 })
 
-test("forward answers 502 for a transport failure after sending, even once the session has ended", async () => {
+test("forward answers 502 for a transport failure after sending, even once the sender has ended", async () => {
   const clock = {
     now: NOW,
   }
-  const { h } = await holder(
+  const { h } = await sender(
     {
       status: 204,
       onOpen: () => {
-        clock.now = NOW + 5 * 60 * 60
+        clock.now = NOW + 3600
         throw new TypeError("connection reset")
       },
     },
@@ -352,37 +388,17 @@ test("forward answers 502 for a transport failure after sending, even once the s
   assert.equal(h.ended, "expired")
 })
 
-test("the session record's digests become the holder's expect", () => {
-  const digest = new Uint8Array(32).fill(0x0f)
-  assert.equal(toHex(digest), "0f".repeat(32))
-  assert.deepEqual(fromHex(toHex(digest)), digest)
-  assert.throws(() => fromHex("0F"))
-  const base = {
-    session: {
-      sessionId: "s",
-      establishedAt: NOW,
-    },
-  }
-  assert.equal(expectOf(base), undefined)
-  assert.deepEqual(
-    expectOf({
-      ...base,
-      expect: {
-        route: [toHex(digest)],
-        router: [""],
-      },
-    }),
-    {
-      route: [digest],
-      router: [new Uint8Array(0)],
-    },
-  )
-  assert.equal(rotateAt(base.session), NOW + 0.8 * 5 * 60 * 60)
+test("the refresher replaces a record before it expires", () => {
+  assert.equal(toHex(new Uint8Array(32).fill(0x0f)), "0f".repeat(32))
   assert.equal(
     rotateAt({
-      ...base.session,
-      maxAgeSeconds: 1000,
+      version: 1,
+      keyId: "k",
+      xwingEk: "",
+      routeDigests: [],
+      routerDigests: [],
+      expiresAt: NOW + 3600,
     }),
-    NOW + 800,
+    NOW + 3600 - 12 * 60,
   )
 })

@@ -7,8 +7,8 @@ export default defineConfig({
     entrypoint: "tunnel-worker.ts",
     env: {
       UPSTREAM_BASE_URL: bindings.text("https://api.confidential.ai"),
-      // Holds a secret that decrypts the session's traffic: bind it to this Worker only.
-      SESSIONS: bindings.kv({
+      // Holds the key record: no secret, but only the refresher may write it.
+      KEYS: bindings.kv({
         id: "<your-kv-namespace-id>",
       }),
     },

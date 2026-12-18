@@ -1,18 +1,21 @@
-// Forwards one incoming request through a holder of a shared session. It
-// imports nothing, so tests can drive it with a holder from the source tree.
+// Forwards one incoming request through a sender of a key record. It imports
+// nothing, so tests can drive it with a sender from the source tree.
 
-/** The part of `Holder` from `@confidential.ai/c8s-verify/holder` this file uses. */
+/** The part of `Sender` from `@confidential.ai/c8s-verify/sender` this file uses. */
 export interface Sender {
   readonly ended: string | undefined;
   fetch(
     path: string,
-    init: { method: string; headers: [string, string][]; body?: Uint8Array },
+    init: { method: string; headers: [string, string][]; body?: Uint8Array; signal?: AbortSignal },
   ): Promise<{ status: number; headersList: [string, string][]; body: ReadableStream<Uint8Array> }>;
 }
 
-// The router refuses a sealed request over 8 MiB, request ID, timestamp, CBOR
-// envelope, headers and tag included. Workers cap request headers at 128 KiB,
-// so this leaves room for them and the envelope.
+/**
+ * The largest upload the Worker buffers by default. The router takes up to
+ * 8 MiB sealed; a lower cap bounds what one request holds in the isolate.
+ */
+export const DEFAULT_MAX_UPLOAD_BYTES = 1 << 20;
+/** The largest cap: the router refuses a sealed request over 8 MiB, envelope, headers and ciphertext included. */
 export const MAX_UPLOAD_BYTES = (8 << 20) - (256 << 10);
 // Statuses whose Response must have a null body.
 const NULL_BODY = [204, 205, 304];
@@ -40,17 +43,18 @@ function digestRefusal(e: unknown): DigestRefusal | undefined {
   };
 }
 
-/** Whether `e` says the session had ended before the request was sent, so the router did not run it. */
+/** Whether `e` says the sender had ended before the request was sent, so the router did not run it. */
 function endedBeforeSending(e: unknown): boolean {
   const details = (e as { details?: Record<string, unknown> } | null)?.details;
   return details?.ended !== undefined && details.sent !== true;
 }
 
 const tunnelFailed = () => Response.json({ error: "tunnel_failed" }, { status: 502 });
+const tooLarge = () => Response.json({ error: "upload_too_large" }, { status: 413 });
 
-/** The answer to a request that failed without a response: 503 only when its session ended before it was sent. */
+/** The answer to a request that failed without a response: 503 only when its sender ended before it was sent. */
 function failedBeforeResponse(e: unknown): Response {
-  return endedBeforeSending(e) ? unavailable("session_ended") : tunnelFailed();
+  return endedBeforeSending(e) ? unavailable("sender_ended") : tunnelFailed();
 }
 
 /** Whether the backend gets the client's header `name`: not Host, nor a claim about the client's address or proxies. */
@@ -59,59 +63,65 @@ function passesToBackend(name: string): boolean {
   return lower !== "host" && lower !== "forwarded" && lower !== "x-real-ip" && !lower.startsWith("x-forwarded-");
 }
 
-/** The request body, or undefined when it exceeds `max` bytes. */
+/**
+ * The request body in one buffer, or undefined when it exceeds `max` bytes.
+ * A declared Content-Length over `max` is refused before anything is read,
+ * and sizes the buffer; without one, the buffer grows as the body arrives.
+ */
 async function readUpload(request: Request, max: number): Promise<Uint8Array | undefined> {
-  if (Number(request.headers.get("content-length") ?? 0) > max) {
+  const declared = request.headers.get("content-length");
+  const length = declared === null ? undefined : Number(declared);
+  if (length !== undefined && !(Number.isSafeInteger(length) && length >= 0 && length <= max)) {
     return undefined;
   }
-  const chunks: Uint8Array[] = [];
-  let length = 0;
+  let out = new Uint8Array(length ?? Math.min(max, 64 << 10));
+  let filled = 0;
   const reader = request.body?.getReader();
   while (reader !== undefined) {
     const { done, value } = await reader.read();
     if (done) {
       break;
     }
-    length += value.length;
-    if (length > max) {
+    if (filled + value.length > (length ?? max)) {
       await reader.cancel();
       return undefined;
     }
-    chunks.push(value);
+    if (filled + value.length > out.length) {
+      const grown = new Uint8Array(Math.min(max, Math.max(out.length * 2, filled + value.length)));
+      grown.set(out.subarray(0, filled));
+      out = grown;
+    }
+    out.set(value, filled);
+    filled += value.length;
   }
-  const out = new Uint8Array(length);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.length;
-  }
-  return out;
+  return out.subarray(0, filled);
 }
 
 /**
- * Seal `request` into the session and stream the decrypted response back.
- * Answers 413 for an upload too large to seal, 502 when the tunnel fails, and
- * 503 when the session ended before the request was sent or on a digest
- * refusal, which it also hands to `onRefusal`: a following session stays live
- * for requests under the new digests, a strict one has ended.
+ * Seal `request` to the router key and stream the decrypted response back.
+ * Answers 413 for an upload over `maxUpload` bytes (default 1 MiB), 502 when
+ * the tunnel fails, and 503 when the sender ended before the request was
+ * sent or on a digest refusal, which it also hands to `onRefusal`. The
+ * client's disconnect aborts the request and its response.
  */
 export async function forward(
   request: Request,
-  h: Sender,
+  sender: Sender,
   onRefusal?: (refusal: DigestRefusal) => void,
+  maxUpload = DEFAULT_MAX_UPLOAD_BYTES,
 ): Promise<Response> {
   let body: Uint8Array | undefined;
   if (request.method !== "GET" && request.method !== "HEAD") {
-    body = await readUpload(request, MAX_UPLOAD_BYTES);
+    body = await readUpload(request, Math.min(maxUpload, MAX_UPLOAD_BYTES));
     if (body === undefined) {
-      return Response.json({ error: "upload_too_large" }, { status: 413 });
+      return tooLarge();
     }
   }
   const url = new URL(request.url);
   const headers = [...request.headers].filter(([name]) => passesToBackend(name));
   let res;
   try {
-    res = await h.fetch(url.pathname + url.search, { method: request.method, headers, body });
+    res = await sender.fetch(url.pathname + url.search, { method: request.method, headers, body, signal: request.signal });
   } catch (e) {
     const refusal = digestRefusal(e);
     if (refusal === undefined) {
