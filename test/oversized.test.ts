@@ -131,7 +131,8 @@ test("an entry after the genesis is decoded only once its signature verifies", a
 test("hostile router answers within their caps stay inside a 128 MB heap", () => {
   // Each answer fits its byte cap yet costs many times its size to hold if
   // decoded naively: dense values, a signature of millions of DER elements,
-  // millions of escapes, and a body delivered one byte per read.
+  // millions of escapes, a body delivered one byte per read, and a dense
+  // attestation answer.
   const child = spawnSync(
     process.execPath,
     ["--max-old-space-size=128", "--import", "tsx", join(HERE, "hostile-heap-child.ts")],
@@ -147,6 +148,7 @@ test("hostile router answers within their caps stay inside a 128 MB heap", () =>
     "signature: published_denied the chain's genesis is signed by none of the operator keys you trust",
     "escapes: published_denied the chain's genesis is signed by none of the operator keys you trust",
     "trickle: published_denied the Trust Authority's evidence: JSON document is empty or truncated",
+    "bundle: invalid_request attest-lb bundle is missing nonce or serving_leaf_sha256 fields",
   ])
 })
 
@@ -206,7 +208,7 @@ test("PEM decoding is linear in BEGIN lines that never end", () => {
   assert.deepEqual(decodePEM(both, "PUBLIC KEY"), [new Uint8Array([0, 0, 0])])
 })
 
-test("a certificate over 64 KiB is refused before it is parsed", () => {
+test("a certificate over 64 KiB from unauthenticated bytes is refused before it is parsed", () => {
   // A SEQUENCE of empty SEQUENCEs: a parse would make a node per two bytes.
   const content = new Uint8Array(64 << 10).fill(0x30)
   for (let i = 1; i < content.length; i += 2) {
@@ -214,4 +216,9 @@ test("a certificate over 64 KiB is refused before it is parsed", () => {
   }
   const der = new Uint8Array([0x30, 0x83, 0x01, 0x00, 0x00, ...content])
   assert.throws(() => parseCertificate(der), code("invalid_cert", /more than the 65536 accepted/))
+  // A pinned or signed certificate is not held to the cap.
+  assert.throws(
+    () => parseCertificate(der, Infinity),
+    (e: unknown) => !(e as Error).message.includes("accepted"),
+  )
 })

@@ -230,6 +230,8 @@ function parseEnvelope(body: Uint8Array): { manifest: Uint8Array; token: string 
   return { manifest, token }
 }
 
+const MAX_TOKEN_CHARS = 16 << 10
+
 const ES_ALGORITHMS: Record<string, { hash: string; curve: string }> = {
   ES256: {
     hash: "SHA-256",
@@ -255,6 +257,11 @@ const MAX_TOKEN_VALIDITY_SECONDS = 300
  * (0, MaxTokenValidity], then htm, htu and pbh.
  */
 async function verifyToken(keys: CryptoKey[], token: string, digest: Uint8Array): Promise<void> {
+  // Header and claims are decoded before the signature over them is checked;
+  // c8s write tokens are a few hundred bytes.
+  if (token.length > MAX_TOKEN_CHARS) {
+    throw new Invalid(`write token is longer than ${MAX_TOKEN_CHARS} characters`)
+  }
   const parts = token.split(".")
   if (parts.length !== 3) {
     throw new Invalid("write token does not have three segments")
@@ -926,7 +933,8 @@ function checkAnchors(bundle: string, at: string): void {
       throw new Invalid(`${at}: PEM block has headers`)
     }
     try {
-      parseCertificate(block.bytes)
+      // The manifest's operator signature already covers these, and c8s caps no certificate.
+      parseCertificate(block.bytes, Infinity)
     } catch {
       throw new Invalid(`${at}: certificate ${count} does not parse`)
     }

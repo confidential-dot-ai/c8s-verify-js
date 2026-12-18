@@ -7,6 +7,7 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
 import { C8sVerifyError } from "../src/errors.js"
+import { createPinnedClient } from "../src/index.js"
 import { parseImages, publishedPolicy } from "../src/published.js"
 import { verifiersOf } from "../src/verify.js"
 
@@ -124,4 +125,19 @@ for (const [name, bodies] of cases) {
       `${name}: ${e instanceof C8sVerifyError ? e.code : "error"} ${(e as Error).message}`,
     )
   }
+}
+
+// An attest-lb answer of dense JSON as large as its 1 MiB cap.
+try {
+  await createPinnedClient({
+    baseUrl: "https://router.test",
+    platform: "tdx",
+    measurements: ["0".repeat(96)],
+    meshCaPem: "pinned CA",
+    fetch: (() =>
+      Promise.resolve(new Response(dense("bundle", MiB - 64)))) as unknown as typeof fetch,
+  }).attestLB()
+  console.log("bundle: accepted")
+} catch (e) {
+  console.log(`bundle: ${e instanceof C8sVerifyError ? e.code : "error"} ${(e as Error).message}`)
 }

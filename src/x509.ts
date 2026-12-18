@@ -107,20 +107,22 @@ function nameCN(buf: Uint8Array, nameNode: DERNode): string | null {
 }
 
 /**
- * The largest certificate parsed. A node of the parse costs a few hundred
- * bytes, so an unbounded certificate of tiny elements exhausts the heap; an
- * RA-TLS leaf carrying its evidence is under 8 KiB.
+ * The largest certificate parsed from bytes nothing has authenticated yet. A
+ * node of the parse costs a few hundred bytes, so an unbounded certificate of
+ * tiny elements exhausts the heap; an RA-TLS leaf carrying its evidence is
+ * under 8 KiB.
  */
 export const MAX_CERTIFICATE_BYTES = 64 << 10
 
 /**
- * Parse a DER-encoded X.509 certificate.
+ * Parse a DER-encoded X.509 certificate. Pass `maxBytes` Infinity only for a
+ * certificate the caller pinned or a signature already covered.
  */
-export function parseCertificate(der: Uint8Array): Certificate {
-  if (der.length > MAX_CERTIFICATE_BYTES) {
+export function parseCertificate(der: Uint8Array, maxBytes = MAX_CERTIFICATE_BYTES): Certificate {
+  if (der.length > maxBytes) {
     throw new C8sVerifyError(
       "invalid_cert",
-      `certificate is ${der.length} bytes, more than the ${MAX_CERTIFICATE_BYTES} accepted`,
+      `certificate is ${der.length} bytes, more than the ${maxBytes} accepted`,
     )
   }
   const cert = readTLV(der, 0)
@@ -509,10 +511,10 @@ export async function verifySignedBy(
 export async function verifyCertChain(
   leafDer: Uint8Array,
   caDer: Uint8Array,
-  opts: { at?: Date } = {},
+  opts: { at?: Date; pinnedCA?: boolean } = {},
 ): Promise<ChainResult> {
   const leaf = parseCertificate(leafDer)
-  const ca = parseCertificate(caDer)
+  const ca = parseCertificate(caDer, opts.pinnedCA === true ? Infinity : undefined)
   await verifySignedBy(leaf, ca, opts)
   return {
     leaf,

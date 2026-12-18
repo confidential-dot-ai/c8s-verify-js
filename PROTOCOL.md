@@ -100,10 +100,27 @@ new CA on its next session. A specific-cluster client needs the new CA pin.
 
 ## Endpoints (LB, plain HTTPS)
 
-All under the `/.well-known/c8s/` namespace. The client reads at most 1 MiB of
-an `attest-pq` or `attest-lb` answer, as c8s verify does, and fails with
-`verification_failed` past it. It refuses any certificate over 64 KiB before
-parsing it.
+All under the `/.well-known/c8s/` namespace.
+
+### Client limits
+
+The client bounds what it reads and decodes before a signature or attestation
+covers it. "c8s verify" marks a limit that `c8s verify` applies too; the others
+are this client's. A JSON value budget counts every value in the document.
+
+| What | Limit | Source | Error |
+|---|---|---|---|
+| `attest-pq` or `attest-lb` answer | 1 MiB | c8s verify | `verification_failed` |
+| Route publication body | 4 MiB (F2) | c8s verify | `route_manifest_invalid` |
+| Route envelope | 16 JSON values | client | `route_manifest_invalid` |
+| Route write token | 16 KiB | client | `route_manifest_denied` |
+| `log` page | 16 MiB, 1024 JSON values | c8s verify, client | `published_denied` |
+| `ca-evidence` | 1 MiB, 256 JSON values | c8s verify, client | `published_denied` |
+| Chain entry signature | 256 base64 characters; longer does not verify | client | `published_denied` |
+| Certificate from unauthenticated bytes | 64 KiB | client | `invalid_cert` or `published_denied` |
+
+A certificate the caller pins, or one inside an operator-signed route
+manifest, has no size limit.
 
 ### `POST /.well-known/c8s/attest-pq`
 
