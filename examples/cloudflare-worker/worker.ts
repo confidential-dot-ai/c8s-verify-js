@@ -13,6 +13,8 @@ export interface Env {
 }
 
 const KV_KEY = "c8s:verdict";
+/** How long a request of the cron may take. */
+const TIMEOUT_MS = 15_000;
 // The Intel TDX platform of api.confidential.ai. Set FMSPC for another cluster.
 const DEFAULT_FMSPC = "70a06d070000";
 let wasmReady: Promise<void> | undefined;
@@ -35,6 +37,9 @@ export default {
           taImages: TA_IMAGES_JSON,
           operatorKeys: OPERATOR_KEYS_PEM,
           tdxCollateral,
+          // Follows no redirect (a 3xx fails) and gives up after TIMEOUT_MS.
+          fetch: (input, init) =>
+            fetch(input, { ...init, redirect: "manual", signal: init?.signal ?? AbortSignal.timeout(TIMEOUT_MS) }),
         }).attestLB();
 
         if (v.verdict !== "verified" || !v.servingLeafSha256) {
@@ -85,10 +90,13 @@ export default {
     const headers = new Headers(request.headers);
     headers.delete("host");
 
+    // A redirect goes back to the client unfollowed; the client's disconnect aborts the request.
     return fetch(upstream.toString(), {
       method: request.method,
       headers,
       body: request.method === "GET" || request.method === "HEAD" ? undefined : request.body,
+      redirect: "manual",
+      signal: request.signal,
     });
   },
 };

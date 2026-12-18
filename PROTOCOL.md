@@ -131,7 +131,8 @@ The client-first attestation + key-exchange request, `application/json`:
 {
   "nonce": "<b64url 32-byte fresh random challenge>",
   "xwing_ek": "<b64url 1216-byte X-Wing encapsulation key>",
-  "follow_digests": true        // optional: ask for a following session
+  "follow_digests": true,       // optional: ask for a following session
+  "router_key": true            // optional: ask for the router key
 }
 ```
 
@@ -148,6 +149,12 @@ default: it holds to the digests its handshake bound and ends with its first
 digest refusal. The router refuses any value other than `true` or `false`
 (`400 invalid_request`); the client sends the member only as `true`
 (`connect({ followDigests: true })`).
+
+`router_key: true` asks for the replica's router key (see
+[Router key](#router-key)); the handshake is otherwise unchanged and still
+admits a session. The router refuses any value other than `true` or `false`
+(`400 invalid_request`); the client sends the member only as `true`
+(`connect({ routerKey: true })`).
 
 The endpoint takes no other field or parameter — there is **no version, suite,
 or binding negotiation and no fallback**: a `GET` (the pre-client-first shape),
@@ -226,7 +233,12 @@ The [historical test captures](test/fixtures/c8s-verify-v1/) use the older
   "measured_policies": ["sha256:<64 hex>"],           // optional, TDX: allowlist policies extended into RTMR[3], in order
   "session_idle_ttl": 300,                            // optional: seconds an unused session lives
   "session_max_age": 18000,                           // optional: seconds a session lives after the handshake
-  "follow_digests": true                              // a following session only
+  "follow_digests": true,                             // a following session only
+  "router_key": {                                     // only when the request asked for it
+    "key_id": "<b64url 16 bytes>",
+    "xwing_ek": "<b64url 1216-byte X-Wing encapsulation key>",
+    "proof": "<b64url ASN.1 DER ECDSA signature, as identity_proof's>"
+  }
 }
 ```
 
@@ -805,14 +817,14 @@ whose `error` is empty, is malformed. The codes:
 
 | Status | `error` | Members | Meaning |
 |---|---|---|---|
-| 400 | `channel_error` | | the plaintext is not a well-formed envelope, or names digests on a strict session |
-| 401 | `channel_error` | | the session is retired |
+| 400 | `channel_error` | | the plaintext is not a well-formed envelope, names digests on a strict session, or is a key request that does not name both a route digest and a router digest |
+| 401 | `channel_error` | | the session is retired, or the router key's replica stopped |
 | 400 | `request_replayed` | | an earlier copy of this request was accepted; its response is lost |
 | 400 | `request_expired` | | the timestamp is behind the replay window; says nothing about an earlier copy |
 | 400 | `clock_skew` | `time`: the router's clock, Unix seconds | the timestamp is ahead of the router's clock |
-| 503 | `tunnel_busy` | | the replay window or the router's budget is full |
-| 503 | `route_digest_changed` | `route_digest`: 32 bytes | another route manifest is applied; a following session stays, a strict one has ended |
-| 503 | `router_digest_changed` | `ta_cert_pem`: the mesh leaf and CA | the router's leaf renewed under another allowlist digest; a following session stays, a strict one has ended |
+| 503 | `tunnel_busy` | | the replay window (the session's or the router key's) or the router's budget is full |
+| 503 | `route_digest_changed` | `route_digest`: 32 bytes | another route manifest is applied; a following session stays, a strict one has ended, a key request ends nothing |
+| 503 | `router_digest_changed` | `ta_cert_pem`: the mesh leaf and CA | the router's leaf renewed under another allowlist digest; a following session stays, a strict one has ended, a key request ends nothing |
 
 A code's members are required: `time` is an unsigned integer, `route_digest`
 a 32-byte byte string and `ta_cert_pem` a non-empty text string. A refusal
@@ -925,6 +937,98 @@ route manifest and seals the backend response back to the client. The browser's
 encrypted channel ends at the router. The manifest determines how the router
 authenticates its backend.
 
+### Router key
+
+A shared session hands its request secret to every holder, so a store that
+feeds stateless senders a session gives whoever reads it all of the session's
+traffic. A router key lets the store hold only public values.
+
+Each router replica generates an X-Wing key pair when it starts. The key ID is
+16 bytes and never equals a session ID. The decapsulation key stays in the
+replica's memory and lasts until the replica restarts; nothing else replaces
+it.
+
+**Verifying the key.** A client asks with `"router_key": true` and the bundle
+carries `router_key`. The key statement is
+
+```
+SHA-384( LP("c8s/router-key/v1") || LP(key_id) || LP(xwing_ek) || LP(transcript_hash) )
+```
+
+where `LP(x)` is `be32(len(x)) || x` and `transcript_hash` is the handshake's
+48-byte transcript hash. After every check of the bundle passes, the client
+checks the member's sizes, recomputes the statement from the transcript it
+verified, and verifies `proof` (ECDSA over SHA-384, DER as in
+`identity_proof`) with the mesh leaf it verified `identity_proof` with. Any
+failure is `key_binding`. A client uses `router_key` only when it asked for
+one, and ignores one it did not ask for.
+
+**Key record.** The client publishes what it verified as this JSON object
+(`Session.keyRecord()` writes it, `openSender` reads it):
+
+```json
+{ "version": 1, "keyId": "<b64url, 16 bytes>", "xwingEk": "<b64url, 1216 bytes>",
+  "routeDigests": ["<64 hex>"], "routerDigests": ["<64 hex, or empty>"],
+  "expiresAt": 1800003600 }
+```
+
+Both strings are unpadded canonical base64url. `routeDigests` holds 1 to 8
+distinct 32-byte digests, and `routerDigests` 1 to 8 digests of 32 bytes or
+empty (an unstamped leaf). `expiresAt` is whole Unix seconds. A reader refuses
+any other field, length or version. The bundle's lifetimes bind nothing here
+and the router enforces no lifetime on its key, so the client sets the expiry,
+one hour after the handshake by default. The record holds no secret, but its
+store needs integrity: a party that can change a record can put its own key in
+it, then read and answer the senders' requests.
+
+**Key requests.** A sender seals each request to the key with a fresh X-Wing
+encapsulation:
+
+```
+request_secret = HKDF(ss, salt = key_id || ct, info = "c8s-verify/v2/request-key")
+exporter       = HKDF(ss, salt = key_id || ct, info = "c8s-verify/v1/exporter")
+body           = ct(1120) || request_id(16) || be64(timestamp) || ciphertext
+```
+
+From there a key request is a session's request with the key ID in place of
+the session ID: in `X-C8s-Session`, in the keys and in the AADs. Its response
+and refusals are a session's. Its envelope names both `expect_route` and
+`expect_router`, the digests of the record it was sealed under, or the router
+refuses it (sealed 400 `channel_error`). The sender drops the shared secret
+once it derived the request secret, and the request secret once the response
+ended. A prepared request keeps its secret while a resend can still be
+answered; `Sender` drops a stale one at its next request or when closed.
+A request over 8 MiB, ciphertext included, fails with `invalid_request` before
+sending.
+
+The router checks a key request as a session's, except:
+
+- One replay window serves every sender of the key. It keys on the first 16
+  bytes of `SHA-256(ct || request_id)`, so copying another sender's request ID
+  gets nobody refused. It also refuses with `request_expired` a timestamp 120
+  seconds or more behind the router's clock: senders' clocks must agree with
+  the router's.
+- Anyone can send key requests and fill the window; that costs liveness
+  (`tunnel_busy`), never a replay.
+- The router routes a key request only when its applied route digest and its
+  router digest are among those named. A digest refusal ends nothing: a sender
+  names the new digest only once a client verified it and published a record
+  that holds it.
+- The backend gets the exporter of the request's own encapsulation in
+  `X-C8s-Exporter`.
+- When the key's replica has stopped, the request gets 401 `channel_error`.
+  The sender stops, and a client attests again and publishes a new record.
+  Anyone on the path can forge that 401, so a publisher replaces a record
+  only once a new handshake succeeds, and never deletes one on a 401.
+
+**Costs.** A party that obtains a session's request secret reads at most
+`session_max_age` of its traffic. A party that obtains a router key's
+decapsulation key reads every key request and response sealed to it since the
+replica started that it recorded. A client that runs the handshake itself,
+such as a browser, keeps a session. The router learns nothing about who sent a
+key request, so a backend authenticates its callers itself, for example with a
+credential inside the sealed request.
+
 ## Failure handling
 
 A non-200 response from the tunnel endpoint is not authenticated: it is an
@@ -947,7 +1051,8 @@ digest refusal is not repeatable on it: connect again. Every other refusal
 leaves the session live, including a following session's digest refusals:
 after `route_digest_changed` or `router_digest_changed`, verify the new
 digest and name it in `expect_route` or `expect_router`, or connect again.
-An unsealed digest refusal ends neither kind.
+An unsealed digest refusal ends neither kind. A sender of key requests
+stops the same way on 401 `channel_error`, and no digest refusal ends it.
 
 What a holder may conclude about a request it sent:
 

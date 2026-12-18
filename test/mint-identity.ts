@@ -15,6 +15,7 @@ import {
   lbTranscriptHash,
   type MeshIdentityProof,
 } from "../src/identity.js"
+import { routerKeyStatement } from "../src/router-key.js"
 
 export interface IdentityBundleFields {
   version: string
@@ -119,5 +120,28 @@ export async function mintLBIdentityProof(
       route_digest: bytesToHex(routeDigest),
       identity_proof: proof,
     },
+  }
+}
+
+/**
+ * The bundle's `router_key` member for the handshake whose transcript hash is
+ * `transcript`: the key, and the mesh leaf's signature over its key statement.
+ */
+export async function mintRouterKey(
+  keyId: Uint8Array,
+  xwingEk: Uint8Array,
+  transcript: Uint8Array,
+  leafKeyPem: string,
+): Promise<{ key_id: string; xwing_ek: string; proof: string }> {
+  const statement = await routerKeyStatement(keyId, xwingEk, transcript)
+  return {
+    key_id: bytesToBase64Url(keyId),
+    xwing_ek: bytesToBase64Url(xwingEk),
+    proof: bytesToBase64Url(
+      sign("sha384", statement, {
+        key: leafKeyPem,
+        dsaEncoding: "der",
+      }),
+    ),
   }
 }

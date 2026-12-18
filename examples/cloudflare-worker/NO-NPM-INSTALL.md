@@ -26,9 +26,11 @@ gh attestation verify attestation_wasm_bg.wasm --repo confidential-dot-ai/c8s-ve
 All three checks must pass. The two `gh attestation verify` checks show that
 the files came from this repository's release workflow at that tag.
 
-Put both files under `vendor/` in your Worker's project and import them as
-shown in [README.md](./README.md), step 1. The module has the same exports as
-the npm package, so the rest of the README applies unchanged.
+Put the files under `vendor/` in your Worker's project and import them as
+shown in [README.md](./README.md), step 1. The module has the exports of the
+npm package's main entry point, `openSender` included, so the rest of the
+README applies unchanged. The sealed Worker needs only the module; the WASM
+file serves the liveness gate.
 
 `npm run build:standalone` in the repository root builds the same files from a
 checkout.

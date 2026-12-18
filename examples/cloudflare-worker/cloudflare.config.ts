@@ -4,7 +4,8 @@ export default defineConfig({
   worker: {
     name: "c8s-attest-lb-example",
     compatibilityDate: "2025-12-01",
-    compatibilityFlags: ["nodejs_compat"],
+    // enable_request_signal: a client disconnect aborts the upstream fetch.
+    compatibilityFlags: ["nodejs_compat", "enable_request_signal"],
     entrypoint: "worker.ts",
     triggers: [
       triggers.scheduled({

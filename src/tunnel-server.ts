@@ -27,8 +27,11 @@ import {
   deriveResponseKey,
   frameNonce,
   requestAad,
+  importRequestSecret,
   responseAadPrefix,
 } from "./tunnel.js"
+import { KEY_CT_BYTES, KEY_ID_BYTES, deriveKeyRequestSecrets } from "./router-key.js"
+import { xwingDecapsulate, xwingKeyPairFromSeed } from "./xwing.js"
 
 const MAX_FRAME_PLAINTEXT = MAX_FRAME_CIPHERTEXT - TAG_BYTES
 
@@ -53,12 +56,20 @@ export interface TunnelServerOptions {
   now?: () => number
   /** The most request IDs the replay window remembers. */
   maxIds?: number
+  /** A replay window shared with other servers, in place of one of its own. */
+  replay?: ReplayWindow
+  /** What the replay window keeps for a request; default its request ID. */
+  replayId?: (opened: OpenedRequest) => Uint8Array
+  /** Refuse a request that names no route digest or no router digest, as a key request. */
+  requireExpect?: boolean
 }
 
 /** The server end of one session. Not safe for concurrent use across an await of accept. */
 export class TunnelServer {
   private readonly sessionId: Uint8Array
   private readonly now: () => number
+  private readonly replayId: (opened: OpenedRequest) => Uint8Array
+  private readonly requireExpect: boolean
   readonly replay: ReplayWindow
 
   /** @param requestSecret the request secret as an HKDF key */
@@ -72,7 +83,9 @@ export class TunnelServer {
     }
     this.sessionId = sessionId.slice()
     this.now = opts.now ?? (() => Date.now() / 1000)
-    this.replay = new ReplayWindow(opts.maxIds ?? 4096)
+    this.replay = opts.replay ?? new ReplayWindow(opts.maxIds ?? 4096)
+    this.replayId = opts.replayId ?? ((opened) => opened.id)
+    this.requireExpect = opts.requireExpect === true
   }
 
   /**
@@ -104,8 +117,17 @@ export class TunnelServer {
         code: "channel_error",
       })
     }
+    if (
+      this.requireExpect &&
+      (request.expect?.route === undefined || request.expect.router === undefined)
+    ) {
+      return refuse({
+        status: 400,
+        code: "channel_error",
+      })
+    }
     const now = BigInt(Math.max(0, Math.floor(this.now())))
-    switch (this.replay.accept(opened.id, opened.timestamp, now)) {
+    switch (this.replay.accept(this.replayId(opened), opened.timestamp, now)) {
       case undefined:
         return {
           request,
@@ -178,6 +200,110 @@ export class TunnelServer {
       responseId,
     )
   }
+}
+
+/** What {@link RouterKeyServer.accept} makes of a key request body. */
+export type KeyAdmission =
+  | { unsealed: { status: number; code: string } }
+  | (Exclude<Admission, { unsealed: unknown }> & { exporter: Uint8Array })
+
+/**
+ * The router's end of a router key: it opens key requests and keeps the one
+ * replay window all senders share. Not safe for concurrent use across an
+ * await of accept.
+ */
+export class RouterKeyServer {
+  readonly keyId: Uint8Array
+  readonly replay: ReplayWindow
+  private readonly now: () => number
+
+  private constructor(
+    keyId: Uint8Array,
+    readonly ek: Uint8Array,
+    private readonly seed: Uint8Array,
+    opts: Pick<TunnelServerOptions, "now" | "maxIds">,
+  ) {
+    this.keyId = new Uint8Array(keyId)
+    this.now = opts.now ?? (() => Date.now() / 1000)
+    this.replay = new ReplayWindow(opts.maxIds ?? 4096, true)
+  }
+
+  /** A router key named `keyId` from its 32-byte X-Wing seed. */
+  static async fromSeed(
+    keyId: Uint8Array,
+    seed: Uint8Array,
+    opts: Pick<TunnelServerOptions, "now" | "maxIds"> = {},
+  ): Promise<RouterKeyServer> {
+    if (keyId.length !== KEY_ID_BYTES) {
+      fail("channel_error", `key id must be ${KEY_ID_BYTES} bytes, got ${keyId.length}`)
+    }
+    const { ek } = await xwingKeyPairFromSeed(seed)
+    // new Uint8Array copies: a Buffer's slice() shares its memory.
+    return new RouterKeyServer(keyId, ek, new Uint8Array(seed), opts)
+  }
+
+  /**
+   * Apply the router's rules to a key request body in order: decapsulate and
+   * authenticate it, decode its envelope, which must name both kinds of
+   * digest, then the key's replay window and the clock rules.
+   */
+  async accept(body: Uint8Array, responseId?: Uint8Array): Promise<KeyAdmission> {
+    const unsealed = {
+      unsealed: {
+        status: 400,
+        code: "channel_error",
+      },
+    }
+    if (body.length < KEY_CT_BYTES + REQUEST_ID_BYTES + TIMESTAMP_BYTES + TAG_BYTES) {
+      return unsealed
+    }
+    const ct = body.slice(0, KEY_CT_BYTES)
+    let secrets: Awaited<ReturnType<typeof deriveKeyRequestSecrets>>
+    try {
+      const sharedSecret = await xwingDecapsulate(
+        {
+          ek: this.ek,
+          secretKey: new Uint8Array(this.seed),
+        },
+        ct,
+      )
+      secrets = await deriveKeyRequestSecrets(sharedSecret, this.keyId, ct)
+      sharedSecret.fill(0)
+    } catch {
+      return unsealed
+    }
+    const replayId = await keyReplayId(
+      ct,
+      body.subarray(KEY_CT_BYTES, KEY_CT_BYTES + REQUEST_ID_BYTES),
+    )
+    const server = new TunnelServer(this.keyId, await importRequestSecret(secrets.requestSecret), {
+      now: this.now,
+      replay: this.replay,
+      replayId: () => replayId,
+      requireExpect: true,
+    })
+    secrets.requestSecret.fill(0)
+    const admission = await server.accept(body.subarray(KEY_CT_BYTES), responseId)
+    if ("unsealed" in admission) {
+      return admission
+    }
+    return {
+      ...admission,
+      exporter: secrets.exporter,
+    }
+  }
+}
+
+/**
+ * What a router key's replay window keeps for a request: the first 16 bytes
+ * of SHA-256 over the ciphertext then the request ID, so a party that copies
+ * another sender's request ID cannot get that sender's request refused.
+ */
+export async function keyReplayId(ct: Uint8Array, requestId: Uint8Array): Promise<Uint8Array> {
+  return new Uint8Array(await subtle().digest("SHA-256", concatBytes(ct, requestId))).slice(
+    0,
+    REQUEST_ID_BYTES,
+  )
 }
 
 /**
@@ -280,12 +406,14 @@ export type ReplayRefusal =
  *
  *   ID remembered                                   refuse, request_replayed
  *   accepted before and timestamp <= high - window  refuse, request_expired
+ *   clock floor and timestamp <= now - window       refuse, request_expired
  *   timestamp > now + MAX_CLOCK_AHEAD_SECONDS       refuse, clock_skew
  *   IDs left after raising high are at the bound    refuse, replay_window_full
  *   otherwise                                       accept, raise high, forget expired IDs
  *
- * The service clock, now, is used for the third rule only. A refusal changes
- * nothing.
+ * The service clock, now, is used for the third and fourth rules only; the
+ * third applies to a router key's window alone, since no session lifetime
+ * bounds how late a key request arrives. A refusal changes nothing.
  */
 export class ReplayWindow {
   private started = false
@@ -293,8 +421,14 @@ export class ReplayWindow {
   private readonly ids = new Set<string>()
   private readonly bySecond = new Map<bigint, string[]>()
 
-  /** @param maxIds the most request IDs remembered, at least 1 */
-  constructor(private readonly maxIds: number) {
+  /**
+   * @param maxIds the most request IDs remembered, at least 1
+   * @param clockFloor refuse timestamps the whole window behind the service clock
+   */
+  constructor(
+    private readonly maxIds: number,
+    private readonly clockFloor = false,
+  ) {
     if (!Number.isInteger(maxIds) || maxIds < 1) {
       throw new RangeError(`replay window bound ${maxIds}, want at least 1`)
     }
@@ -307,6 +441,9 @@ export class ReplayWindow {
       return "request_replayed"
     }
     if (this.started && expired(timestamp, this.high)) {
+      return "request_expired"
+    }
+    if (this.clockFloor && expired(timestamp, now)) {
       return "request_expired"
     }
     if (timestamp > now + MAX_CLOCK_AHEAD_SECONDS) {

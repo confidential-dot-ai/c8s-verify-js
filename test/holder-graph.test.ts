@@ -1,6 +1,8 @@
-// The holder entry point must run on Cloudflare Workers with only fetch,
-// WebCrypto and streams: its emitted module graph imports no package and no
-// Node built-in, and stays within the tunnel, its envelopes and its byte helpers.
+// The holder and sender entry points must run on Cloudflare Workers with only
+// fetch, WebCrypto and streams: their emitted module graphs import no Node
+// built-in and no WASM. The holder's imports no package and stays within the
+// tunnel, its envelopes and its byte helpers; the sender adds the router key
+// and X-Wing, from Noble.
 
 import { test } from "node:test"
 import assert from "node:assert/strict"
@@ -87,7 +89,24 @@ test("the holder entry point imports no package, no Node built-in and no WASM", 
   ])
 })
 
-test("the package exports the holder entry point and stays side-effect free", async () => {
+test("the sender entry point imports only Noble, no Node built-in and no WASM", async () => {
+  const { modules, bare } = emittedGraph(await exported("./sender"))
+  assert.deepEqual(bare.map(packageOf), ["@noble/post-quantum", "@noble/post-quantum"])
+  assert.deepEqual(modules, [
+    "base64.js",
+    "cbor.js",
+    "crypto-env.js",
+    "envelope.js",
+    "errors.js",
+    "router-key.js",
+    "sender.js",
+    "strict-json.js",
+    "tunnel.js",
+    "xwing.js",
+  ])
+})
+
+test("the package exports the holder and sender entry points and stays side-effect free", async () => {
   const pkg = JSON.parse(await readFile(join(ROOT, "package.json"), "utf8")) as {
     sideEffects: unknown
     exports: Record<string, unknown>
@@ -96,6 +115,10 @@ test("the package exports the holder entry point and stays side-effect free", as
   assert.deepEqual(pkg.exports["./holder"], {
     types: "./dist/holder.d.ts",
     default: "./dist/holder.js",
+  })
+  assert.deepEqual(pkg.exports["./sender"], {
+    types: "./dist/sender.d.ts",
+    default: "./dist/sender.js",
   })
 })
 
