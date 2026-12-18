@@ -91,6 +91,8 @@ async function genoaCrl(): Promise<Uint8Array> {
 interface SessionEntry {
   server: TunnelServer
   createdAt: number
+  /** Whether the handshake asked for a following session. */
+  followDigests: boolean
 }
 const sessions = new Map<string, SessionEntry>()
 const TTL_MS = 5 * 60 * 1000
@@ -219,13 +221,24 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
 
     if (req.method === "POST" && p === "/.well-known/c8s/attest-pq") {
       sweep()
-      const body = JSON.parse(await readBody(req)) as { nonce?: string; xwing_ek?: string }
+      const body = JSON.parse(await readBody(req)) as {
+        nonce?: string
+        xwing_ek?: string
+        follow_digests?: unknown
+      }
       if (typeof body.nonce !== "string" || typeof body.xwing_ek !== "string") {
         return json(res, 400, {
           error: "invalid_request",
           message: "missing nonce or xwing_ek",
         })
       }
+      if (body.follow_digests !== undefined && typeof body.follow_digests !== "boolean") {
+        return json(res, 400, {
+          error: "invalid_request",
+          message: "follow_digests must be true or false",
+        })
+      }
+      const followDigests = body.follow_digests === true
       let nonce: Uint8Array
       let xwingEk: Uint8Array
       try {
@@ -267,11 +280,17 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         hexToBytes(DEMO_ROUTE_DIGEST),
         leafKeyPem,
       )
-      const { requestSecret } = await deriveSession(sharedSecret, minted.transcript)
+      const { requestSecret } = await deriveSession(
+        sharedSecret,
+        minted.transcript,
+        false,
+        followDigests,
+      )
       const sessionIdB64 = bytesToBase64Url(sessionId)
       sessions.set(sessionIdB64, {
         server: new TunnelServer(sessionId, requestSecret),
         createdAt: Date.now(),
+        followDigests,
       })
       const bundle: Record<string, unknown> = {
         ...minted.bundleFields,
@@ -284,6 +303,9 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         xwing_ct: bytesToBase64Url(ct),
         session_id: sessionIdB64,
         session_max_age: TTL_MS / 1000,
+        ...(followDigests && {
+          follow_digests: true,
+        }),
       }
       return json(res, 200, bundle)
     }
@@ -332,9 +354,24 @@ const server = createServer(async (req: IncomingMessage, res: ServerResponse) =>
         return res.end(admission.refused)
       }
       const { request: env, writer } = admission
-      // A request naming route digests is refused under any other manifest.
+      // A strict session's request that names digests is refused, never
+      // routed with them dropped.
+      if (!entry.followDigests && env.expect !== undefined) {
+        res.writeHead(200, {
+          "content-type": "application/octet-stream",
+        })
+        return res.end(
+          await writer.refuse({
+            status: 400,
+            code: "channel_error",
+          }),
+        )
+      }
+      // A following session's request naming route digests is refused under
+      // any other manifest.
       const routeDigest = hexToBytes(DEMO_ROUTE_DIGEST)
       if (
+        entry.followDigests &&
         env.expect?.route !== undefined &&
         !env.expect.route.some((digest) => digest.every((b, i) => b === routeDigest[i]))
       ) {

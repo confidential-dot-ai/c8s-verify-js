@@ -18,11 +18,13 @@ export interface Shared {
   sessionId: string;
   establishedAt: number;
   maxAgeSeconds?: number;
+  /** True for a following session; only such a session may name the record's digests. */
+  followDigests?: boolean;
 }
 
 export interface SessionRecord {
   session: Shared;
-  /** Digests, hex, the refresher verified since the handshake; requests may be routed under them. */
+  /** Digests, hex, the refresher verified since the handshake; requests of a following session may be routed under them. */
   expect?: { route?: string[]; router?: string[] };
 }
 

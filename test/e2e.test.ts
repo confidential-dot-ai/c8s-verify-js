@@ -6,6 +6,7 @@ import { dirname, join } from "node:path"
 
 import { C8sClient as Client, C8sVerifyError, type C8sClientOptions } from "../src/index.js"
 import { openHolder } from "../src/holder.js"
+import { hexToBytes } from "../src/base64.js"
 import { DEMO_MEASUREMENTS, DEMO_REQUIRE_FRESHNESS, DEMO_ROUTE_DIGEST } from "../demo/config.js"
 import { loadFixtures } from "./helpers.js"
 import { fixtureCollateral, OCT_2026, pinClock } from "./collateral.js"
@@ -59,7 +60,11 @@ test("end-to-end: identity-bound attestation and transcript-keyed channel", asyn
       meshCaPem,
       routeDigests: [DEMO_ROUTE_DIGEST],
     })
-    const session = await client.connect()
+    // Following, so the session survives the digest refusal below.
+    const session = await client.connect({
+      followDigests: true,
+    })
+    assert.equal(session.followDigests, true)
     assert.equal(session.attestation.platform, "snp")
     assert.equal(session.attestation.measurement, DEMO_MEASUREMENTS[0])
     assert.equal(session.attestation.identityBound, false) // recorded evidence
@@ -182,6 +187,181 @@ test("end-to-end: identity-bound attestation and transcript-keyed channel", asyn
       }),
     )
     assert.equal(clocked.ended, "expired")
+  } finally {
+    server.kill()
+  }
+})
+
+/** Rewrites the attest-pq request and bundle in transit, as a hostile host would. */
+interface Rewrite {
+  request?: (body: Record<string, unknown>) => void
+  bundle?: (bundle: Record<string, unknown>) => void
+}
+
+function rewriting(rewrite: Rewrite): typeof fetch {
+  return async (input, init) => {
+    const url = input instanceof Request ? input.url : String(input)
+    if (!url.endsWith("/attest-pq")) {
+      return fetch(input, init)
+    }
+    const body = JSON.parse(init?.body as string) as Record<string, unknown>
+    rewrite.request?.(body)
+    const res = await fetch(input, {
+      ...init,
+      body: JSON.stringify(body),
+    })
+    const bundle = (await res.json()) as Record<string, unknown>
+    rewrite.bundle?.(bundle)
+    return Response.json(bundle, {
+      status: res.status,
+    })
+  }
+}
+
+test("end-to-end: strict and following sessions, and a host that flips the kind", async () => {
+  const port = 8900 + Math.floor(Math.random() * 200)
+  const server = await startServer(port)
+  try {
+    const { meshCaPem } = await loadFixtures()
+    const client = (rewrite: Rewrite = {}) =>
+      new C8sClient({
+        baseUrl: `http://localhost:${port}`,
+        measurements: DEMO_MEASUREMENTS,
+        requireFreshness: DEMO_REQUIRE_FRESHNESS,
+        meshCaPem,
+        routeDigests: [DEMO_ROUTE_DIGEST],
+        fetch: rewriting(rewrite),
+      })
+    const sent: Record<string, unknown>[] = []
+    const record: Rewrite = {
+      request: (body) => void sent.push({ ...body }),
+    }
+
+    // Each kind connects, names its kind in the handshake only when following,
+    // and reaches the router; a strict one refuses expected digests.
+    for (const followDigests of [false, true]) {
+      const session = await client(record).connect({
+        followDigests,
+      })
+      assert.equal(session.followDigests, followDigests)
+      assert.equal(sent.at(-1)!.follow_digests, followDigests ? true : undefined)
+      assert.equal((await session.fetch("/v1/echo")).status, 200)
+      const named = session.fetch("/v1/echo", {
+        expect: {
+          route: [new Uint8Array(32).fill(0x01)],
+        },
+      })
+      await assert.rejects(
+        named,
+        (e: unknown) =>
+          e instanceof C8sVerifyError &&
+          (followDigests
+            ? e.details.code === "route_digest_changed"
+            : e.code === "invalid_request"),
+      )
+    }
+    for (const followDigests of [false, true]) {
+      const session = await client().connect({
+        followDigests,
+        shareable: true,
+      })
+      const holder = await openHolder(JSON.parse(JSON.stringify(session.share())), {
+        baseUrl: `http://localhost:${port}`,
+      })
+      assert.equal(holder.followDigests, followDigests)
+      assert.equal((await holder.fetch("/v1/echo")).status, 200)
+    }
+
+    // A holder told that a strict session is following names digests: the
+    // router refuses the request sealed, and the session stays.
+    const strict = await client().connect({
+      shareable: true,
+    })
+    const misled = await openHolder(
+      {
+        ...JSON.parse(JSON.stringify(strict.share())),
+        followDigests: true,
+      },
+      {
+        baseUrl: `http://localhost:${port}`,
+      },
+    )
+    await assert.rejects(
+      misled.fetch("/v1/echo", {
+        expect: {
+          route: [hexToBytes(DEMO_ROUTE_DIGEST)],
+        },
+      }),
+      (e: unknown) =>
+        e instanceof C8sVerifyError &&
+        e.details.sealed === true &&
+        e.details.status === 400 &&
+        e.details.code === "channel_error",
+    )
+    assert.equal((await strict.fetch("/v1/echo")).status, 200)
+
+    // A host that flips the request's member fails the bundle check.
+    const bundleCheck = (message: RegExp) => (e: unknown) =>
+      e instanceof C8sVerifyError && e.code === "key_binding" && message.test(e.message)
+    await assert.rejects(
+      client({
+        request: (body) => delete body.follow_digests,
+      }).connect({
+        followDigests: true,
+      }),
+      bundleCheck(/has no follow_digests/),
+    )
+    await assert.rejects(
+      client({
+        request: (body) => (body.follow_digests = true),
+      }).connect(),
+      bundleCheck(/carries follow_digests true, but the handshake asked for a strict session/),
+    )
+    await assert.rejects(
+      client({
+        bundle: (bundle) => (bundle.follow_digests = "true"),
+      }).connect({
+        followDigests: true,
+      }),
+      bundleCheck(/follow_digests is "true", want true/),
+    )
+    await assert.rejects(
+      client({
+        bundle: (bundle) => (bundle.follow_digests = false),
+      }).connect(),
+      bundleCheck(/carries follow_digests false/),
+    )
+
+    // One that forges the bundle as well connects, but no request authenticates.
+    const forged: [Rewrite, boolean][] = [
+      [
+        {
+          request: (body) => delete body.follow_digests,
+          bundle: (bundle) => (bundle.follow_digests = true),
+        },
+        true,
+      ],
+      [
+        {
+          request: (body) => (body.follow_digests = true),
+          bundle: (bundle) => delete bundle.follow_digests,
+        },
+        false,
+      ],
+    ]
+    for (const [rewrite, followDigests] of forged) {
+      const session = await client(rewrite).connect({
+        followDigests,
+      })
+      await assert.rejects(
+        session.fetch("/v1/echo"),
+        (e: unknown) =>
+          e instanceof C8sVerifyError &&
+          e.details.sealed === false &&
+          e.details.status === 400 &&
+          e.details.code === "channel_error",
+      )
+    }
   } finally {
     server.kill()
   }

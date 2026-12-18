@@ -51,6 +51,10 @@ const RESPONSE_AAD_TAG = utf8ToBytes("c8s-verify/v2/tunnel-response")
 /** Whether an answer with `status` and `code` means the router retired the session. */
 const endsSession = (status: number, code: string) => status === 401 && code === "channel_error"
 
+/** Whether a sealed refusal with `code` reports a digest change: it ends a strict session. */
+const digestChanged = (code: string) =>
+  code === "route_digest_changed" || code === "router_digest_changed"
+
 /** Import a raw request secret as a non-extractable HKDF key. */
 export async function importRequestSecret(raw: Uint8Array): Promise<CryptoKey> {
   if (raw.length !== REQUEST_SECRET_BYTES) {
@@ -485,7 +489,8 @@ export interface RequestInit {
   signal?: AbortSignal
   /**
    * The digests the request may be routed under, in place of those the
-   * session bound; replaces the session's `expect` for this request.
+   * session bound; replaces the session's `expect` for this request. Only a
+   * following session takes it: a strict one refuses it (`invalid_request`).
    */
   expect?: Expect
   /**
@@ -533,6 +538,11 @@ export interface TunnelOptions {
   requestSecret: CryptoKey
   /** Unix seconds from which the session is erased. */
   expiresAt: number
+  /**
+   * Whether the session is following: its requests may name digests, and a
+   * digest refusal leaves it live. Default false, a strict session.
+   */
+  followDigests?: boolean
   /** The clock, in Unix seconds. */
   now?: () => number
   /** Refuse a request, by throwing, before it is sealed. */
@@ -545,11 +555,12 @@ export interface TunnelOptions {
  * One holder's use of a session: it seals requests, sends them to the tunnel
  * endpoint and opens their responses. Any number of requests may be
  * outstanding. It erases its request secret once closed, once the router
- * retires the session (401 `channel_error`, sealed or not), and from
- * `expiresAt`.
+ * retires the session (401 `channel_error`, sealed or not, or a sealed digest
+ * refusal on a strict session), and from `expiresAt`.
  */
 export class Tunnel {
   readonly sessionId: string
+  readonly followDigests: boolean
   private readonly sessionIdBytes: Uint8Array
   private readonly url: string
   private readonly host: string
@@ -578,6 +589,7 @@ export class Tunnel {
     this._fetch = o.fetch
     this.secret = o.requestSecret
     this.expiresAt = o.expiresAt
+    this.followDigests = o.followDigests === true
     this.now = o.now ?? (() => Date.now() / 1000)
     this.admit = o.admit
     this.onEnd = o.onEnd
@@ -602,7 +614,19 @@ export class Tunnel {
   }
 
   set expect(expect: Expect | undefined) {
-    this._expect = checkExpect(expect)
+    this._expect = this.checkExpect(expect)
+  }
+
+  /** Validate expected digests; a strict session takes none, because the router refuses them. */
+  private checkExpect(expect: Expect | undefined): Expect | undefined {
+    if (expect !== undefined && !this.followDigests) {
+      fail(
+        "invalid_request",
+        "a strict session cannot name expected digests: the router routes it by the digests " +
+          "its handshake bound; connect with { followDigests: true }",
+      )
+    }
+    return checkExpect(expect)
   }
 
   /** Erase the request secret; later requests fail without being sent. */
@@ -676,7 +700,7 @@ export class Tunnel {
       Array.isArray(init.headers) ? init.headers : recordEntries(init.headers ?? {}),
       this.host,
     )
-    const expect = init.expect === undefined ? this._expect : checkExpect(init.expect)
+    const expect = init.expect === undefined ? this._expect : this.checkExpect(init.expect)
     const host = headers.find(([name]) => name.toLowerCase() === "host")?.[1] ?? ""
     this.admit?.(host, path)
     const plaintext = encodeRequest({ method, path, headers, body, expect })
@@ -760,9 +784,15 @@ export class Tunnel {
     }
   }
 
-  /** The error a sealed refusal surfaces as, learning the router's clock from `clock_skew`. */
+  /**
+   * The error a sealed refusal surfaces as, learning the router's clock from
+   * `clock_skew`. A digest refusal ends a strict session, as the router does.
+   */
   private refused(refusal: Refusal, offset: number): C8sVerifyError {
-    if (endsSession(refusal.status, refusal.code)) {
+    const ends =
+      endsSession(refusal.status, refusal.code) ||
+      (!this.followDigests && digestChanged(refusal.code))
+    if (ends) {
       this.end(refusal.code)
     }
     if (refusal.code === "clock_skew" && refusal.time !== undefined) {
@@ -774,7 +804,8 @@ export class Tunnel {
     }
     return new C8sVerifyError(
       "channel_error",
-      `tunnel request refused: ${refusal.status} ${refusal.code}`,
+      `tunnel request refused: ${refusal.status} ${refusal.code}` +
+        (ends ? "; the session ended: connect again" : ""),
       {
         details: {
           sealed: true,

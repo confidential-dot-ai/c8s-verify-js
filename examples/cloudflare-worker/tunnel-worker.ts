@@ -43,8 +43,10 @@ async function holder(env: Env, ctx: ExecutionContext): Promise<Holder | Respons
       holder: Promise.resolve().then(async () => {
         const record = JSON.parse(value) as SessionRecord;
         const h = await openHolder(record.session, { baseUrl: env.UPSTREAM_BASE_URL });
-        // The digests the refresher verified since the handshake.
-        h.expect = expectOf(record);
+        // The digests the refresher verified since the handshake; a strict session names none.
+        if (h.followDigests) {
+          h.expect = expectOf(record);
+        }
         return h;
       }),
     };
@@ -100,8 +102,8 @@ export default {
             ),
           )
         : unavailable("session_ended");
-    // The router retired the session: the refresher runs a new handshake.
-    if (h.ended === "channel_error") {
+    // The router retired the session, or a digest refusal ended a strict one: the refresher runs a new handshake.
+    if (h.ended === "channel_error" || h.ended === "route_digest_changed" || h.ended === "router_digest_changed") {
       ctx.waitUntil(
         signal(env, RETIRED_KEY, {
           sessionId: h.sessionId,
