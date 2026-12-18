@@ -191,6 +191,12 @@ test("decodeTime tolerates missing seconds and ignores fractional seconds", () =
   )
 })
 
+test("decodeTime keeps a GeneralizedTime year below 100", () => {
+  const at = new Date(0)
+  at.setUTCFullYear(1, 0, 1)
+  assert.deepEqual(decodeTimeStr(TAG.GENERALIZED_TIME, "00010101000000Z"), at)
+})
+
 test("decodeTime refuses a time that is not a real UTC instant", () => {
   for (const [tag, s] of [
     [TAG.UTC_TIME, "ZZZZZZZZZZZZZ"],
@@ -198,6 +204,7 @@ test("decodeTime refuses a time that is not a real UTC instant", () => {
     [TAG.UTC_TIME, "230615120000+0500"],
     [TAG.UTC_TIME, "231332120000Z"],
     [TAG.UTC_TIME, "230230120000Z"],
+    [TAG.UTC_TIME, "230229120000Z"],
     [TAG.UTC_TIME, "230615246000Z"],
     [TAG.UTC_TIME, " 30615120000Z"],
     [TAG.GENERALIZED_TIME, "2026AB01000000Z"],

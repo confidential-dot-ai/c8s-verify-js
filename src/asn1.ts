@@ -221,7 +221,9 @@ export function decodeTime(node: DERNode): Date {
     throw new C8sVerifyError("invalid_cert", "ASN.1: malformed certificate time")
   }
   const [mo, da, ho, mi, se] = m.slice(2, 7).map((v) => Number(v ?? 0))
-  const date = new Date(Date.UTC(year, mo - 1, da, ho, mi, se))
+  const date = new Date(Date.UTC(2000, mo - 1, da, ho, mi, se))
+  // setUTCFullYear keeps years 0 to 99, which Date.UTC would read as 19xx.
+  date.setUTCFullYear(year, mo - 1, da)
   // Date.UTC rolls month 13 or day 32 over; a time that does not round-trip is not a real one.
   if (
     date.getUTCFullYear() !== year ||
