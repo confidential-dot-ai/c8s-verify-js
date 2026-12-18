@@ -76,8 +76,9 @@ router digests the handshake verified, and an expiry.
 | `UPSTREAM_BASE_URL` | text | the cluster's public URL, e.g. `https://api.example.com` |
 | `MAX_UPLOAD_BYTES` | text, optional | the largest request body the Worker seals; default 1 MiB, at most 7.75 MiB |
 
-Each request costs one X-Wing encapsulation: about 7 ms of Worker CPU in
-workerd, close to the Free plan's 10 ms limit. Plan on **Workers Paid**.
+Each request costs one X-Wing encapsulation: 4 to 7 ms of Worker CPU in
+local workerd runs, close to the Free plan's 10 ms limit. Plan on
+**Workers Paid**.
 
 The Worker reads the record, opens it with `openSender`, and streams the
 decrypted response back. Every request names the record's digests. The
