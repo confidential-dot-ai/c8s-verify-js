@@ -38,7 +38,8 @@ tag.
 
 Put the files under `vendor/` in your Worker's project and import them as
 shown in [README.md](./README.md), step 1. The module has the exports of the
-npm package's main entry point, `openSender` included, so the rest of the
+npm package's main entry point, `openSender`, `signKeyRecord` and
+`verifyKeyRecord` included, so the rest of the
 README applies unchanged. The sealed Worker needs only the module; the WASM
 file serves the liveness gate.
 

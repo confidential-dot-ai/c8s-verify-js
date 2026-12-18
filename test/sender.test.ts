@@ -15,8 +15,13 @@ import { encodeRequest, type Refusal, type TunnelRequestEnvelope } from "../src/
 import { C8sVerifyError } from "../src/errors.js"
 import {
   KEY_CT_BYTES,
+  KEY_RECORD_CLOCK_ALLOWANCE_SECONDS,
+  KEY_RECORD_LIFETIME_SECONDS,
   deriveKeyRequestSecrets,
   parseKeyRecord,
+  recordSignedBytes,
+  signKeyRecord,
+  verifyKeyRecord,
   type KeyRecord,
 } from "../src/router-key.js"
 import { RouterKeyServer } from "../src/tunnel-server.js"
@@ -640,6 +645,13 @@ test("the key record parser is as strict as the shared session's", () => {
       },
     ],
     [
+      "a short signature",
+      {
+        ...base,
+        signature: bytesToBase64Url(new Uint8Array(63)),
+      },
+    ],
+    [
       "an unknown field",
       {
         ...base,
@@ -778,4 +790,267 @@ test("the key record parser is as strict as the shared session's", () => {
       name,
     )
   }
+})
+
+const denied = (reason: string) => (e: unknown) =>
+  e instanceof C8sVerifyError && e.code === "key_record_denied" && e.details.reason === reason
+
+async function recordKeys(): Promise<{ privateKey: CryptoKey; publicKey: Uint8Array }> {
+  const pair = (await crypto.subtle.generateKey(
+    {
+      name: "Ed25519",
+    },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair
+  return {
+    privateKey: pair.privateKey,
+    publicKey: new Uint8Array(await crypto.subtle.exportKey("raw", pair.publicKey)),
+  }
+}
+
+function signedSender(r: Router, rec: KeyRecord, recordKey?: Uint8Array | string) {
+  return openSender(JSON.parse(JSON.stringify(rec)), {
+    baseUrl: "https://lb.test/",
+    fetch: r.fetch,
+    now: () => NOW,
+    recordKey,
+  })
+}
+
+test("a sender refuses a record that expires further ahead than a record lasts", async () => {
+  const r = await router()
+  const longest = NOW + KEY_RECORD_LIFETIME_SECONDS + KEY_RECORD_CLOCK_ALLOWANCE_SECONDS
+  assert.equal(
+    sender(
+      r,
+      undefined,
+      record(r, {
+        expiresAt: longest,
+      }),
+    ).ended,
+    undefined,
+  )
+  for (const expiresAt of [longest + 1, NOW + 365 * 86400, Number.MAX_SAFE_INTEGER]) {
+    assert.throws(() => sender(r, undefined, record(r, { expiresAt })), denied("lifetime"))
+    await assert.rejects(
+      verifyKeyRecord(record(r, { expiresAt }), {
+        now: () => NOW,
+      }),
+      denied("lifetime"),
+    )
+  }
+  assert.equal(r.bodies.length, 0)
+})
+
+test("a sender fails closed on a clock that is not a finite number", async () => {
+  const r = await router()
+  for (const now of [NaN, Infinity, -Infinity]) {
+    assert.throws(() => sender(r, { now }), denied("clock"))
+    await assert.rejects(
+      verifyKeyRecord(record(r), {
+        now: () => now,
+      }),
+      denied("clock"),
+    )
+  }
+  const clock = {
+    now: NOW,
+  }
+  const s = sender(r, clock)
+  const prepared = await s.prepare("/")
+  clock.now = NaN
+  await assert.rejects(s.fetch("/"), denied("clock"))
+  await assert.rejects(prepared.send(), denied("clock"))
+  assert.equal(r.bodies.length, 0)
+})
+
+test("a signed record opens a sender that requires its key, raw or base64url", async () => {
+  const r = await router()
+  const { privateKey, publicKey } = await recordKeys()
+  const signed = await signKeyRecord(record(r), privateKey)
+  for (const key of [publicKey, bytesToBase64Url(publicKey)]) {
+    const res = await signedSender(r, signed, key).fetch("/signed")
+    assert.equal(await res.text(), "routed /signed")
+    assert.equal(
+      (
+        await verifyKeyRecord(signed, {
+          now: () => NOW,
+          recordKey: key,
+        })
+      ).expiresAt,
+      NOW + 3600,
+    )
+  }
+  // A signature binds nothing without recordKey, and is still accepted.
+  assert.equal((await signedSender(r, signed).fetch("/")).status, 200)
+})
+
+test("a sender with recordKey refuses an unsigned record when opened", async () => {
+  const r = await router()
+  const { publicKey } = await recordKeys()
+  assert.throws(() => signedSender(r, record(r), publicKey), denied("unsigned"))
+  await assert.rejects(
+    verifyKeyRecord(record(r), {
+      now: () => NOW,
+      recordKey: publicKey,
+    }),
+    denied("unsigned"),
+  )
+  // Without recordKey, as before.
+  assert.equal((await signedSender(r, record(r)).fetch("/")).status, 200)
+  assert.equal(r.bodies.length, 1)
+})
+
+test("a sender with recordKey refuses every field altered after signing before sealing anything", async () => {
+  const r = await router()
+  const other = await router()
+  const { privateKey, publicKey } = await recordKeys()
+  const signed = await signKeyRecord(
+    record(r, {
+      routeDigests: [ROUTE, "02".repeat(32)],
+      routerDigests: [ROUTER, ""],
+    }),
+    privateKey,
+  )
+  const altered: [string, Partial<KeyRecord>][] = [
+    [
+      "keyId",
+      {
+        keyId: bytesToBase64Url(other.server.keyId),
+      },
+    ],
+    [
+      "xwingEk",
+      {
+        xwingEk: bytesToBase64Url(other.server.ek),
+      },
+    ],
+    [
+      "routeDigests",
+      {
+        routeDigests: [ROUTE],
+      },
+    ],
+    [
+      "routeDigests order",
+      {
+        routeDigests: ["02".repeat(32), ROUTE],
+      },
+    ],
+    [
+      "routerDigests",
+      {
+        routerDigests: [ROUTER],
+      },
+    ],
+    [
+      "a digest moved across lists",
+      {
+        routeDigests: [ROUTE, "02".repeat(32), ROUTER],
+        routerDigests: [""],
+      },
+    ],
+    [
+      "expiresAt",
+      {
+        expiresAt: NOW + 3601,
+      },
+    ],
+    [
+      "signature",
+      {
+        signature: bytesToBase64Url(new Uint8Array(64)),
+      },
+    ],
+  ]
+  for (const [name, change] of altered) {
+    const rec = { ...signed, ...change }
+    const s = openSender(JSON.parse(JSON.stringify(rec)), {
+      baseUrl: "https://lb.test/",
+      fetch: r.fetch,
+      now: () => NOW,
+      recordKey: publicKey,
+      allowUnstampedRouter: true,
+    })
+    await assert.rejects(s.fetch("/"), denied("signature"), name)
+    await assert.rejects(s.prepare("/"), denied("signature"), `${name}, again`)
+    await assert.rejects(
+      verifyKeyRecord(rec, {
+        now: () => NOW,
+        recordKey: publicKey,
+        allowUnstampedRouter: true,
+      }),
+      denied("signature"),
+      name,
+    )
+  }
+  // Another key's signature over the same record.
+  const { publicKey: wrong } = await recordKeys()
+  await assert.rejects(
+    signedSender(
+      r,
+      {
+        ...signed,
+        routerDigests: [ROUTER],
+      },
+      wrong,
+    ).fetch("/"),
+    denied("signature"),
+  )
+  // version is outside what parses, so a change fails the format first.
+  assert.throws(
+    () =>
+      signedSender(
+        r,
+        {
+          ...signed,
+          version: 2 as 1,
+        },
+        publicKey,
+      ),
+    (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+  )
+  assert.equal(r.bodies.length + other.bodies.length, 0)
+})
+
+test("a record signature covers the documented bytes", () => {
+  const parsed = parseKeyRecord(
+    {
+      version: 1,
+      keyId: bytesToBase64Url(new Uint8Array(16).fill(1)),
+      xwingEk: bytesToBase64Url(new Uint8Array(1216).fill(2)),
+      routeDigests: [ROUTE],
+      routerDigests: [""],
+      expiresAt: 0x0102030405,
+    },
+    {
+      allowUnstampedRouter: true,
+    },
+  )
+  const lp = (b: Uint8Array) =>
+    concatBytes(hexToBytes((b.length >>> 0).toString(16).padStart(8, "0")), b)
+  const expected = concatBytes(
+    lp(utf8ToBytes("c8s/key-record/v1")),
+    lp(hexToBytes("00000001")),
+    lp(new Uint8Array(16).fill(1)),
+    lp(new Uint8Array(1216).fill(2)),
+    lp(concatBytes(hexToBytes("00000001"), lp(hexToBytes(ROUTE)))),
+    lp(concatBytes(hexToBytes("00000001"), lp(new Uint8Array(0)))),
+    lp(hexToBytes("0000000102030405")),
+  )
+  assert.equal(bytesToHex(recordSignedBytes(parsed)), bytesToHex(expected))
+})
+
+test("a malformed recordKey fails with invalid_request", async () => {
+  const r = await router()
+  const { privateKey } = await recordKeys()
+  const signed = await signKeyRecord(record(r), privateKey)
+  for (const key of [new Uint8Array(31), "not base64url!", bytesToBase64Url(new Uint8Array(33))]) {
+    await assert.rejects(
+      signedSender(r, signed, key).fetch("/"),
+      (e: unknown) => e instanceof C8sVerifyError && e.code === "invalid_request",
+    )
+  }
+  assert.equal(r.bodies.length, 0)
 })

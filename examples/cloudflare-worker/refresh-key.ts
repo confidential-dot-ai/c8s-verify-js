@@ -10,9 +10,10 @@
 // handshake persists the Trust Authority chain checkpoint in KV (`c8s:chain-floor`)
 // so subsequent runs refuse truncated or diverging chains, and replaces the
 // record with the single active route and router digest verified under the
-// chain's active operator keys.
+// chain's active operator keys. It signs each record with RECORD_SIGNING_KEY
+// and replaces a stored record that is not one it signed.
 
-import { createPublishedClient } from "@confidential.ai/c8s-verify";
+import { createPublishedClient, decodeOnePEM, signKeyRecord, verifyKeyRecord } from "@confidential.ai/c8s-verify";
 import { fetchIntelTdxCollateral } from "./collateral";
 import {
   CHAIN_FLOOR_KEY,
@@ -23,7 +24,7 @@ import {
   type KeyRecord,
 } from "./key-store";
 import { OPERATOR_KEYS_PEM, TA_IMAGES_JSON } from "./pins";
-import { refresh } from "./refresh";
+import { recordSigner, refresh } from "./refresh";
 
 /** How long any one request may take. */
 const TIMEOUT_MS = 15_000;
@@ -56,6 +57,12 @@ const kvUrl = (key: string) =>
   `https://api.cloudflare.com/client/v4/accounts/${accountId}` +
   `/storage/kv/namespaces/${namespaceId}/values/${encodeURIComponent(key)}`;
 const auth = { authorization: `Bearer ${env("CF_API_TOKEN")}` };
+const now = () => Date.now() / 1000;
+const { signingKey, valid } = await recordSigner(
+  decodeOnePEM(env("RECORD_SIGNING_KEY"), "PRIVATE KEY"),
+  verifyKeyRecord,
+  now,
+);
 
 async function kv(method: "GET" | "DELETE", key: string): Promise<string | undefined> {
   const res = await fetchNoRedirect(kvUrl(key), { method, headers: auth });
@@ -104,7 +111,7 @@ async function handshake(): Promise<KeyRecord> {
     if (nextFloor !== undefined && (chainFloor === undefined || nextFloor.seq > chainFloor.seq)) {
       await kvPut(CHAIN_FLOOR_KEY, JSON.stringify(nextFloor));
     }
-    return session.keyRecord({ lifetimeSeconds: RECORD_LIFETIME_SECONDS });
+    return await signKeyRecord(session.keyRecord({ lifetimeSeconds: RECORD_LIFETIME_SECONDS }), signingKey);
   } finally {
     // Senders seal to the key; this process keeps no session.
     session.close();
@@ -118,5 +125,6 @@ await refresh({
   },
   store,
   handshake,
-  now: () => Date.now() / 1000,
+  valid,
+  now,
 });
