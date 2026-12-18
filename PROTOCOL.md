@@ -51,7 +51,8 @@ entirely on the returned payload:
    attestation round trip — there is no separate handshake.
 
 The user only verifies the **LB**; C8s's internal RA-TLS mesh transitively vouches for
-the backend pods the LB talks to.
+the backend pods the LB talks to. A verdict identifies a member of the attested
+cluster, not the router itself. To require the router, pin `workloadName`.
 
 ### Deriving the mesh CA: deployment-class vs specific-cluster
 
@@ -650,10 +651,10 @@ incompatible X-Wing revision MUST NOT reuse this protocol's identifiers.
    commits `xwing_ek`, `xwing_ct`, and the minted `session_id` in the
    transcript.
 3. Client verifies the bundle (echoes, evidence, chain, proof), then
-   decapsulates: `ss = X-Wing.Decaps(dk, xwing_ct)`. Decapsulation MUST use
-   the draft's implicit rejection: an invalid ciphertext yields a
-   non-matching secret, never an error, so the divergence surfaces as an AEAD
-   failure on the first request rather than as a decapsulation oracle.
+   decapsulates: `ss = X-Wing.Decaps(dk, xwing_ct)`. An ML-KEM-invalid
+   ciphertext yields a non-matching secret (implicit rejection, surfacing as an
+   AEAD failure on the first request rather than a decapsulation oracle). A
+   low-order X25519 share fails as `key_binding`.
 4. Both ends derive the session secrets with **HKDF-SHA256**, `ikm = ss`,
    `salt = transcript_hash` (48 bytes), one output per exact `info` string:
 
@@ -773,13 +774,17 @@ gets `request_expired`. The window moves only when
 the router accepts a request stamped later, not as time passes.
 
 **Envelopes.** The entire request is sealed — method, path, headers, and
-body — so a TLS-terminating proxy in front of the LB sees only ciphertext
-(not even the path or `Authorization` header). The request plaintext and
-frame 0 of the response are each one definite-length CBOR (RFC 8949) map
-with text keys, none repeated. Both ends refuse a map that breaks this or
-carries a listed member of another CBOR type, and ignore unknown members.
-Headers ride as an ordered array of `[name, value]` text pairs, so duplicate
-fields (`Set-Cookie`) and field order survive the tunnel.
+body — so a TLS-terminating proxy in front of the LB sees only ciphertext on
+the wire (not even the path or `Authorization` header; inside the router's TEE,
+plain request fields are decrypted for forwarding). The tunnel hides content,
+not shape: request lengths, response frame lengths (one per backend write, so
+roughly one per streamed token), timing, and the session or key ID are visible
+to the TLS terminator and the network. Padding is planned. The request
+plaintext and frame 0 of the response are each one definite-length CBOR
+(RFC 8949) map with text keys, none repeated. Both ends refuse a map that
+breaks this or carries a listed member of another CBOR type, and ignore unknown
+members. Headers ride as an ordered array of `[name, value]` text pairs, so
+duplicate fields (`Set-Cookie`) and field order survive the tunnel.
 
 | Envelope | Member | CBOR type |
 |---|---|---|
@@ -863,18 +868,19 @@ states both:
 A tunnel request on an unknown or expired session returns HTTP 401
 `channel_error`, upon which the client establishes a fresh session.
 
-A holder erases its request secret when it is closed, when the session ended
-(below), and no later than the session's maximum age after it received the
-session; for the client that ran the handshake, that period starts at the
-handshake. The maximum age is the bundle's `session_max_age` when it is
-shorter than 5 hours, else 5 hours (`Session.maxAgeSeconds`); a client also
-uses 5 hours when the value is absent or is not a positive integer. Since the
-value is outside the transcript, it may only shorten the default, which
-bounds what a forged one can do, and the router retires the session on its
-own limit. The deadline is enforced on
-use: past it, a request fails without being sent. A client connected with
-`shareable: true` also erases its raw request secret at the deadline. A
-response whose key is already derived may complete.
+A holder drops its reference to the non-extractable request key and overwrites
+the byte arrays it owns (`exporter` and any shareable secret on `Session`) when
+it is closed, when the session ended (below), and no later than the session's
+maximum age after it received the session; for the client that ran the
+handshake, that period starts at the handshake. The maximum age is the bundle's
+`session_max_age` when it is shorter than 5 hours, else 5 hours
+(`Session.maxAgeSeconds`); a client also uses 5 hours when the value is absent
+or is not a positive integer. Since the value is outside the transcript, it may
+only shorten the default, which bounds what a forged one can do, and the router
+retires the session on its own limit. The deadline is enforced on use: past it,
+a request fails without being sent. A client connected with `shareable: true`
+also overwrites its raw request secret and exporter at the deadline. A response
+whose key is already derived may complete.
 
 **Shared sessions.** The client that ran the handshake may hand the session
 to other holders. Only that client holds the exporter, the X-Wing shared
@@ -1045,14 +1051,15 @@ once it holds 4 KiB, parses only that prefix, and fails with `channel_error`,
 A holder MUST stop using a session that answers 401 `channel_error`, sealed
 or not, and a strict session that answers a sealed `route_digest_changed` or
 `router_digest_changed`, which the router ended with that refusal: it marks
-the session ended, erases its request secret, and fails later requests
-without sending them (`details.ended` names the code), so a strict session's
-digest refusal is not repeatable on it: connect again. Every other refusal
-leaves the session live, including a following session's digest refusals:
-after `route_digest_changed` or `router_digest_changed`, verify the new
-digest and name it in `expect_route` or `expect_router`, or connect again.
-An unsealed digest refusal ends neither kind. A sender of key requests
-stops the same way on 401 `channel_error`, and no digest refusal ends it.
+the session ended, drops its reference to the non-extractable request key and
+overwrites the byte arrays it owns, and fails later requests without sending
+them (`details.ended` names the code), so a strict session's digest refusal is
+not repeatable on it: connect again. Every other refusal leaves the session
+live, including a following session's digest refusals: after
+`route_digest_changed` or `router_digest_changed`, verify the new digest and
+name it in `expect_route` or `expect_router`, or connect again. An unsealed
+digest refusal ends neither kind. A sender of key requests stops the same way
+on 401 `channel_error`, and no digest refusal ends it.
 
 What a holder may conclude about a request it sent:
 
@@ -1083,8 +1090,8 @@ What a holder may conclude about a request it sent:
 The client MUST fail closed. Typed errors (mirroring c8s error codes) include:
 `invalid_request`, `nonce_mismatch`, `verification_failed` (signature/chain/JsError),
 `report_data_mismatch`, `measurement_denied`, `measurement_incomplete` (TDX
-deployment-class verdict without the platform-complete mrtd+rtmr1+rtmr2 image
-tuple), `rtmr_denied` (an RTMR[1]/RTMR[2] image-tuple register differs from the
+policy without the platform-complete mrtd+rtmr1+rtmr2 image tuple or both
+manual image registers, unless `allowIncompleteTdxImage: true` is set), `rtmr_denied` (an RTMR[1]/RTMR[2] image-tuple register differs from the
 pin, or the claims carry no comparable value), `rtmr3_denied` (RTMR[3] equals
 neither the pin nor the pin extended by a prefix of `measured_policies`, that
 list is malformed, or RTMR[3] is not the `rtmr3Binding` pin's), `invalid_cert` /
@@ -1122,12 +1129,14 @@ carried the stamp, which is a lifecycle state rather than an attack.
 
 Any failure aborts before the over-encryption channel is established. The policy
 rejects an empty measurement allowlist, the absence of both anchors (a mesh-CA
-pin and pinned allowlist bytes), `requireFreshness: false` without a mesh-CA
-pin, or any version other than `c8s/attest-pq/v1` — including `c8s/attest-lb/v1`
-(verified by `verifyAttestLB` instead) and the retired `c8s-verify/v1`. Freshness enforcement defaults to true. The
-recorded-evidence demo pins `meshCaPem` and sets `requireFreshness: false`. The
-client verifies the mesh leaf’s signature over the new transcript hash and uses
-that hash as the HKDF salt. The recorded
+pin and pinned allowlist bytes), `requireFreshness: false` on `C8sClient` (or
+without a mesh-CA pin on offline `verifyAttestation`), `at` on live
+`connect()`, or any version other than `c8s/attest-pq/v1` — including
+`c8s/attest-lb/v1` (verified by `verifyAttestLB` instead) and the retired
+`c8s-verify/v1`. Freshness enforcement defaults to true. The recorded-evidence
+demo calls offline `verifyAttestation` with a pinned `meshCaPem` and
+`requireFreshness: false`. The client verifies the mesh leaf’s signature over
+the new transcript hash and uses that hash as the HKDF salt. The recorded
 hardware report predates the exchange, so the result carries a freshness
 warning and `identityBound: false`. The encrypted echo demonstrates that the
 two endpoints derived matching keys.

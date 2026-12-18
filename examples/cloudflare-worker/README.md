@@ -1,5 +1,10 @@
 # Cloudflare Worker examples (`attest-pq` router key or `attest-lb` gate)
 
+Both Workers see prompts, credentials, and completions in plaintext, and so
+does Cloudflare. The tunnel protects only the hop from the Worker to the
+router. The example forwards any caller: authenticate callers before calling
+`forward()`.
+
 Two reference Cloudflare Workers sit in front of a C8s cluster:
 
 - `tunnel-worker.ts` (`tunnel.config.ts`), the default: it seals every
@@ -168,10 +173,15 @@ authenticated: anything on the path to the router could have sent it.
   with `refused.status` 429. Cloudflare sends the Worker's requests from
   several addresses.
 
-- **KV integrity.** KV holds no secret, but the Worker trusts whoever writes
-  `c8s:key`: a party that can write it can substitute its own key, then read
-  and answer every request. Bind the namespace to this Worker and the
-  refresher only, and scope the API token to it.
+- **KV integrity (and shared-session trade-off).** With the router key, KV
+  holds no secret, but the Worker trusts whoever writes `c8s:key`: a party that
+  can write it can substitute its own key, then read and answer every request.
+  If you instead use a shared session (`@confidential.ai/c8s-verify/holder`),
+  one session secret serves every tenant of the shared session with no forward
+  secrecy within the session, and storing it in plain form in Workers KV lets
+  anyone who can read that KV namespace and has recorded the traffic decrypt
+  every tenant's requests. Bind the namespace to this Worker and the refresher
+  only, and restrict it to a dedicated, scoped API token.
 - **Forward secrecy.** The router key lasts until its replica restarts. A
   party that obtains it reads every request and response sealed to it since
   then. A client that runs the handshake itself, such as a browser, keeps a
@@ -202,7 +212,8 @@ authenticated: anything on the path to the router could have sent it.
 
 `worker.ts` does **not** protect traffic. It caches an `attestLB()` verdict,
 which proves the endpoint's TDX evidence at proof time, but Workers `fetch()`
-cannot inspect the peer TLS certificate to pin `verdict.serving_leaf_sha256`.
+cannot inspect the peer TLS certificate to pin `verdict.serving_leaf_sha256`
+(`attestLB()` returns `leafObserved: false` with an unpinned warning).
 Forwarded traffic therefore relies on Web PKI for the HTTPS leg and is not
 fail-closed against a TLS-terminating proxy or MITM. Use it only to stop
 sending when the cluster stops verifying; for traffic that must reach the

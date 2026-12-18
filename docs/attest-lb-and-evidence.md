@@ -20,7 +20,7 @@ const verdict = await client.attestLB(observedLeafSha256); // optional 32-byte U
 // Pin verdict.servingLeafSha256 (hex) on every TLS connection carrying application traffic.
 ```
 
-- **Mandatory leaf pinning:** the verdict attests a leaf hash, so it can be cached and shared across processes. Every application TLS connection **must** compare its peer certificate against `verdict.servingLeafSha256` and fail closed on mismatch.
+- **Mandatory leaf pinning:** the verdict attests a leaf hash, so it can be cached and shared across processes. Every application TLS connection **must** compare its peer certificate against `verdict.servingLeafSha256` and fail closed on mismatch. `verdict.leafObserved` reports whether `observedServingLeafSha256` was supplied and matched; omitting it sets `leafObserved: false` and adds an unpinned warning to `verdict.warnings`.
 - **Not safe over certificate-blind `fetch()`:** browser and Cloudflare Workers `fetch()` cannot inspect peer certificates. Running `attestLB()` without peer-cert pinning verifies only the returned evidence and does not protect application traffic against a TLS-terminating MITM. Certificate-blind clients needing an attested channel should use `connect()` (`attest-pq`) when they can run the handshake, or a [router key](sessions.md#sending-to-the-router-key) when they cannot: senders seal to it with `openSender` and its record holds public values only. A shared-session holder suits a party that already holds a verified session (see [Session or router key](sessions.md#session-or-router-key)).
 - **Front-door modes:** only `ta` and `acme` are accepted. `webpki` is rejected because the host sees the serving key and could terminate TLS outside the TEE with the same leaf.
 
@@ -58,14 +58,14 @@ import { verifySnpEvidence } from "@confidential.ai/c8s-verify";
 const r = await verifySnpEvidence(evidence, {
   snpCrl,
   measurements: ["<expected hex SHA-384 launch digest>"],
-  expectedReportData, // optional Uint8Array (wrap WebCrypto digest with new Uint8Array(digest))
+  expectedReportData, // non-empty Uint8Array (wrap WebCrypto digest with new Uint8Array(digest))
 });
 console.log(r.measurement, r.reportDataMatch, r.claims);
 ```
 
-- **Strict option validation:** pass `options` as a plain object of enumerable data properties; platform-specific functions reject `platform` and unsupported options. Pass `expectedReportData` as a `Uint8Array`.
+- **Strict option validation:** pass `options` as a plain object of enumerable data properties; platform-specific functions reject `platform` and unsupported options. Pass `expectedReportData` as a non-empty `Uint8Array` (shorter values are zero-padded to the report field).
 - **Runtime-selected trusted platform:** use `verifyEvidence(evidence, { platform, ... })` (`"snp" | "tdx"`; default `"snp"`).
-- **Hardware check only:** these functions do not verify cluster identity. They warn (rather than fail) if `measurements`/`tdxImage` or `expectedReportData` is omitted — check `verdict` and `warnings` before trusting the result. With `pinPolicies`, bare evidence carries no leaf, so pass `nonceBound: true` when `expectedReportData` commits a fresh nonce or `verdict` stays `"partial"`.
+- **Hardware check only:** these functions do not verify cluster identity. Both a measurement pin (`measurements` or `tdxImage`) and `expectedReportData` are required unless `allowUnpinned: true` is set (which adds warnings instead of failing). Check `verdict` and `warnings` before trusting the result. With `pinPolicies`, bare evidence carries no leaf, so pass `nonceBound: true` when `expectedReportData` commits a fresh nonce or `verdict` stays `"partial"`.
 
 ## Raw WASM entry points
 
