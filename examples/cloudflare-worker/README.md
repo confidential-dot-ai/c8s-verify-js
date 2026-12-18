@@ -189,7 +189,8 @@ authenticated: anything on the path to the router could have sent it.
 
 - **KV integrity (and shared-session trade-off).** With the router key, KV
   holds no secret, and the Worker trusts whoever holds `RECORD_SIGNING_KEY`,
-  not whoever writes `c8s:key`. Without a record key, as `openSender` without
+  not whoever writes `c8s:key`, who can still delete the record or put back
+  an older signed one until it expires. Without a record key, as `openSender` without
   `recordKey`, everyone who can write the record store is trusted: they can
   substitute their own key, then read and answer every request. If you instead use a shared session (`@confidential.ai/c8s-verify/holder`),
   one session secret serves every tenant of the shared session with no forward

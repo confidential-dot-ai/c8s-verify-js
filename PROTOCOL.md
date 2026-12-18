@@ -1002,7 +1002,9 @@ LP("c8s/key-record/v1") || LP(be32(version)) || LP(key_id) || LP(xwing_ek)
 ```
 
 over the decoded bytes, digests in record order, so every field is under the
-signature. A reader that does not require a signature ignores one; a reader
+signature. A store writer without the signing key can still delete a record
+or put back an older signed one until it expires. A reader that does not
+require a signature ignores one; a reader
 that predates the field refuses a signed record as having an unknown field.
 
 **Key requests.** A sender seals each request to the key with a fresh X-Wing

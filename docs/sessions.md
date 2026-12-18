@@ -143,7 +143,7 @@ Prefer the router key when senders cannot run the handshake: the store then hold
 
 Keep a session when the client runs the handshake itself, such as a browser: its secret never leaves it and retires within `session_max_age`, whereas the router key lasts until its replica restarts. Whoever obtains the key's decapsulation key reads every request and response sealed to it since the replica started.
 
-- **Record integrity:** the record needs integrity, not secrecy. Without `recordKey`, everyone who can write the record store is trusted: anyone who can change the record can substitute their own key, then read and answer the senders' requests. With `recordKey`, only the holder of the signing key is.
+- **Record integrity:** the record needs integrity, not secrecy. Without `recordKey`, everyone who can write the record store is trusted: anyone who can change the record can substitute their own key, then read and answer the senders' requests. With `recordKey`, a writer without the signing key can still delete the record or put back an older signed one until it expires.
 - **Sender identity:** the router does not authenticate senders. Anyone can send key requests, so a backend authenticates its callers itself, for example with a credential inside the sealed request. Anyone can also fill the key's replay window, which costs liveness (`tunnel_busy`), never a replay.
 - **Upgrade order:** a router without router keys ignores `router_key` and `connect` fails with `key_binding`. Upgrade the router before the verifier.
 
