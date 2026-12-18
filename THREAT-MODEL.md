@@ -57,6 +57,7 @@ Low-level functions are building blocks for offline verification or custom trans
 
 - Live `C8sClient` connections always enforce freshness (`requireFreshness: false` is refused at construction) and judge certificate validity at the current clock (`at` is refused by `connect()`). Offline `verifyAttestation` retains `requireFreshness: false` (only with `meshCaPem`) and `at` for recorded bundles.
 - `verifyAttestation` allows omitting `expectedXwingEk` for offline re-verification of saved bundles, which proves nothing about key binding for the caller.
+- A caller that asks the router for its key passes `{ routerKey: true }` to `verifyAttestation`: the transcript then commits the bundle's `router_key`, and the result carries the key only once report data matched.
 - `verifyEvidence`, `verifySnpEvidence`, and `verifyTdxEvidence` check bare hardware evidence without cluster identity and require both a measurement pin (`measurements` or `tdxImage`) and a non-empty `Uint8Array` `expectedReportData` unless `allowUnpinned: true` is set.
 - Raw WASM entry points (`verifyEnvelope`, `evaluateEnvelope`) keep `attestation-rs`'s 7-day grace window past `nextUpdate`; higher-level APIs enforce 0-day grace.
 
