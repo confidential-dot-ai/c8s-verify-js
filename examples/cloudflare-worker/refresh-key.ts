@@ -59,6 +59,12 @@ if (upstreamUrl === undefined) {
 }
 const upstream = upstreamUrl.toString();
 const workloadName = optionalEnv("ROUTER_WORKLOAD_NAME");
+const accountId = encodeURIComponent(env("CF_ACCOUNT_ID"));
+const namespaceId = encodeURIComponent(env("KV_NAMESPACE_ID"));
+const kvUrl = (key: string) =>
+  `https://api.cloudflare.com/client/v4/accounts/${accountId}` +
+  `/storage/kv/namespaces/${namespaceId}/values/${encodeURIComponent(key)}`;
+const auth = { authorization: `Bearer ${env("CF_API_TOKEN")}` };
 // Extractable only so its JWK yields the public key the stored record is checked with.
 const signingKey = await crypto.subtle.importKey(
   "pkcs8",
@@ -68,12 +74,6 @@ const signingKey = await crypto.subtle.importKey(
   ["sign"],
 );
 const recordKey = (await crypto.subtle.exportKey("jwk", signingKey)).x!;
-const accountId = encodeURIComponent(env("CF_ACCOUNT_ID"));
-const namespaceId = encodeURIComponent(env("KV_NAMESPACE_ID"));
-const kvUrl = (key: string) =>
-  `https://api.cloudflare.com/client/v4/accounts/${accountId}` +
-  `/storage/kv/namespaces/${namespaceId}/values/${encodeURIComponent(key)}`;
-const auth = { authorization: `Bearer ${env("CF_API_TOKEN")}` };
 
 async function kv(method: "GET" | "DELETE", key: string): Promise<string | undefined> {
   const res = await fetchNoRedirect(kvUrl(key), { method, headers: auth });
