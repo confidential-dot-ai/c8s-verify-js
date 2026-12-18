@@ -388,6 +388,19 @@ test("a prepared request keeps its secret over a busy refusal and drops it past 
   assert.equal(r.bodies.length, 3)
 })
 
+test("a sender closed while a request is sealed keeps no secret of it", async () => {
+  const r = await router()
+  const s = sender(r)
+  const pending = s.prepare("/")
+  s.close()
+  await assert.rejects(
+    pending,
+    (e: unknown) => e instanceof C8sVerifyError && e.details.ended === "closed",
+  )
+  assert.equal((s as unknown as { slots: Map<string, unknown> }).slots.size, 0)
+  assert.equal(r.bodies.length, 0)
+})
+
 test("a send awaiting its answer keeps its secret after the request is dropped", async () => {
   const clock = {
     now: NOW,

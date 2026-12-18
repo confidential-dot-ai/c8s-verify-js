@@ -148,6 +148,15 @@ export class Sender {
         } finally {
           requestSecret.fill(0)
         }
+        // The sender may have ended while this request encapsulated: its end already dropped every slot.
+        const ended = this.tunnel.ended
+        if (ended !== undefined) {
+          fail("channel_error", `the sender ended (${ended}): open a record again`, {
+            details: {
+              ended,
+            },
+          })
+        }
         // The window runs from now: timestamp may carry a clock_skew offset.
         const slot: Slot = {
           key,
