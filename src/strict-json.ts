@@ -14,6 +14,21 @@ export type JsonValue =
 // before 64, so the lower bound changes no verdict and keeps recursion shallow.
 const MAX_DEPTH = 64
 
+/** An object, whose source text is decoded from the document when read. */
+class ObjectValue {
+  readonly kind = "object"
+  constructor(
+    readonly members: Map<string, JsonValue>,
+    private readonly source: Uint8Array,
+    private readonly start: number,
+    private readonly stop: number,
+  ) {}
+
+  get text(): string {
+    return utf8(this.source.subarray(this.start, this.stop))
+  }
+}
+
 // The byte each two-character escape stands for, by the byte after the
 // backslash; 0 for none.
 const ESCAPES = new Uint8Array(128)
@@ -277,14 +292,7 @@ export function parseStrictJson(bytes: Uint8Array, maxValues = Infinity): JsonVa
         }
       }
       // Decoded on use: a nested object's text is part of its parent's.
-      const source = bytes.subarray(start, i)
-      return {
-        kind: "object",
-        members,
-        get text() {
-          return utf8(source)
-        },
-      }
+      return new ObjectValue(members, bytes, start, i)
     }
     if (c === 0x22) {
       return {
