@@ -14,32 +14,38 @@ function decodeTable(alphabet: string): Int16Array {
 const STD_DEC = decodeTable(STD_ALPHABET)
 const URL_DEC = decodeTable(URL_ALPHABET)
 
-function encode(bytes: Uint8Array, alphabet: string, pad: boolean): string {
-  let out = ""
+const ASCII = new TextDecoder()
+const STD_CODES = new TextEncoder().encode(STD_ALPHABET)
+const URL_CODES = new TextEncoder().encode(URL_ALPHABET)
+
+function encode(bytes: Uint8Array, codes: Uint8Array, pad: boolean): string {
+  // Written as ASCII into one buffer and decoded once: a string grown four
+  // characters at a time is a tree costing many times its length.
+  const rem = bytes.length % 3
+  const out = new Uint8Array(
+    pad ? Math.ceil(bytes.length / 3) * 4 : Math.ceil((bytes.length * 4) / 3),
+  )
+  let o = 0
   let i = 0
   for (; i + 2 < bytes.length; i += 3) {
     const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2]
-    out +=
-      alphabet[(n >> 18) & 63] +
-      alphabet[(n >> 12) & 63] +
-      alphabet[(n >> 6) & 63] +
-      alphabet[n & 63]
+    out[o++] = codes[(n >> 18) & 63]
+    out[o++] = codes[(n >> 12) & 63]
+    out[o++] = codes[(n >> 6) & 63]
+    out[o++] = codes[n & 63]
   }
-  const rem = bytes.length - i
-  if (rem === 1) {
-    const n = bytes[i] << 16
-    out += alphabet[(n >> 18) & 63] + alphabet[(n >> 12) & 63]
-    if (pad) {
-      out += "=="
+  if (rem !== 0) {
+    const n = (bytes[i] << 16) | (rem === 2 ? bytes[i + 1] << 8 : 0)
+    out[o++] = codes[(n >> 18) & 63]
+    out[o++] = codes[(n >> 12) & 63]
+    if (rem === 2) {
+      out[o++] = codes[(n >> 6) & 63]
     }
-  } else if (rem === 2) {
-    const n = (bytes[i] << 16) | (bytes[i + 1] << 8)
-    out += alphabet[(n >> 18) & 63] + alphabet[(n >> 12) & 63] + alphabet[(n >> 6) & 63]
-    if (pad) {
-      out += "="
+    while (pad && o < out.length) {
+      out[o++] = 0x3d
     }
   }
-  return out
+  return ASCII.decode(out)
 }
 
 function decode(str: string, table: Int16Array): Uint8Array {
@@ -69,8 +75,8 @@ function decode(str: string, table: Int16Array): Uint8Array {
   return out.subarray(0, o)
 }
 
-export const bytesToBase64 = (b: Uint8Array): string => encode(b, STD_ALPHABET, true)
-export const bytesToBase64Url = (b: Uint8Array): string => encode(b, URL_ALPHABET, false)
+export const bytesToBase64 = (b: Uint8Array): string => encode(b, STD_CODES, true)
+export const bytesToBase64Url = (b: Uint8Array): string => encode(b, URL_CODES, false)
 export const base64ToBytes = (s: string): Uint8Array => decode(s, STD_DEC)
 export const base64UrlToBytes = (s: string): Uint8Array => decode(s, URL_DEC)
 

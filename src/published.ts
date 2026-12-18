@@ -708,7 +708,11 @@ export async function publishedPolicy(
   // A kept chain keeps its genesis, so only a new one needs the keys.
   const trusted = kept.chain === undefined ? await parseKeys(operatorKeys, "operatorKeys") : []
   const chain = await readChain(f, url, trusted, kept.chain)
-  const { state, policies } = (kept.chain = chain)
+  // A refresh that finishes after a newer one leaves the newer head kept.
+  if (kept.chain === undefined || kept.chain.state.seq < chain.state.seq) {
+    kept.chain = chain
+  }
+  const { state, policies } = chain
   // Evidence age is judged on this clock.
   let evidence = kept.evidence
   if (evidence === undefined || now.getTime() / 1000 - evidence.issuedAt > REVERIFY_AGE) {
