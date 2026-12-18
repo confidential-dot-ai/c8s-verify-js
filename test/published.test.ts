@@ -142,6 +142,26 @@ test("evidence age is judged on the clock read after the log is fetched", async 
   )
 })
 
+test("a redirect from the router is refused, not followed", async () => {
+  const { at } = await recorded()
+  const f = await served()
+  const followed: string[] = []
+  const redirecting: typeof fetch = async (input, init) => {
+    if (init?.redirect !== "manual") {
+      followed.push(input instanceof Request ? input.url : String(input))
+      return f(input, init)
+    }
+    return new Response(null, {
+      status: 302,
+      headers: {
+        location: "https://elsewhere.test/",
+      },
+    })
+  }
+  await assert.rejects(derive(redirecting, at), deniedWith(/log\?from=0 returned HTTP 302/))
+  assert.deepEqual(followed, [])
+})
+
 test("an entry whose signature does not verify fails the chain", async () => {
   const { at } = await recorded()
   const f = await served((name, body) => {

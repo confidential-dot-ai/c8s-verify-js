@@ -121,6 +121,20 @@ async function main() {
       message: /genesis is signed by none of the operator keys you trust/,
     },
     {
+      name: "a log page that redirects",
+      trust: "published",
+      serve: (path, res) =>
+        Promise.resolve(
+          void res
+            .writeHead(302, {
+              location: `https://elsewhere.test${PREFIX}${path}`,
+            })
+            .end(),
+        ),
+      code: "published_denied",
+      message: /log\?from=0 returned HTTP 302/,
+    },
+    {
       name: "a log page that never ends",
       trust: "published",
       serve: async (path, res) => (path === "/log?from=0" ? endless(res) : plain(res, undefined)),

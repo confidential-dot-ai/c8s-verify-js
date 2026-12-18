@@ -569,6 +569,9 @@ async function getBytes(f: typeof fetch, url: string, max: number): Promise<Uint
         accept: "application/json",
       },
       cache: "no-store",
+      // The endpoints are fixed paths of the router: a redirect is refused as
+      // any other status. Not "error", which Workers rejects without a flag.
+      redirect: "manual",
     })
   } catch (e) {
     throw new C8sVerifyError("published_denied", `GET ${url} failed`, {
