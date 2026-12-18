@@ -689,6 +689,41 @@ export interface PublishedCache {
 export type CollateralPolicy = Pick<VerifyEvidenceOptions, "tdxCollateral" | "tdxTcbStatuses">
 
 /**
+ * Extend the kept chain and evidence, as one snapshot, and commit both once
+ * they verify unless another check committed since the snapshot was taken.
+ */
+async function refresh(
+  verifiers: Verifiers,
+  f: typeof fetch,
+  url: string,
+  taImages: ImagePin[],
+  operatorKeys: string,
+  collateral: CollateralPolicy,
+  kept: PublishedCache,
+  now: Date,
+): Promise<{ chain: Chain; ca: Uint8Array; committed: boolean }> {
+  const start = { ...kept }
+  // A kept chain keeps its genesis, so only a new one needs the keys.
+  const trusted = start.chain === undefined ? await parseKeys(operatorKeys, "operatorKeys") : []
+  const chain = await readChain(f, url, trusted, start.chain)
+  // Evidence age is judged on this clock.
+  let evidence = start.evidence
+  if (evidence === undefined || now.getTime() / 1000 - evidence.issuedAt > REVERIFY_AGE) {
+    evidence = readEvidence(await getBytes(f, `${url}/ca-evidence`, MAX_EVIDENCE_BYTES))
+    const { reportData } = checkEvidence(chain.state, evidence, now)
+    await verifyTAEvidence(verifiers, chain.state, taImages, evidence, reportData, collateral)
+  }
+  // Kept evidence skips the quote check, but must still bind to this chain and stay fresh.
+  const { ca } = checkEvidence(chain.state, evidence, now)
+  const committed = kept.chain === start.chain && kept.evidence === start.evidence
+  if (committed) {
+    kept.chain = chain
+    kept.evidence = evidence
+  }
+  return { chain, ca, committed }
+}
+
+/**
  * Verify the router's chain and its Trust Authority's evidence over the mesh
  * CA key against the Trust Authority images the caller accepts, then derive
  * the router check's pins (c8s verify --ta-images): the evidence's mesh CA,
@@ -705,24 +740,15 @@ export async function publishedPolicy(
   kept: PublishedCache = {},
   now = new Date(),
 ): Promise<PublishedPolicy> {
-  // A kept chain keeps its genesis, so only a new one needs the keys.
-  const trusted = kept.chain === undefined ? await parseKeys(operatorKeys, "operatorKeys") : []
-  const chain = await readChain(f, url, trusted, kept.chain)
-  // A refresh that finishes after a newer one leaves the newer head kept.
-  if (kept.chain === undefined || kept.chain.state.seq < chain.state.seq) {
-    kept.chain = chain
+  // Each answer is one the cache committed: a check that another committed
+  // ahead of extends what that one kept, so it never answers from a head
+  // older than, or diverging from, the cache's.
+  let checked = await refresh(verifiers, f, url, taImages, operatorKeys, collateral, kept, now)
+  while (!checked.committed) {
+    checked = await refresh(verifiers, f, url, taImages, operatorKeys, collateral, kept, now)
   }
-  const { state, policies } = chain
-  // Evidence age is judged on this clock.
-  let evidence = kept.evidence
-  if (evidence === undefined || now.getTime() / 1000 - evidence.issuedAt > REVERIFY_AGE) {
-    evidence = readEvidence(await getBytes(f, `${url}/ca-evidence`, MAX_EVIDENCE_BYTES))
-    const { reportData } = checkEvidence(state, evidence, now)
-    await verifyTAEvidence(verifiers, state, taImages, evidence, reportData, collateral)
-    kept.evidence = evidence
-  }
-  // Kept evidence skips the quote check, but must still bind to this chain and stay fresh.
-  const { ca } = checkEvidence(state, evidence, now)
+  const { state, policies } = checked.chain
+  const { ca } = checked
   if (state.nodes === undefined) {
     denied("the chain holds no nodes entry: no node image is pinned by it")
   }
