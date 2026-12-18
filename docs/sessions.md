@@ -1,6 +1,6 @@
 # Tunnel sessions and session sharing
 
-Reference for `Session` (tunnel record layer v2 streaming, lifetimes, sealed refusals, idempotent retries, mid-session digest updates, channel-binding exporter) and `@confidential.ai/c8s-verify/holder` (`openHolder`, paired with `routerDigest` from `@confidential.ai/c8s-verify`).
+Reference for `Session` (tunnel record layer v2 streaming, lifetimes, sealed refusals, idempotent retries, mid-session digest updates, channel-binding exporter), `@confidential.ai/c8s-verify/holder` (`openHolder`, paired with `routerDigest` from `@confidential.ai/c8s-verify`) and `@confidential.ai/c8s-verify/sender` (`openSender`, for the router key).
 See [PROTOCOL.md](../PROTOCOL.md#over-encrypted-application-tunnel) for framing and key derivation, and [docs/verification.md](verification.md) for establishing a session.
 
 ## Requests and streaming
@@ -110,4 +110,38 @@ holder.expect = { ...holder.expect, router: [digest] };
   - **Stopping:** each holder stops independently on 401 `channel_error`, a strict session's sealed digest refusal, `holder.close()`, or its deadline (`min(establishedAt, openedAt) + maxAge`). Closing one holder leaves others live.
   - **Clocks:** holders share no counter; clocks must agree within 120 seconds or the laggard gets 400 `request_expired`. `openHolder` rejects `establishedAt > now + 120s` (`invalid_request`) and expired sessions (`channel_error`).
 
-See [examples/cloudflare-worker/#shared-session-worker](../examples/cloudflare-worker/#shared-session-worker) *(repo)* for a complete Node refresher + KV + Worker holder setup.
+## Sending to the router key
+
+Stateless senders that cannot run the handshake, such as Workers, can send without holding any secret. The verifier asks for the router key, the X-Wing key of the replica it attested, and publishes a key record of public values; each sender seals every request to that key with a fresh encapsulation.
+
+```js
+// Verifier (e.g. Node):
+const session = await client.connect({ routerKey: true });
+const record = session.keyRecord(); // plain JSON, no secret; expires one hour after the handshake
+session.close();
+```
+
+```js
+import { openSender } from "@confidential.ai/c8s-verify/sender";
+
+const sender = openSender(record, { baseUrl: "https://lb.example.com" });
+const res = await sender.fetch("/v1/chat", { method: "POST", body: prompt });
+```
+
+- **Verifying:** `connect({ routerKey: true })` verifies the key's proof with the mesh leaf over this handshake's transcript, or fails with `key_binding`. `session.routerKey` holds the key. `session.keyRecord({ lifetimeSeconds })` names the route and router digests the handshake verified; it throws `invalid_request` on a session connected without `routerKey`.
+- **Sender API:** `sender.fetch`, `sender.prepare`, `sender.close()` and `sender.ended` behave as on a holder, without route admission or `expect` (`invalid_request`): every request names the record's digests. `openSender` validates the record strictly and refuses an expired one with `channel_error`. Options: `baseUrl`, `prefix`, `fetch`, `now`. `openSender` is also exported from the main entry point. The sender entry point needs `fetch`, WebCrypto, streams and the X-Wing code, but no WASM or Node built-ins.
+- **Stopping:** a sender ends on 401 `channel_error` (sealed or not: the replica stopped, or someone on the path forged it), `sender.close()`, or the record's `expiresAt`. A digest refusal leaves it live; the router refuses every request until a record with the new digest is published. Publish a new record after a new handshake; never delete one on an unsealed 401.
+- **Retries:** a prepared request keeps its secret until a send gets a response or a final sealed refusal, or until the router's 120-second replay window passes its timestamp; a later `send()` fails locally. `clock_skew` and `tunnel_busy` keep it.
+- **Clocks:** the key's replay window refuses a timestamp 120 seconds or more behind the router's clock, so senders' clocks must agree with the router's.
+
+### Session or router key
+
+Prefer the router key when senders cannot run the handshake: the store then holds no secret and senders share none. A shared session gives every reader of its store all of its traffic.
+
+Keep a session when the client runs the handshake itself, such as a browser: its secret never leaves it and retires within `session_max_age`, whereas the router key lasts until its replica restarts. Whoever obtains the key's decapsulation key reads every request and response sealed to it since the replica started.
+
+- **Record integrity:** the record needs integrity, not secrecy. Anyone who can change it can substitute their own key, then read and answer the senders' requests.
+- **Sender identity:** the router does not authenticate senders. Anyone can send key requests, so a backend authenticates its callers itself, for example with a credential inside the sealed request. Anyone can also fill the key's replay window, which costs liveness (`tunnel_busy`), never a replay.
+- **Upgrade order:** a router without router keys ignores `router_key` and `connect` fails with `key_binding`. Upgrade the router before the verifier.
+
+See [examples/cloudflare-worker/](../examples/cloudflare-worker/) *(repo)* for a complete Node refresher + KV + Worker sender setup, and [PROTOCOL.md](../PROTOCOL.md#router-key) for the wire format.

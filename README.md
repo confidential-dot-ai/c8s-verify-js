@@ -2,7 +2,7 @@
 
 Verify that a C8s router runs the expected code inside a trusted execution environment (TEE) and belongs to your cluster, then send traffic over a post-quantum over-encrypted tunnel (`attest-pq`) or verify its serving TLS leaf (`attest-lb`).
 
-Runs in browsers (HTTPS or localhost) and Node `>= 20.19.0`, excluding Node 26 before 26.15.1 (CVE-2026-143945 in `JSON.parse`). The `@confidential.ai/c8s-verify/holder` entry point sends on an already-verified session with zero WASM, ML-KEM, or Node built-ins (safe for Cloudflare Workers).
+Runs in browsers (HTTPS or localhost) and Node `>= 20.19.0`, excluding Node 26 before 26.15.1 (CVE-2026-143945 in `JSON.parse`). The `@confidential.ai/c8s-verify/sender` entry point sends to a verified router key, and `@confidential.ai/c8s-verify/holder` on a verified session, with no WASM or Node built-ins (safe for Cloudflare Workers).
 
 ```sh
 npm install @confidential.ai/c8s-verify
@@ -31,6 +31,7 @@ Choose the entry point for your flow (existing `new C8sClient(options)` calls al
 |---|---|---|---|
 | Verify from what the router publishes (TA log + CA evidence) | `createPublishedClient` | `"tdx"` (TDX-only) | [docs/verification.md](docs/verification.md#published-trust) |
 | Verify with out-of-band pins (mesh CA and/or allowlist) | `createPinnedClient` | `"snp"` | [docs/verification.md](docs/verification.md#pinned-trust) |
+| Send to a verified router key, holding no secret (no WASM; Cloudflare Workers) | `openSender` (`@confidential.ai/c8s-verify/sender`) | — | [docs/sessions.md](docs/sessions.md#sending-to-the-router-key) |
 | Send on a shared session (no WASM; Cloudflare Workers) | `openHolder` (`@confidential.ai/c8s-verify/holder`) | — | [docs/sessions.md](docs/sessions.md#sharing-a-session-with-holders) |
 | Verify a serving TLS leaf (raw TLS transports only) | `client.attestLB()` | client's | [docs/attest-lb-and-evidence.md](docs/attest-lb-and-evidence.md#attesting-a-tls-connection-attest-lb) |
 | Verify bare hardware evidence or raw WASM envelopes | `verifySnpEvidence`, `verifyTdxEvidence`, `verifyAzureSnpEvidence`, `verifyAzureTdxEvidence`, `verifyEvidence` | explicit (`verifyEvidence`: `"snp"`) | [docs/attest-lb-and-evidence.md](docs/attest-lb-and-evidence.md#verifying-bare-evidence) |
@@ -76,7 +77,7 @@ On Intel TDX with `createPinnedClient`, set `platform: "tdx"` (or `"az-tdx"`), p
 
 **Runtime notes:**
 - **Browsers:** require a secure context (HTTPS or localhost) and must serve `@confidential.ai/c8s-verify/wasm` at `./wasm/attestation_wasm_bg.wasm` relative to the JS bundle (or pass an explicit URL/module to `initVerifier`).
-- **Cloudflare Workers:** pass the imported WASM module to `initVerifier(wasm)` once, or use `@confidential.ai/c8s-verify/holder` with no WASM.
+- **Cloudflare Workers:** pass the imported WASM module to `initVerifier(wasm)` once, or use `@confidential.ai/c8s-verify/sender` or `/holder` with no WASM.
 - **Router compatibility:** `session.fetch()` requires tunnel record layer v2 (C8s v0.141.0 or later); older routers answer every tunnel request with HTTP 400.
 
 ## Trust boundary and defaults
@@ -95,11 +96,11 @@ Files under `docs/` and `PROTOCOL.md` ship in the npm package; `TEST.md` and `ex
 | Document | Read when… |
 |---|---|
 | [docs/verification.md](docs/verification.md) | Configuring published or pinned trust, SNP/TDX pins, revocation collateral, TCB floors, routes, policy history, workload stamps, or verification errors |
-| [docs/sessions.md](docs/sessions.md) | Streaming responses, handling lifetimes, sealed refusals, idempotent retries (`prepare`), mid-session digest updates (`expect`), exporter binding, or sharing sessions via `/holder` |
+| [docs/sessions.md](docs/sessions.md) | Streaming responses, handling lifetimes, sealed refusals, idempotent retries (`prepare`), mid-session digest updates (`expect`), exporter binding, sharing sessions via `/holder`, or sending to the router key via `/sender` |
 | [docs/attest-lb-and-evidence.md](docs/attest-lb-and-evidence.md) | Using `attestLB()`, Cloudflare Workers `initVerifier()`, bare hardware evidence verifiers, or raw WASM entry points |
 | [PROTOCOL.md](PROTOCOL.md) | Implementing or auditing the wire protocol, transcripts, HKDF schedule, tunnel v2 framing, or error codes |
 | [TEST.md](TEST.md) *(repo)* | Testing against the local mock or a deployed C8s router, or troubleshooting error codes |
-| [examples/cloudflare-worker/](examples/cloudflare-worker/) *(repo)* | Running a Cloudflare Worker: `attestLB` + KV cron (relies on Web PKI, not leaf-pinned) or the shared `attest-pq` holder Worker |
+| [examples/cloudflare-worker/](examples/cloudflare-worker/) *(repo)* | Running a Cloudflare Worker: sealed requests to a verified router key, or an `attestLB` liveness gate (relies on Web PKI, not leaf-pinned) |
 
 ## Demo
 

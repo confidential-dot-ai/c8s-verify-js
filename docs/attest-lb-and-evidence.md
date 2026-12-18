@@ -41,7 +41,7 @@ const verdict = await createPublishedClient({
 }).attestLB(); // pass observedLeafSha256 when your transport exposes the peer cert
 ```
 
-See [examples/cloudflare-worker/](../examples/cloudflare-worker/) *(repo)* for both the `attestLB` + KV cron pattern (relies on Web PKI because Workers `fetch()` cannot pin peer certs) and the [shared-session Worker](../examples/cloudflare-worker/#shared-session-worker) *(repo)* that seals traffic in `attest-pq`.
+See [examples/cloudflare-worker/](../examples/cloudflare-worker/) *(repo)* for both the `attestLB` + KV cron pattern (relies on Web PKI because Workers `fetch()` cannot pin peer certs) and the [sealed Worker](../examples/cloudflare-worker/#sealed-worker) *(repo)* that seals traffic to a verified router key.
 
 ## Verifying bare evidence
 
