@@ -948,7 +948,7 @@ export class C8sClient {
     // The router runs one of the node images the chain certifies: the
     // evidence must verify in full against one of them.
     const verifyAny = async (policies: VerifyPolicy[]): Promise<R> => {
-      let last: unknown
+      let last: unknown = new C8sVerifyError("invalid_request", "No verification policies available")
       for (const policy of policies) {
         try {
           return await verify(bundle, nonce, policy)
