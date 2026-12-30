@@ -919,9 +919,9 @@ export class C8sClient {
     // leave its rejection unhandled.
     void published?.catch(() => undefined)
     const taImages = this.taImages
-    const derivePolicy = async (): Promise<VerifyPolicy> => {
+    const derivePolicies = async (): Promise<VerifyPolicy[]> => {
       if (taImages === undefined) {
-        return this.policy
+        return [this.policy]
       }
       const derived = await publishedPolicy(
         verifiersOf(this),
@@ -934,30 +934,47 @@ export class C8sClient {
         () => new Date(this.now() * 1000),
         this.initialChainFloor,
       )
-      return {
+      return derived.nodeImages.map((node) => ({
         ...this.policy,
         platform: this.policy.platform ?? "tdx",
         meshCaPem: derived.meshCaPem,
-        tdxImage: derived.tdxImage,
-        expectedRtmr3: derived.expectedRtmr3,
+        tdxImage: node.tdxImage,
+        expectedRtmr3: node.expectedRtmr3,
         pinPolicies: derived.pinPolicies,
         routeDigests: derived.routeDigests,
         allowlist: derived.allowlist,
-      }
+      }))
     }
-    const policy = await derivePolicy()
+    // The router runs one of the node images the chain certifies: the
+    // evidence must verify in full against one of them.
+    const verifyAny = async (policies: VerifyPolicy[]): Promise<R> => {
+      let last: unknown = new C8sVerifyError("invalid_request", "No verification policies available")
+      for (const policy of policies) {
+        try {
+          return await verify(bundle, nonce, policy)
+        } catch (e) {
+          last = e
+          const code = e instanceof C8sVerifyError ? e.code : undefined
+          if (code !== "measurement_denied" && code !== "rtmr_denied" && code !== "rtmr3_denied") {
+            break
+          }
+        }
+      }
+      throw last
+    }
+    const policies = await derivePolicies()
     const nonce = generateNonce()
     const bundle = await fetchBundle(nonce)
     let attestation: R
     try {
-      attestation = await verify(bundle, nonce, policy)
+      attestation = await verifyAny(policies)
     } catch (e) {
       // The router may have applied a routes entry after the chain was read:
       // read the new entries and check the same evidence once more.
       if (taImages === undefined || !(e instanceof C8sVerifyError) || e.code !== "route_denied") {
         throw e
       }
-      attestation = await verify(bundle, nonce, await derivePolicy())
+      attestation = await verifyAny(await derivePolicies())
     }
     if (!this.allowPartial) {
       requireVerified(attestation)

@@ -198,10 +198,19 @@ function checkChainFloor(state: State, floor: ChainFloor): void {
 }
 
 /** The pins of the router check, derived from what the router publishes. */
-export interface PublishedPolicy {
-  meshCaPem: string
+/** One node image the chain certifies, as a router check pins it. */
+export interface NodeImagePin {
   tdxImage: TdxImage
   expectedRtmr3: string
+}
+
+export interface PublishedPolicy {
+  meshCaPem: string
+  /**
+   * Every node image of the chain's nodes entry. A fleet rolling to a new
+   * image certifies the old and the new at once; the router runs one of them.
+   */
+  nodeImages: NodeImagePin[]
   /** The Trust Authority's seed allowlist and every allowlist of the chain. */
   pinPolicies: string[]
   routeDigests: string[]
@@ -849,7 +858,7 @@ async function refresh(
  * Verify the router's chain and its Trust Authority's evidence over the mesh
  * CA key against the Trust Authority images the caller accepts, then derive
  * the router check's pins (c8s verify --ta-images): the evidence's mesh CA,
- * the chain's node image and allowlist history, its allowlist and its route
+ * the chain's node images and allowlist history, its allowlist and its route
  * digest. `url` is the router's /.well-known/c8s prefix. `now` is a fixed
  * time or a clock, read after each fetch; default the system clock.
  */
@@ -895,23 +904,24 @@ export async function publishedPolicy(
   if (state.manifest === undefined) {
     denied("the chain holds no routes entry: no route digest is pinned by it")
   }
-  if (state.nodes.length !== 1) {
-    fail("unsupported", `the chain pins ${state.nodes.length} node images; one is supported`)
-  }
-  const node = state.nodes[0]
-  const nodeSeed = seedOf(node)
-  if (node.rtmr1 === undefined || node.rtmr2 === undefined || nodeSeed === undefined) {
-    denied(`node image ${quoteWire(node.name)} leaves RTMR[1] or RTMR[2] unpinned`)
-  }
+  const nodeImages = state.nodes.map((node) => {
+    const nodeSeed = seedOf(node)
+    if (node.rtmr1 === undefined || node.rtmr2 === undefined || nodeSeed === undefined) {
+      denied(`node image ${quoteWire(node.name)} leaves RTMR[1] or RTMR[2] unpinned`)
+    }
+    return {
+      tdxImage: {
+        mrtd: node.mrtd,
+        rtmr1: node.rtmr1,
+        rtmr2: node.rtmr2,
+      },
+      expectedRtmr3: nodeSeed,
+    }
+  })
   const seed = seedAllowlist(state)
   return {
     meshCaPem: encodePEM(ca),
-    tdxImage: {
-      mrtd: node.mrtd,
-      rtmr1: node.rtmr1,
-      rtmr2: node.rtmr2,
-    },
-    expectedRtmr3: nodeSeed,
+    nodeImages,
     pinPolicies: [`sha256:${await allowlistDigestHex(seed)}`, ...policies],
     routeDigests: [bytesToHex(sha256(state.manifest))],
     // The allowlist the cluster serves now: the newest policy entry's, or the seed.
