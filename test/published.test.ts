@@ -101,8 +101,11 @@ test("a router's publication pins the check its recorded bundle passes", async (
     "sha256:4abb0cf76dfdbd9552e0ee8f13435c583e61cdbb719d076b67b3c6266bf95e80",
     "sha256:d988a9b2d884a1903a5d8e5758d923d74d50479a03e3c2c8dd61f948a2bb8f77",
   ])
+  const { nodeImages, ...rest } = pins
+  assert.equal(nodeImages.length, 1)
   const r = await verifyAttestation(bundle, nonce, {
-    ...pins,
+    ...rest,
+    ...nodeImages[0],
     ...RECORDED,
     platform: "tdx",
     at,
@@ -653,6 +656,44 @@ test("createPublishedClient connects using the cluster's published pins", async 
   const session = await injectVerifiers(client, c.verifiers).connect()
   assert.equal(session.attestation.verdict, "verified")
   assert.equal(session.attestation.routeDigest, sha256hex("m1"))
+})
+
+test("connect verifies a router running any of the node images the chain certifies", async (t) => {
+  pinClock(OCT_2026, t)
+  const nodes = (rtmr2s: string[]) =>
+    JSON.stringify({
+      schema_version: "2",
+      tee: "tdx",
+      measurements: rtmr2s.map((rtmr2, i) => ({
+        name: `node-${i}`,
+        mrtd: TD.mrtd,
+        rtmr: [null, TD.rtmr1, rtmr2, null],
+        launch_file_digest: NODE_LAUNCH,
+      })),
+    })
+  const connect = async (rtmr2s: string[]) => {
+    const c = await syntheticCluster()
+    c.add("nodes", {
+      nodes: nodes(rtmr2s),
+    })
+    c.routes("m1")
+    const client = createPublishedClient({
+      baseUrl: "https://router.test",
+      taImages: c.image({}),
+      operatorKeys: c.operatorPem,
+      fetch: c.fetch,
+      ...SYNTHETIC,
+    })
+    return injectVerifiers(client, c.verifiers).connect()
+  }
+  // A fleet rolling to a new image: the chain certifies both, and the router
+  // runs the second.
+  const session = await connect(["00".repeat(48), TD.rtmr2])
+  assert.equal(session.attestation.verdict, "verified")
+  await assert.rejects(connect(["00".repeat(48), "11".repeat(48)]), {
+    name: "C8sVerifyError",
+    code: "rtmr_denied",
+  })
 })
 
 test("the client factories refuse missing or mixed trust anchors", async () => {
