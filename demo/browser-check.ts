@@ -3,6 +3,7 @@
 // Launches the mock LB, drives the real demo page in Chromium, and asserts the
 // verification steps reach their expected states — proving the library runs in a
 // browser (X-Wing from @noble/post-quantum + attestation-rs WASM).
+// Then verifies the spec Sigstore bundles in Chromium with its sandbox on.
 
 import { spawn, type ChildProcess } from "node:child_process"
 import { fileURLToPath } from "node:url"
@@ -84,6 +85,50 @@ async function runOnce(
   return states
 }
 
+const SIGSTORE_EXPECTED: Record<string, string> = {
+  cosign: "pass",
+  inference: "pass",
+  "artifact bit flipped": "SIGNATURE_ERROR",
+  "SAN prefix": "IDENTITY_MISMATCH",
+}
+
+const isLoopback = (url: string): boolean =>
+  ["localhost", "127.0.0.1"].includes(new URL(url).hostname)
+
+// GitHub's ubuntu-24.04 AppArmor lets only the preinstalled Google Chrome use its sandbox.
+const SANDBOXED_CHANNEL = process.env.GITHUB_ACTIONS === "true" ? "chrome" : undefined
+
+async function sigstoreInSandboxedChromium(): Promise<{
+  outcomes: Record<string, string>
+  abortedRequests: number
+}> {
+  const browser = await chromium.launch({
+    channel: SANDBOXED_CHANNEL,
+    chromiumSandbox: true,
+  })
+  let abortedRequests = 0
+  try {
+    const page = await browser.newPage()
+    await page.route("**/*", (route) => {
+      if (isLoopback(route.request().url())) {
+        return route.continue()
+      }
+      abortedRequests++
+      return route.abort()
+    })
+    await page.goto(`http://localhost:${PORT}/demo/sigstore.html`)
+    const result = await page.waitForFunction(() => document.body.dataset.result ?? "", null, {
+      timeout: 20000,
+    })
+    return {
+      outcomes: JSON.parse(await result.jsonValue()),
+      abortedRequests,
+    }
+  } finally {
+    await browser.close()
+  }
+}
+
 const server = await startServer()
 let failures = 0
 const expect = (cond: boolean, msg: string): void => {
@@ -134,6 +179,13 @@ try {
   expect(bad.stream !== "ok", "nothing streamed after failed verification")
 
   await browser.close()
+
+  console.log("sigstore in sandboxed Chromium:")
+  const sigstore = await sigstoreInSandboxedChromium()
+  for (const [name, want] of Object.entries(SIGSTORE_EXPECTED)) {
+    expect(sigstore.outcomes[name] === want, `${name}: ${want}`)
+  }
+  expect(sigstore.abortedRequests === 0, "no request left loopback")
 } finally {
   server.kill()
 }
