@@ -45,6 +45,7 @@ export default [
       "dist/**",
       "dist-demo/**",
       "src/wasm/**",
+      "src/sigstore/vendor.js",
       "vendor/**",
       "node_modules/**",
       "**/fixtures/**",
