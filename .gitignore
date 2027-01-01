@@ -49,6 +49,9 @@ out/
 /src/wasm/*.d.ts
 /standalone/
 
+# Generated Sigstore bundle — rebuilt by `npm run prepare` (scripts/build-sigstore.mjs).
+/src/sigstore/vendor.js
+
 # Environment / secrets
 .env
 .env.*
