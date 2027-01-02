@@ -15,6 +15,7 @@ const PRIME256V1 = "06082a8648ce3d030107"
 // SEQUENCE(89) { SEQUENCE(19) { id-ecPublicKey, prime256v1 }, BIT STRING(66, no unused bits) }
 const P256_SPKI_PREFIX = hexToBytes("30593013" + ID_EC_PUBLIC_KEY + PRIME256V1 + "034200")
 const UNCOMPRESSED_P256_POINT_BYTES = 65
+const NOT_P256_KEY = "operator key is not an uncompressed P-256 public key"
 
 /**
  * Decode operator keys to their SPKI DER, in input order. Refuses a key that is
@@ -29,10 +30,18 @@ export function parseOperatorKeys(pems: string[]): Uint8Array[] {
   return keys
 }
 
+/** The 65-byte point of a P-256 SPKI DER key. Refuses any other key. */
+export function p256PublicPoint(der: Uint8Array): Uint8Array {
+  if (!isP256Spki(der)) {
+    throw new Error(NOT_P256_KEY)
+  }
+  return der.subarray(P256_SPKI_PREFIX.length)
+}
+
 function parseOperatorKey(pem: string): Uint8Array {
   const der = decodePemBody(pem)
   if (der === undefined || !isP256Spki(der)) {
-    throw new Error("operator key is not an uncompressed P-256 public key")
+    throw new Error(NOT_P256_KEY)
   }
   return der.slice()
 }

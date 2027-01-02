@@ -131,8 +131,8 @@ test("an entry after the genesis is decoded only once its signature verifies", a
 test("hostile router answers within their caps stay inside a 128 MB heap", () => {
   // Each answer fits its byte cap yet costs many times its size to hold if
   // decoded naively: dense values, a signature of millions of DER elements,
-  // millions of escapes, a body delivered one byte per read, and a dense
-  // attestation answer.
+  // millions of escapes, a body delivered one byte per read, a dense
+  // attestation answer and a dense chain entry envelope.
   const child = spawnSync(
     process.execPath,
     ["--max-old-space-size=128", "--import", "tsx", join(HERE, "hostile-heap-child.ts")],
@@ -149,6 +149,7 @@ test("hostile router answers within their caps stay inside a 128 MB heap", () =>
     "escapes: published_denied the chain's genesis is signed by none of the operator keys you trust",
     "trickle: published_denied the Trust Authority's evidence: JSON document is empty or truncated",
     "bundle: invalid_request attest-lb bundle is missing nonce or serving_leaf_sha256 fields",
+    "envelope: entry envelope is not canonical JSON of two strings",
   ])
 })
 

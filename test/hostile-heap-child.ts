@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url"
 import { C8sVerifyError } from "../src/errors.js"
 import { createPinnedClient } from "../src/index.js"
 import { parseImages, publishedPolicy } from "../src/published.js"
+import { readEnvelope } from "../src/v2/chain-entry.js"
 import { verifiersOf } from "../src/verify.js"
 
 const FIX = join(dirname(fileURLToPath(import.meta.url)), "fixtures", "published")
@@ -140,4 +141,12 @@ try {
   console.log("bundle: accepted")
 } catch (e) {
   console.log(`bundle: ${e instanceof C8sVerifyError ? e.code : "error"} ${(e as Error).message}`)
+}
+
+// An unsigned chain entry envelope of dense JSON as large as its 2 MiB cap.
+try {
+  readEnvelope(new TextEncoder().encode(dense("body_b64", 2 * MiB - 64)))
+  console.log("envelope: accepted")
+} catch (e) {
+  console.log(`envelope: ${(e as Error).message}`)
 }
