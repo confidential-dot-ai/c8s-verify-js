@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url"
 import { dirname, join } from "node:path"
 
 import {
+  postSignatureClaimsPass,
   productAndChannelMatch,
   signerClaimsMatch,
   type ExpectedBuild,
@@ -37,7 +38,7 @@ interface ClaimsCase extends VectorCase {
     step: "post_signature_claims"
     claims: SignerClaims
     manifest: { version: string; product: string; channel: string; source: { commit: string } }
-    policy: { sigstore_workflow: string; product: string; channel: string }
+    policy: { sigstore_workflow: string; product: string; channel: string; semver_range: string }
   }
 }
 
@@ -140,6 +141,18 @@ for (const name of [
     assert.equal(productAndChannelPass(c), true)
   })
 }
+
+test("the joined post-signature check gives every case's expected answer", async () => {
+  const cases = [...(await claimsCases()).values()]
+  assert.equal(cases.length, 10)
+  for (const { name, input, expected } of cases) {
+    assert.equal(
+      postSignatureClaimsPass(input.claims, input.manifest, input.policy),
+      expected,
+      name,
+    )
+  }
+})
 
 test("claims of the expected tag, commit and runner pass", () => {
   assert.equal(signerClaimsMatch(exampleClaims(COMMIT), exampleBuild(COMMIT)), true)
