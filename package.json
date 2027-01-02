@@ -80,6 +80,7 @@
     "@noble/curves": "2.5.0",
     "@noble/hashes": "2.5.0",
     "@noble/post-quantum": "0.8.0",
+    "semver": "7.8.6",
     "yaml": "2.9.1",
     "zod": "4.6.7"
   },
@@ -93,6 +94,7 @@
     "@sigstore/protobuf-specs": "0.5.1",
     "@sigstore/verify": "3.1.0",
     "@types/node": "^22.20.0",
+    "@types/semver": "7.8.0",
     "buffer": "6.0.3",
     "esbuild": "0.28.1",
     "eslint": "^9.39.4",
