@@ -10,7 +10,7 @@ import { CANONICAL_SHA256_DIGEST } from "../formats.js"
 import { parseCanonical } from "../jcs.js"
 import { parseStrictJson, type JsonValue } from "../strict-json.js"
 import { isHttpsUrl } from "./https-url.js"
-import { isPublicKeyPem, p256PublicPoint, parseOperatorKeys } from "./operator-keys.js"
+import { p256PublicPoint, parseCaKey, parseOperatorKeys } from "./operator-keys.js"
 
 /** The largest stored entry accepted: 2 MiB, the entry cap of the c8s chain service. */
 export const MAX_ENTRY_BYTES = 2 << 20
@@ -50,7 +50,7 @@ const b64 = z.string().check(z.refine(isCanonicalBase64))
 const sha256Digest = z.string().check(z.regex(CANONICAL_SHA256_DIGEST))
 const hex384 = z.string().check(z.regex(HEX384))
 const nonEmpty = z.string().check(z.minLength(1))
-// Decoded and checked by parseOperatorKeys once the schema matches.
+// Decoded and checked by parseOperatorKeys or parseCaKey once the schema matches.
 const operatorKeys = z.array(z.string()).check(z.minLength(1))
 
 const EnvelopeSchema = z.strictObject({
@@ -120,7 +120,7 @@ const PublicEntrySchema = z.discriminatedUnion("type", [
     type: z.literal("genesis"),
     payload: z.strictObject({
       operator_keys: operatorKeys,
-      ca_pubkey_pem: z.string().check(z.refine(isPublicKeyPem)),
+      ca_pubkey_pem: z.string(),
       accepted_ta: taBuilds,
       replica_slots: z.union([z.literal(1), z.literal(3), z.literal(5)]),
     }),
@@ -164,17 +164,25 @@ const PublicEntrySchema = z.discriminatedUnion("type", [
 type EntryDocument = z.infer<typeof PublicEntrySchema>
 type DocumentOf<T extends EntryDocument["type"]> = Extract<EntryDocument, { type: T }>
 
+/** A signed public key: its SPKI DER, to compare, and its exact PEM text from the entry. */
+export interface PublicKey {
+  der: Uint8Array
+  pem: string
+}
+
 export type GenesisEntry = Omit<DocumentOf<"genesis">, "payload"> & {
-  payload: Omit<DocumentOf<"genesis">["payload"], "operator_keys"> & {
-    /** P-256 SPKI DER, in signed order. */
-    operator_keys: Uint8Array[]
+  payload: Omit<DocumentOf<"genesis">["payload"], "operator_keys" | "ca_pubkey_pem"> & {
+    /** P-256 keys, in signed order. */
+    operator_keys: PublicKey[]
+    /** A P-256, P-384 or P-521 key. */
+    ca_pubkey_pem: PublicKey
   }
 }
 
 export type OperatorKeysEntry = Omit<DocumentOf<"operator_keys">, "payload"> & {
   payload: {
-    /** P-256 SPKI DER, in signed order. */
-    keys: Uint8Array[]
+    /** P-256 keys, in signed order. */
+    keys: PublicKey[]
   }
 }
 
@@ -240,9 +248,9 @@ export function parsePublicEntry(body: VerifiedBody): PublicEntry {
   const entry = matchSchema(document)
   switch (entry.type) {
     case "genesis":
-      return genesisWithDerKeys(entry)
+      return genesisWithKeys(entry)
     case "operator_keys":
-      return rotationWithDerKeys(entry)
+      return rotationWithKeys(entry)
     case "routes":
       return routesWithBytes(entry, document)
     default:
@@ -289,23 +297,36 @@ function matchesSchema(entry: unknown): entry is EntryDocument {
   }
 }
 
-function genesisWithDerKeys(entry: DocumentOf<"genesis">): GenesisEntry {
+function genesisWithKeys(entry: DocumentOf<"genesis">): GenesisEntry {
+  const ca = entry.payload.ca_pubkey_pem
   return {
     ...entry,
     payload: {
       ...entry.payload,
-      operator_keys: parseOperatorKeys(entry.payload.operator_keys),
+      operator_keys: operatorKeysWithText(entry.payload.operator_keys),
+      ca_pubkey_pem: {
+        der: parseCaKey(ca),
+        pem: ca,
+      },
     },
   }
 }
 
-function rotationWithDerKeys(entry: DocumentOf<"operator_keys">): OperatorKeysEntry {
+function rotationWithKeys(entry: DocumentOf<"operator_keys">): OperatorKeysEntry {
   return {
     ...entry,
     payload: {
-      keys: parseOperatorKeys(entry.payload.keys),
+      keys: operatorKeysWithText(entry.payload.keys),
     },
   }
+}
+
+function operatorKeysWithText(pems: string[]): PublicKey[] {
+  const ders = parseOperatorKeys(pems)
+  return pems.map((pem, i) => ({
+    der: ders[i],
+    pem,
+  }))
 }
 
 type JsonObject = Extract<JsonValue, { kind: "object" }>

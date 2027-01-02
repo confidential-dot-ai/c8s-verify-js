@@ -12,7 +12,13 @@ import { dirname, join } from "node:path"
 
 import { p256 } from "@noble/curves/nist.js"
 
-import { base64ToBytes, bytesToBase64, concatBytes, utf8ToBytes } from "../src/base64.js"
+import {
+  base64ToBytes,
+  bytesToBase64,
+  concatBytes,
+  hexToBytes,
+  utf8ToBytes,
+} from "../src/base64.js"
 import { canonicalize } from "../src/jcs.js"
 import { parseStrictJson } from "../src/strict-json.js"
 import {
@@ -85,6 +91,23 @@ function newSigner(namedCurve = "P-256"): Signer {
 
 const SIGNER = newSigner()
 const OTHER = newSigner()
+// SEQUENCE(57) { SEQUENCE(19) { id-ecPublicKey, prime256v1 }, BIT STRING(34) }
+const COMPRESSED_P256_PREFIX = "3039301306072a8648ce3d020106082a8648ce3d030107032200"
+
+const keyOf = (signer: Signer) => ({
+  der: signer.der,
+  pem: signer.pem,
+})
+
+function spkiPem(key: KeyObject): string {
+  return key.export({
+    type: "spki",
+    format: "pem",
+  }) as string
+}
+
+const pemOf = (der: Uint8Array) =>
+  `-----BEGIN PUBLIC KEY-----\n${bytesToBase64(der)}\n-----END PUBLIC KEY-----\n`
 
 const ROTATION = {
   v: 2,
@@ -280,7 +303,7 @@ test("genesis is entry 0 only, and its key and build sets are non-empty and dist
   })
   const parsed = parsedDoc(genesis)
   assert.ok(parsed.type === "genesis")
-  assert.deepEqual(parsed.payload.operator_keys, [SIGNER.der])
+  assert.deepEqual(parsed.payload.operator_keys, [keyOf(SIGNER)])
   const refused = {
     "genesis at seq 1": {
       ...genesis,
@@ -418,17 +441,59 @@ test("only bodies that verifyEntry made parse, as they were signed", () => {
   assert.throws(() => parsePublicEntry({ ...body }), /verifyEntry/)
 })
 
-test("an operator key set holds each public key once and only P-256 keys, as DER", () => {
+test("an operator key set holds each public key once and only P-256 keys, as DER and text", () => {
   const withKeys = (keys: string[]) => ({
     ...ROTATION,
     payload: { keys },
   })
   const rotation = parsedDoc(withKeys([SIGNER.pem, OTHER.pem]))
   assert.ok(rotation.type === "operator_keys")
-  assert.deepEqual(rotation.payload.keys, [SIGNER.der, OTHER.der])
+  assert.deepEqual(rotation.payload.keys, [keyOf(SIGNER), keyOf(OTHER)])
   const crlf = SIGNER.pem.replaceAll("\n", "\r\n")
+  const kept = parsedDoc(withKeys([crlf]))
+  assert.ok(kept.type === "operator_keys" && kept.payload.keys[0].pem === crlf)
   assert.throws(() => parsedDoc(withKeys([SIGNER.pem, crlf])), /repeat a key/)
   assert.throws(() => parsedDoc(withKeys([newSigner("P-384").pem])), /P-256/)
+})
+
+test("a CA key is an uncompressed P-256, P-384 or P-521 key, as DER and text", () => {
+  const genesis = specEntry("public-genesis")
+  const withCa = (pem: string) => ({
+    ...genesis,
+    payload: {
+      ...genesis.payload,
+      ca_pubkey_pem: pem,
+    },
+  })
+  for (const curve of ["P-256", "P-384", "P-521"]) {
+    const ca = newSigner(curve)
+    const crlf = ca.pem.replaceAll("\n", "\r\n")
+    const entry = parsedDoc(withCa(crlf))
+    assert.ok(entry.type === "genesis")
+    assert.deepEqual(entry.payload.ca_pubkey_pem, {
+      der: ca.der,
+      pem: crlf,
+    })
+  }
+  const offCurve = SIGNER.der.slice()
+  offCurve[offCurve.length - 1] ^= 1
+  const compressed = concatBytes(hexToBytes(COMPRESSED_P256_PREFIX), SIGNER.der.subarray(26, 59))
+  compressed[26] = 2
+  const refused = {
+    "an RSA key": spkiPem(
+      generateKeyPairSync("rsa", {
+        modulusLength: 2048,
+      }).publicKey,
+    ),
+    "an Ed25519 key": spkiPem(generateKeyPairSync("ed25519").publicKey),
+    "a P-224 key": newSigner("P-224").pem,
+    "a body that is not SPKI": pemOf(new Uint8Array(3)),
+    "an off-curve point": pemOf(offCurve),
+    "a compressed point": pemOf(compressed),
+  }
+  for (const [name, pem] of Object.entries(refused)) {
+    assert.throws(() => parsedDoc(withCa(pem)), /CA key is not/, name)
+  }
 })
 
 test("a wide body that fails the schema gets the schema refusal", () => {
