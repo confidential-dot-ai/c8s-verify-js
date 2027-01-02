@@ -38,6 +38,11 @@ export function p256PublicPoint(der: Uint8Array): Uint8Array {
   return der.subarray(P256_SPKI_PREFIX.length)
 }
 
+/** Whether `pem` is the spec's `publicKey` PEM text with a body that Go's pem.Decode reads. */
+export function isPublicKeyPem(pem: string): boolean {
+  return decodePemBody(pem) !== undefined
+}
+
 function parseOperatorKey(pem: string): Uint8Array {
   const der = decodePemBody(pem)
   if (der === undefined || !isP256Spki(der)) {
