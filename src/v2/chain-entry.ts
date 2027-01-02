@@ -1,14 +1,16 @@
 // Public chain entries of attestation-spec PROTOCOL.md §3: the stored envelope, its
-// signature and its entry hash.
+// signature and entry hash, and the typed bodies of schemas/public-entry.schema.json.
 
 import { p256 } from "@noble/curves/nist.js"
 import { sha256 } from "@noble/hashes/sha2.js"
 import * as z from "zod/mini"
 
 import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, utf8ToBytes } from "../base64.js"
+import { CANONICAL_SHA256_DIGEST } from "../formats.js"
 import { parseCanonical } from "../jcs.js"
 import { parseStrictJson, type JsonValue } from "../strict-json.js"
-import { p256PublicPoint } from "./operator-keys.js"
+import { isHttpsUrl } from "./https-url.js"
+import { isPublicKeyPem, p256PublicPoint, parseOperatorKeys } from "./operator-keys.js"
 
 /** The largest stored entry accepted: 2 MiB, the entry cap of the c8s chain service. */
 export const MAX_ENTRY_BYTES = 2 << 20
@@ -17,6 +19,10 @@ export const MAX_ENTRY_BYTES = 2 << 20
 const ENVELOPE_VALUES = 3
 const SIGN_DOMAIN = utf8ToBytes("c8s-public-chain-sign/v2\0")
 const ENTRY_DOMAIN = utf8ToBytes("c8s-public-chain-entry/v2\0")
+const ZERO_PREV = "0".repeat(64)
+
+const HEX256 = /^[0-9a-f]{64}$/
+const HEX384 = /^[0-9a-f]{96}$/
 
 /** A stored entry: the exact body bytes and the DER signature over them. */
 export interface Envelope {
@@ -41,11 +47,148 @@ export interface VerifiedEntry {
 }
 
 const b64 = z.string().check(z.refine(isCanonicalBase64))
+const sha256Digest = z.string().check(z.regex(CANONICAL_SHA256_DIGEST))
+const hex384 = z.string().check(z.regex(HEX384))
+const nonEmpty = z.string().check(z.minLength(1))
+// Decoded and checked by parseOperatorKeys once the schema matches.
+const operatorKeys = z.array(z.string()).check(z.minLength(1))
 
 const EnvelopeSchema = z.strictObject({
   body_b64: b64,
   sig_b64: b64,
 })
+
+const manifestRef = z.strictObject({
+  url: z.string().check(z.refine(isHttpsUrl)),
+  sha256: sha256Digest,
+})
+
+const tdxBoot = z.strictObject({
+  tdx: z.strictObject({
+    mrtd: hex384,
+    rtmr1: hex384,
+    rtmr2: hex384,
+  }),
+})
+
+const snpBoot = z.strictObject({
+  snp: z.strictObject({
+    measurement: hex384,
+  }),
+})
+
+const releaseRefs = {
+  c8s_rootfs: sha256Digest,
+  boot_ref: manifestRef,
+  c8s_ref: manifestRef,
+}
+
+// A TA build pins its trust anchor by digest; a node pool carries the anchor itself.
+const taBuilds = z
+  .array(
+    perPlatform({
+      ...releaseRefs,
+      trust_anchor_sha256: sha256Digest,
+    }),
+  )
+  .check(z.minLength(1), z.refine(areDistinct))
+
+// The spec allows an empty pool list.
+const pools = z
+  .array(
+    perPlatform({
+      ...releaseRefs,
+      pool: nonEmpty,
+      trust_anchor_b64: b64,
+    }),
+  )
+  .check(z.refine(areDistinct))
+
+const nonGenesisFields = {
+  v: z.literal(2),
+  cluster: nonEmpty,
+  seq: z.int().check(z.minimum(1)),
+  prev: z.string().check(z.regex(HEX256)),
+}
+
+const PublicEntrySchema = z.discriminatedUnion("type", [
+  z.strictObject({
+    v: z.literal(2),
+    cluster: nonEmpty,
+    seq: z.literal(0),
+    prev: z.literal(ZERO_PREV),
+    type: z.literal("genesis"),
+    payload: z.strictObject({
+      operator_keys: operatorKeys,
+      ca_pubkey_pem: z.string().check(z.refine(isPublicKeyPem)),
+      accepted_ta: taBuilds,
+      replica_slots: z.union([z.literal(1), z.literal(3), z.literal(5)]),
+    }),
+  }),
+  z.strictObject({
+    ...nonGenesisFields,
+    type: z.literal("operator_keys"),
+    payload: z.strictObject({
+      keys: operatorKeys,
+    }),
+  }),
+  z.strictObject({
+    ...nonGenesisFields,
+    type: z.literal("accepted_ta"),
+    payload: z.strictObject({
+      builds: taBuilds,
+    }),
+  }),
+  z.strictObject({
+    ...nonGenesisFields,
+    type: z.literal("nodes"),
+    payload: z.strictObject({
+      pools,
+    }),
+  }),
+  z.strictObject({
+    ...nonGenesisFields,
+    type: z.literal("allowlist_digest"),
+    payload: z.strictObject({
+      sha256: sha256Digest,
+      manifest_ref: manifestRef,
+    }),
+  }),
+  z.strictObject({
+    ...nonGenesisFields,
+    type: z.literal("routes"),
+    payload: z.custom<Record<string, unknown>>(isJsonObject),
+  }),
+])
+
+type EntryDocument = z.infer<typeof PublicEntrySchema>
+type DocumentOf<T extends EntryDocument["type"]> = Extract<EntryDocument, { type: T }>
+
+export type GenesisEntry = Omit<DocumentOf<"genesis">, "payload"> & {
+  payload: Omit<DocumentOf<"genesis">["payload"], "operator_keys"> & {
+    /** P-256 SPKI DER, in signed order. */
+    operator_keys: Uint8Array[]
+  }
+}
+
+export type OperatorKeysEntry = Omit<DocumentOf<"operator_keys">, "payload"> & {
+  payload: {
+    /** P-256 SPKI DER, in signed order. */
+    keys: Uint8Array[]
+  }
+}
+
+export type RoutesEntry = Omit<DocumentOf<"routes">, "payload"> & {
+  /** The canonical bytes of the c8s.routes/v2 document, for parseRoutes. */
+  payload: Uint8Array
+}
+
+/** A public entry body of one of the six §3 types. */
+export type PublicEntry =
+  | GenesisEntry
+  | OperatorKeysEntry
+  | RoutesEntry
+  | DocumentOf<"accepted_ta" | "nodes" | "allowlist_digest">
 
 /**
  * Read the stored form of an entry: canonical JSON with exactly `body_b64` and
@@ -88,6 +231,25 @@ function verifiedBody(bytes: Uint8Array): VerifiedBody {
   return body
 }
 
+/**
+ * The typed body of a verified entry. Refuses unknown fields and types, and operator
+ * keys that parseOperatorKeys refuses. Error text never quotes the input.
+ */
+export function parsePublicEntry(body: VerifiedBody): PublicEntry {
+  const document = canonicalBody(signedBytes(body))
+  const entry = matchSchema(document)
+  switch (entry.type) {
+    case "genesis":
+      return genesisWithDerKeys(entry)
+    case "operator_keys":
+      return rotationWithDerKeys(entry)
+    case "routes":
+      return routesWithBytes(entry, document)
+    default:
+      return entry
+  }
+}
+
 // `digest` is already the SHA-256, hence no prehash. Strict DER, and a high S accepted,
 // as Go's ecdsa.VerifyASN1 does.
 function signedBy(point: Uint8Array, digest: Uint8Array, signature: Uint8Array): boolean {
@@ -100,6 +262,78 @@ function signedBy(point: Uint8Array, digest: Uint8Array, signature: Uint8Array):
   } catch {
     return false
   }
+}
+
+function signedBytes(body: VerifiedBody): Uint8Array {
+  const bytes = signedBodies.get(body)
+  if (bytes === undefined) {
+    throw new Error("entry body did not come from verifyEntry")
+  }
+  return bytes
+}
+
+function matchSchema(document: JsonValue): EntryDocument {
+  const entry = plain(document)
+  if (!matchesSchema(entry)) {
+    throw new Error("entry body does not match the public entry schema")
+  }
+  return entry
+}
+
+// zod can throw RangeError while it collects the issues of a wide document.
+function matchesSchema(entry: unknown): entry is EntryDocument {
+  try {
+    return z.validate(PublicEntrySchema, entry)
+  } catch {
+    return false
+  }
+}
+
+function genesisWithDerKeys(entry: DocumentOf<"genesis">): GenesisEntry {
+  return {
+    ...entry,
+    payload: {
+      ...entry.payload,
+      operator_keys: parseOperatorKeys(entry.payload.operator_keys),
+    },
+  }
+}
+
+function rotationWithDerKeys(entry: DocumentOf<"operator_keys">): OperatorKeysEntry {
+  return {
+    ...entry,
+    payload: {
+      keys: parseOperatorKeys(entry.payload.keys),
+    },
+  }
+}
+
+type JsonObject = Extract<JsonValue, { kind: "object" }>
+
+// INVARIANT: `document` matched the schema, so it and its payload are objects.
+// A member of a canonical document is its own canonical text: these are signed bytes.
+function routesWithBytes(entry: DocumentOf<"routes">, document: JsonValue): RoutesEntry {
+  const payload = (document as JsonObject).members.get("payload") as JsonObject
+  return {
+    ...entry,
+    payload: utf8ToBytes(payload.text),
+  }
+}
+
+// public-entry.schema.json's platformBoot rule: the boot tuple is the named platform's.
+function perPlatform<Fields extends z.core.$ZodLooseShape>(fields: Fields) {
+  return z.discriminatedUnion("platform", [
+    z.strictObject({
+      ...fields,
+      platform: z.literal("tdx"),
+      boot: tdxBoot,
+    }),
+    z.strictObject({
+      ...fields,
+      platform: z.literal("snp"),
+      boot: snpBoot,
+    }),
+  ])
 }
 
 function requireVersion2(body: Uint8Array): void {
@@ -138,6 +372,15 @@ function isCanonicalBase64(text: string): boolean {
   } catch {
     return false
   }
+}
+
+// Items come from canonical JSON, whose members are sorted, so equal items print equal text.
+function areDistinct(items: unknown[]): boolean {
+  return new Set(items.map((item) => JSON.stringify(item))).size === items.length
+}
+
+function isJsonObject(value: unknown): boolean {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
 }
 
 // parseCanonical admits only integers from 0 to 2^53 - 1, so Number is exact.
