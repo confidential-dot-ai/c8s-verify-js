@@ -1032,14 +1032,14 @@ function removeDotSegments(p: string): string | undefined {
   return "/" + out.join("/")
 }
 
-function prefixMatches(p: string, path: string): boolean {
+export function prefixMatches(p: string, path: string): boolean {
   return (
     path.startsWith(p) && (path.length === p.length || p.endsWith("/") || path[p.length] === "/")
   )
 }
 
 /** Drop a port and lower-case ASCII letters only. */
-function canonicalHost(host: string): string {
+export function canonicalHost(host: string): string {
   const h = splitHostPort(host)?.[0] ?? host
   return h.replace(/[A-Z]/g, (c) => c.toLowerCase())
 }
